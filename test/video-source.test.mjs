@@ -119,6 +119,11 @@ test('a short part of the episode itself is not taken for a look-alike ad', asyn
     'short block on the episode frame grid': playlist(film(100, 0), '#EXT-X-DISCONTINUITY', film(6, 500), '#EXT-X-DISCONTINUITY', film(100, 600)),
     // A different-rate block longer than a minute is content (e.g. a bonus scene).
     'long block at another frame rate': playlist(film(100, 0), '#EXT-X-DISCONTINUITY', clip(Array(20).fill(3.333333), 0), '#EXT-X-DISCONTINUITY', film(100, 600)),
+    // The episode cut into even pieces between long stretches: same lengths, but not an ad clip.
+    'even pieces of the episode': playlist(
+      segs(40, hashName), '#EXT-X-DISCONTINUITY', segs(5, i => hashName(100 + i)), '#EXT-X-DISCONTINUITY', segs(40, i => hashName(200 + i)),
+      '#EXT-X-DISCONTINUITY', segs(5, i => hashName(300 + i)), '#EXT-X-DISCONTINUITY', segs(40, i => hashName(400 + i))
+    ),
     // No long stretch of the episode to compare with.
     'only short blocks': playlist(clip(AD_A, 0), '#EXT-X-DISCONTINUITY', clip(AD_A, 10), '#EXT-X-DISCONTINUITY', film(10, 0))
   };
