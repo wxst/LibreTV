@@ -102,7 +102,9 @@
         const signature = block => block.list.map(seg => seg.duration.toFixed(2)).join(',');
         const repeats = new Map();
         for (const block of short) repeats.set(signature(block), (repeats.get(signature(block)) || 0) + 1);
-        for (const block of short) if (repeats.get(signature(block)) >= 2) found.add(block.id);
+        // Equal-length segments throughout (6, 6, 6…) can be the episode cut into even pieces: not proof.
+        const uneven = block => block.list.some(seg => seg.duration.toFixed(2) !== block.list[0].duration.toFixed(2));
+        for (const block of short) if (uneven(block) && repeats.get(signature(block)) >= 2) found.add(block.id);
 
         const own = content.flatMap(block => block.list);
         const ownSeconds = seconds(own);
