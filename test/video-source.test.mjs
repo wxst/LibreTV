@@ -65,6 +65,70 @@ test('same-directory ads are recognised by a different file-name length', async 
   assert.ok(!/\nad\d\.ts/.test(result.content));
 });
 
+// Ads named exactly like the episode's files (seen on a real film): 23.976 fps episode,
+// two 30 fps ad clips spliced in again and again under new names.
+const film = (count, offset) => Array.from({ length: count }, (_, i) => [
+  `#EXTINF:${i % 4 === 3 ? '3.128122' : '4.170833'},`, hashName(offset + i)
+]).flat();
+const clip = (lengths, offset) => lengths.map((length, i) => [`#EXTINF:${length.toFixed(6)},`, hashName(900000 + offset + i)]).flat();
+const AD_A = [6.633333, 3.333333, 4.8, 1.7];
+const AD_B = [5.933333, 3.333333, 2.8, 5.3, 0.3];
+
+test('ads named like the episode are found by a repeated clip or a different frame rate', async () => {
+  const filter = await loadAdFilter();
+  const text = playlist(
+    film(120, 0), '#EXT-X-DISCONTINUITY', clip(AD_A, 0),
+    '#EXT-X-DISCONTINUITY', film(300, 1000), '#EXT-X-DISCONTINUITY', clip(AD_B, 10),
+    '#EXT-X-DISCONTINUITY', film(400, 2000), '#EXT-X-DISCONTINUITY', clip(AD_A, 20),
+    '#EXT-X-DISCONTINUITY', film(300, 3000), '#EXT-X-DISCONTINUITY', clip(AD_B, 30),
+    '#EXT-X-DISCONTINUITY', film(200, 4000), '#EXT-X-DISCONTINUITY', clip(AD_A, 40)
+  );
+  const result = filter.filterPlaylist(text, BASE);
+  assert.equal(result.removedSegments, 22);
+  assert.ok(!uris(result.content).some(uri => uri.startsWith('a1b2c3d4e5f6a7b89')), 'every ad segment is gone');
+  assert.equal(uris(result.content).length, 1320);
+  assert.equal(result.content.match(/#EXT-X-DISCONTINUITY/g).length, 4);
+
+  // One ad at a different frame rate, not repeated.
+  const once = filter.filterPlaylist(playlist(film(100, 0), '#EXT-X-DISCONTINUITY', clip(AD_B, 0), '#EXT-X-DISCONTINUITY', film(100, 500)), BASE);
+  assert.equal(once.removedSegments, 5);
+
+  // The same clip twice where every length is whole seconds (no frame rate to go by).
+  const whole = [5, 4, 3, 2];
+  const repeated = filter.filterPlaylist(playlist(
+    segs(40, hashName), '#EXT-X-DISCONTINUITY', clip(whole, 0), '#EXT-X-DISCONTINUITY', segs(40, i => hashName(100 + i)),
+    '#EXT-X-DISCONTINUITY', clip(whole, 10), '#EXT-X-DISCONTINUITY', segs(40, i => hashName(200 + i))
+  ), BASE);
+  assert.equal(repeated.removedSegments, 8);
+});
+
+test('a long film with seven ad breaks still has them all removed', async () => {
+  const filter = await loadAdFilter();
+  const ad = i => `/20261119/VD50zTBF/10069kb/hls/ad${i}xyzw.ts`;
+  const parts = [];
+  for (let n = 0; n < 7; n++) parts.push(segs(150, i => hashName(n * 1000 + i), 6), '#EXT-X-DISCONTINUITY', segs(6, ad, 3), '#EXT-X-DISCONTINUITY');
+  parts.push(segs(150, i => hashName(9000 + i), 6));
+  const result = filter.filterPlaylist(playlist(...parts), BASE);
+  assert.equal(result.removedSegments, 42);
+});
+
+test('a short part of the episode itself is not taken for a look-alike ad', async () => {
+  const filter = await loadAdFilter();
+  const cases = {
+    // Same frame rate, not repeated: a recap or a split, keep it.
+    'short block on the episode frame grid': playlist(film(100, 0), '#EXT-X-DISCONTINUITY', film(6, 500), '#EXT-X-DISCONTINUITY', film(100, 600)),
+    // A different-rate block longer than a minute is content (e.g. a bonus scene).
+    'long block at another frame rate': playlist(film(100, 0), '#EXT-X-DISCONTINUITY', clip(Array(20).fill(3.333333), 0), '#EXT-X-DISCONTINUITY', film(100, 600)),
+    // No long stretch of the episode to compare with.
+    'only short blocks': playlist(clip(AD_A, 0), '#EXT-X-DISCONTINUITY', clip(AD_A, 10), '#EXT-X-DISCONTINUITY', film(10, 0))
+  };
+  for (const [name, text] of Object.entries(cases)) {
+    const result = filter.filterPlaylist(text, BASE);
+    assert.equal(result.removedSegments, 0, name);
+    assert.equal(result.content, text, name);
+  }
+});
+
 test('playlists without a clear ad break are returned byte-for-byte', async () => {
   const filter = await loadAdFilter();
   const cases = {

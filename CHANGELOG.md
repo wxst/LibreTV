@@ -2,6 +2,20 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.2.61 - 2026-12-10
+
+### Fixed
+
+- Ad breaks are now removed even when the ad files are named exactly like the episode's own (same directory, same 32-character names).
+  - Example: 好莱坞往事 on 优质资源 had five 16–18 s ads, at 8:16, 30:12, 60:30, 100:47 and at the end. 非凡 has the same kind.
+  - A short break (≤ 60 s, next to stretches of the episode of at least 2 minutes) now counts as an ad when either:
+    - the same clip comes back: another short break has the same segment lengths. The ads are the same few clips spliced in again and again under new names.
+    - its frame rate differs: the episode's segment lengths are all whole frames at one rate (for example 23.976 fps), and none of the break's are (for example a 30 fps ad).
+  - A short part of the episode itself (same frame rate, not repeated) is kept.
+- Long films and dramas with more than 6 ad breaks kept all their ads, because the filter gave up above 6 breaks. The limit is now 12, and the 30 %-of-runtime cap still applies.
+  - Several sites splice the same 17.6 s clip in 7–9 times per episode.
+  - Checked on playlists from all reachable sources: every new removal is a known ad clip, and no episode content was removed.
+
 ## 1.2.60 - 2026-11-12
 
 ### Added

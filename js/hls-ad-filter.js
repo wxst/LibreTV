@@ -2,15 +2,25 @@
 //
 // An inserted ad is a short run of segments wrapped in #EXT-X-DISCONTINUITY
 // whose files come from somewhere other than the episode itself: another
-// directory/host, or (same directory) a different file-name length. Anything
-// that does not clearly look like that is left untouched, and when nothing is
-// removed the playlist is returned byte-for-byte.
+// directory/host, or (same directory) a different file-name length.
+// Some sites name the ad files exactly like the episode's, so a short break
+// (at most a minute, next to long stretches of the episode) is also an ad when
+//  - the same clip comes back: another short break has the same segment lengths, or
+//  - its frame rate differs: the episode's segment lengths are whole frames at
+//    one rate (say 23.976 fps) and none of the break's are.
+// Anything that does not clearly look like that is left untouched, and when
+// nothing is removed the playlist is returned byte-for-byte.
 (() => {
     const MAX_BREAK_SECONDS = 120; // a single ad break longer than this is treated as content
     const MAX_AD_SHARE = 0.3; // never drop more than this share of the runtime
-    const MAX_BREAKS = 6; // more "breaks" than this means mixed content, not ads
+    const MAX_BREAKS = 12; // more "breaks" than this means mixed content, not ads (a long film can carry 7–8)
     const MIN_DIR_SHARE = 0.6; // the episode's own directory must clearly dominate
     const MIN_NAME_SHARE = 0.8; // and its file names must share one length
+    const LOOKALIKE_MAX_SECONDS = 60; // ads named like the episode: only breaks this short
+    const CONTENT_MIN_SECONDS = 120; // ... next to stretches of the episode at least this long
+    const FRAME_SECONDS = [1001 / 24000, 1 / 24, 1 / 25, 1001 / 30000, 1 / 30, 1 / 50, 1001 / 60000, 1 / 60];
+    const FRAME_TOLERANCE = 0.0015; // seconds; playlists round lengths to the microsecond or so
+    const MIN_GRID_SHARE = 0.97; // the episode's own segments that must be whole frames
 
     // Tags that describe only the following segment and go away with it.
     const SEGMENT_TAG = /^#(?:EXTINF|EXT-X-BYTERANGE|EXT-X-PROGRAM-DATE-TIME|EXT-X-GAP)\b/;
@@ -75,6 +85,37 @@
         return { key: best, share: sum > 0 ? bestWeight / sum : 0 };
     }
 
+    const seconds = list => list.reduce((sum, seg) => sum + seg.duration, 0);
+    const wholeFrames = (duration, frame) => {
+        const frames = Math.round(duration / frame);
+        return frames > 0 && Math.abs(duration - frames * frame) <= FRAME_TOLERANCE;
+    };
+
+    // Short breaks that are ads although their files are named like the episode's (see the top).
+    function lookalikeAdBlocks(blocks) {
+        const found = new Set();
+        const all = [...blocks].map(([id, list]) => ({ id, list, seconds: seconds(list) }));
+        const content = all.filter(block => block.seconds >= CONTENT_MIN_SECONDS);
+        const short = all.filter(block => block.seconds <= LOOKALIKE_MAX_SECONDS && block.list.length >= 2);
+        if (!content.length || !short.length) return found;
+
+        const signature = block => block.list.map(seg => seg.duration.toFixed(2)).join(',');
+        const repeats = new Map();
+        for (const block of short) repeats.set(signature(block), (repeats.get(signature(block)) || 0) + 1);
+        for (const block of short) if (repeats.get(signature(block)) >= 2) found.add(block.id);
+
+        const own = content.flatMap(block => block.list);
+        const ownSeconds = seconds(own);
+        const episodeFrames = FRAME_SECONDS.filter(frame =>
+            own.reduce((sum, seg) => sum + (wholeFrames(seg.duration, frame) ? seg.duration : 0), 0) >= ownSeconds * MIN_GRID_SHARE);
+        if (episodeFrames.length) {
+            for (const block of short) {
+                if (block.list.every(seg => !episodeFrames.some(frame => wholeFrames(seg.duration, frame)))) found.add(block.id);
+            }
+        }
+        return found;
+    }
+
     function findAdBlocks(segments, total) {
         const weight = seg => seg.duration > 0 ? seg.duration : 1;
         const dir = dominant(segments.map(seg => [seg.where.dir, weight(seg)]));
@@ -92,6 +133,7 @@
             blocks.get(seg.block).push(seg);
         }
         const order = [...blocks.keys()].sort((a, b) => a - b);
+        const lookalikes = lookalikeAdBlocks(blocks);
         const adBlocks = new Set();
         let breaks = 0;
         let breakSeconds = 0;
@@ -99,18 +141,18 @@
         let previousWasAd = false;
         for (const id of order) {
             const list = blocks.get(id);
-            const isAd = list.every(foreign);
+            const isAd = list.every(foreign) || lookalikes.has(id);
             if (!isAd) {
                 previousWasAd = false;
                 continue;
             }
-            const seconds = list.reduce((sum, seg) => sum + seg.duration, 0);
+            const length = seconds(list);
             if (!previousWasAd) {
                 breaks++;
                 breakSeconds = 0;
             }
-            breakSeconds += seconds;
-            removedSeconds += seconds;
+            breakSeconds += length;
+            removedSeconds += length;
             if (breakSeconds > MAX_BREAK_SECONDS || breaks > MAX_BREAKS) return null;
             adBlocks.add(id);
             previousWasAd = true;
