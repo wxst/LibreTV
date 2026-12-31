@@ -4488,7 +4488,7 @@ async function testVideoSourceSpeed(sourceKey, vodId, signal, options = {}) {
             // 添加时间戳防止缓存
             const timestamp = new Date().getTime();
             const cacheBuster = `&_t=${timestamp}`;
-            
+
             // 获取视频详情
             const detailGuard = window.SourceUtils.linkSignals(signal, 8000);
             try {
