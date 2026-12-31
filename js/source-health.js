@@ -102,14 +102,18 @@
         }
     }
 
-    async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 12000, consume = null) {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            return await fetch(url, {
+            const response = await fetch(url, {
                 ...options,
                 signal: controller.signal
             });
+            if (typeof consume === 'function') {
+                return await consume(response);
+            }
+            return response;
         } finally {
             clearTimeout(timeoutId);
         }
@@ -154,20 +158,21 @@
             return JSON.parse(await handleApiRequest(requestUrl));
         }
 
-        const response = await fetchWithTimeout(path, { headers: { Accept: 'application/json' } }, 12000);
-        if (!response) {
-            throw new Error('详情请求被密码保护拦截');
-        }
-        if (response.status === 401) {
-            window.handleAuthExpired?.();
-            await response.body?.cancel?.().catch(() => {});
-            throw new Error('登录已过期，请重新验证');
-        }
-        if (!response.ok) {
-            await response.body?.cancel?.().catch(() => {});
-            throw new Error(`详情请求失败: ${response.status}`);
-        }
-        return response.json();
+        return await fetchWithTimeout(path, { headers: { Accept: 'application/json' } }, 12000, async response => {
+            if (!response) {
+                throw new Error('详情请求被密码保护拦截');
+            }
+            if (response.status === 401) {
+                window.handleAuthExpired?.();
+                await response.body?.cancel?.().catch(() => {});
+                throw new Error('登录已过期，请重新验证');
+            }
+            if (!response.ok) {
+                await response.body?.cancel?.().catch(() => {});
+                throw new Error(`详情请求失败: ${response.status}`);
+            }
+            return await response.json();
+        });
     }
 
     async function readProbeHead(response, maxBytes = 2048) {
@@ -213,57 +218,58 @@
             isM3u8Target = /\.m3u8(?:[?#]|$)/i.test(url);
         }
 
-        let response = null;
-        let bodyRead = false;
         try {
             const proxyUrl = window.PROXY_URL || '/proxy/';
             const proxiedUrl = `${proxyUrl}${encodeURIComponent(url)}?probe=1`;
-            response = await fetchWithTimeout(proxiedUrl, {
+            return await fetchWithTimeout(proxiedUrl, {
                 headers: {
                     Range: 'bytes=0-2048',
                     Accept: isM3u8Target ? 'application/vnd.apple.mpegurl,text/plain,*/*' : '*/*'
                 }
-            }, 12000);
+            }, 12000, async response => {
+                let bodyRead = false;
+                try {
+                    if (response.status === 401) {
+                        window.handleAuthExpired?.();
+                        return { ok: false, message: '登录已过期，请重新验证' };
+                    }
+                    if (!response.ok) {
+                        return { ok: false, message: `m3u8 检测失败: ${response.status}` };
+                    }
 
-            if (response.status === 401) {
-                window.handleAuthExpired?.();
-                return { ok: false, message: '登录已过期，请重新验证' };
-            }
-            if (!response.ok) {
-                return { ok: false, message: `m3u8 检测失败: ${response.status}` };
-            }
+                    const contentType = response.headers?.get?.('Content-Type') || '';
+                    if (/text\/html|application\/json/i.test(contentType)) {
+                        return { ok: false, message: '播放地址返回了错误页面' };
+                    }
 
-            const contentType = response.headers?.get?.('Content-Type') || '';
-            if (/text\/html|application\/json/i.test(contentType)) {
-                return { ok: false, message: '播放地址返回了错误页面' };
-            }
+                    const isPlaylistType = /mpegurl/i.test(contentType);
+                    bodyRead = Boolean(response?.body?.getReader || typeof response?.text === 'function');
+                    const head = (await readProbeHead(response, 2048)).replace(/^\uFEFF?\s*/, '');
+                    if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b)/i.test(head)) {
+                        return { ok: false, message: '播放地址返回了错误页面' };
+                    }
 
-            const isPlaylistType = /mpegurl/i.test(contentType);
-            bodyRead = Boolean(response?.body?.getReader || typeof response?.text === 'function');
-            const head = (await readProbeHead(response, 2048)).replace(/^\uFEFF?\s*/, '');
-            if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b)/i.test(head)) {
-                return { ok: false, message: '播放地址返回了错误页面' };
-            }
+                    if (isM3u8Target || isPlaylistType) {
+                        if (!head || !head.startsWith('#EXTM3U')) {
+                            return { ok: false, message: 'm3u8 格式无效' };
+                        }
+                        return { ok: true, message: 'm3u8 可访问' };
+                    }
 
-            if (isM3u8Target || isPlaylistType) {
-                if (head ? !head.startsWith('#EXTM3U') : !isPlaylistType) {
-                    return { ok: false, message: 'm3u8 格式无效' };
+                    const isMediaType = /^(?:video|audio)\/|application\/(?:octet-stream|mp4|vnd\.apple\.mpegurl|x-mpegurl)|mpegurl/i.test(contentType);
+                    if (!head.startsWith('#EXTM3U') && !isMediaType) {
+                        return { ok: false, message: '响应不是有效的视频流' };
+                    }
+                    return { ok: true, message: '媒体可访问' };
+                } finally {
+                    if (!bodyRead) {
+                        await response?.body?.cancel?.().catch(() => {});
+                    }
                 }
-                return { ok: true, message: 'm3u8 可访问' };
-            }
-
-            const isMediaType = /^(?:video|audio)\/|application\/(?:octet-stream|mp4|vnd\.apple\.mpegurl|x-mpegurl)|mpegurl/i.test(contentType);
-            if (!head.startsWith('#EXTM3U') && !isMediaType) {
-                return { ok: false, message: '响应不是有效的视频流' };
-            }
-            return { ok: true, message: '媒体可访问' };
+            });
         } catch (error) {
             const message = error?.name === 'AbortError' ? 'm3u8 检测超时' : `m3u8 检测失败: ${error?.message || '网络错误'}`;
             return { ok: false, message };
-        } finally {
-            if (!bodyRead) {
-                await response?.body?.cancel?.().catch(() => {});
-            }
         }
     }
 
@@ -293,7 +299,7 @@
         };
 
         try {
-            const searchResults = await searchByAPIAndKeyWord(sourceId, PROBE_QUERY);
+            const searchResults = await searchByAPIAndKeyWord(sourceId, PROBE_QUERY, { maxPages: 1 });
             result.searchOk = Array.isArray(searchResults) && searchResults.length > 0;
             if (!result.searchOk) {
                 result.message = '搜索无结果或源不可达';
@@ -302,7 +308,11 @@
 
             const sample = searchResults.find(item => item?.vod_id) || searchResults[0];
             result.sampleTitle = sample?.vod_name || sample?.title || '';
-            const detailParams = window.getDetailApiParamsForSource(sourceId);
+            const detailParams = window.getDetailApiParamsForSource?.(sourceId) || '';
+            if (!detailParams) {
+                result.message = '资源站配置无效或已删除';
+                return finalizeSourceHealthResult(result, startedAt);
+            }
             const detail = await fetchApiJson(`/api/detail?id=${encodeURIComponent(sample.vod_id)}${detailParams}&_t=${Date.now()}`);
             const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
             result.detailOk = detail?.code === 200 && episodes.length > 0;
@@ -341,35 +351,37 @@
         }
 
         try {
-            const sources = await utils().mapWithConcurrency(sourceList, SOURCE_HEALTH_CONCURRENCY, probeSourceHealth, (_result, _index, completedSources) => {
-                renderSourceHealthSummary({
+            return await withSharedProbeLock('diagnostics', async () => {
+                const sources = await utils().mapWithConcurrency(sourceList, SOURCE_HEALTH_CONCURRENCY, probeSourceHealth, (_result, _index, completedSources) => {
+                    renderSourceHealthSummary({
+                        version: window.SITE_CONFIG?.version || '',
+                        checkedAt,
+                        sources: completedSources,
+                        summary: summarizeSourceHealth(completedSources)
+                    });
+                });
+                const failedSourceIds = sources
+                    .filter(source => source?.status === 'failed')
+                    .map(source => source.id);
+                // Diagnostics only: do not silently mutate selectedAPIs on a single check.
+                const disabledSourceIds = [];
+                if (failedSourceIds.length > 0 && typeof showToast === 'function') {
+                    showToast(`检测到 ${failedSourceIds.length} 个检测失败源，未自动取消勾选（可按需手动调整）`, 'warning');
+                }
+
+                const report = {
                     version: window.SITE_CONFIG?.version || '',
                     checkedAt,
-                    sources: completedSources,
-                    summary: summarizeSourceHealth(completedSources)
-                });
+                    ttlMs: SOURCE_HEALTH_TTL_MS,
+                    sources,
+                    failedSourceIds,
+                    disabledSourceIds,
+                    summary: summarizeSourceHealth(sources)
+                };
+                saveSourceHealthReport(report);
+                renderSourceHealthSummary(report);
+                return report;
             });
-            const failedSourceIds = sources
-                .filter(source => source?.status === 'failed')
-                .map(source => source.id);
-            // Diagnostics only: do not silently mutate selectedAPIs on a single check.
-            const disabledSourceIds = [];
-            if (failedSourceIds.length > 0 && typeof showToast === 'function') {
-                showToast(`检测到 ${failedSourceIds.length} 个检测失败源，未自动取消勾选（可按需手动调整）`, 'warning');
-            }
-
-            const report = {
-                version: window.SITE_CONFIG?.version || '',
-                checkedAt,
-                ttlMs: SOURCE_HEALTH_TTL_MS,
-                sources,
-                failedSourceIds,
-                disabledSourceIds,
-                summary: summarizeSourceHealth(sources)
-            };
-            saveSourceHealthReport(report);
-            renderSourceHealthSummary(report);
-            return report;
         } finally {
             if (button) {
                 button.disabled = false;
@@ -478,7 +490,7 @@
             const probeFits = !siteMap[id]?.adult && !id.startsWith('custom_');
             const forbiddenDays = probeFits ? trailing(list, item => item.status === 'forbidden') : 0;
             const failedDays = trailing(list, probeFits
-                ? item => item.status !== 'ok'
+                ? item => item.status === 'failed' || item.status === 'forbidden'
                 : item => item.status === 'failed' && item.reason === UNREACHABLE);
             let reason = '';
             if (forbiddenDays >= FORBIDDEN_DAYS_TO_DISABLE) reason = '已关闭关键词搜索';
@@ -700,8 +712,10 @@
             if (!result || result.reason === '配置无效') continue;
             if (!sites()[id] && !id.startsWith('custom_')) continue;
             const latencyMs = Math.round(Number(result.searchMs || result.latencyMs || 0));
-            if (result.ok || result.searchOk) {
+            if (result.ok) {
                 entries.push([id, { status: 'ok', reason: '', latencyMs }]);
+            } else if (result.searchOk) {
+                entries.push([id, { status: 'degraded', reason: result.reason || '视频加载失败', latencyMs }]);
             } else if (result.healthStatus === 'forbidden') {
                 entries.push([id, { status: 'forbidden', reason: '已关闭关键词搜索', latencyMs }]);
             } else if (result.reason === UNREACHABLE) {
@@ -819,6 +833,9 @@
             const slow = own.ok && own.kbps > 0 && results[best].kbps > own.kbps * SLOW_RATIO;
             if (!failed && !slow) continue;
             next.splice(next.indexOf(id), 1, best);
+            if (site.family && !next.some(item => siteMap[item]?.family === site.family)) {
+                taken.delete(site.family);
+            }
             if (siteMap[best].family) taken.add(siteMap[best].family);
             swaps.push({ from: id, to: best, reason: failed ? '已无法使用' : '明显变慢' });
         }

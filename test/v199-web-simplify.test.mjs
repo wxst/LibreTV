@@ -361,10 +361,14 @@ test('V32 CSS removes dead rules and consolidates .position-restore-hint and tog
   assert.match(themeCss, /html\.tv-mode\s+\.douban-card:focus/);
   assert.match(themeCss, /html\.tv-mode\s+\[data-douban-card\]:focus/);
 
-  for (const page of ['index.html', 'player.html', 'about.html', 'diagnostics.html', 'offline.html']) {
+  for (const page of ['index.html', 'player.html', 'about.html', 'diagnostics.html']) {
     const html = await readProjectFile(page);
     const stylesPos = html.indexOf('css/styles.css');
     const themePos = html.indexOf('css/theme.css');
     assert.ok(stylesPos >= 0 && themePos > stylesPos, `${page} must load css/theme.css after css/styles.css`);
   }
+  const offlineHtml = await readProjectFile('offline.html');
+  assert.doesNotMatch(offlineHtml, /css\/(?:styles|theme|tailwind)\.css/);
+  assert.doesNotMatch(offlineHtml, /js\//);
+  assert.match(offlineHtml, /<style>[\s\S]*#07070d[\s\S]*<\/style>/);
 });

@@ -180,22 +180,28 @@ test('v1.9.7 V33 app-cast passes seq & deviceId and drops stale TV A stop callba
   env.cast.onResult({ action: 'stop', deviceId: 'tvA', seq: seq2, ok: false, error: 'timeout' });
   assert.equal(env.cast.active, true, 'late stop from TV A must not disconnect active TV B');
 
-  // Reconnect to same TV A (seq 4) and receive stale seq 2 stop -> ignored
+  // Reconnect to same TV A (stops active TV B with seq 4, plays TV A with seq 5) and receive stale seq 2 stop -> ignored
   env.cast.open({ url: 'https://cdn.example/ep1.m3u8', title: '第1集' });
   env.cast.onDevices({ devices });
   pickDevice(env, 0);
-  const seq4 = env.calls[3][5];
-  assert.equal(seq4, 4);
+  assert.equal(env.calls[3][0], 'tvB');
+  assert.equal(env.calls[3][1], 'stop');
+  assert.equal(env.calls[3][5], 4);
+  const seq5 = env.calls[4][5];
+  assert.equal(env.calls[4][0], 'tvA');
+  assert.equal(env.calls[4][1], 'play');
+  assert.equal(seq5, 5);
   env.cast.onResult({ action: 'stop', deviceId: 'tvA', seq: seq2, ok: true });
   assert.equal(env.cast.active, true, 'stale seq stop for same device must be ignored');
 
-  // Matching seq 4 play completes
-  env.cast.onResult({ action: 'play', deviceId: 'tvA', seq: seq4, ok: true });
+  // Matching seq 5 play completes
+  env.cast.onResult({ action: 'play', deviceId: 'tvA', seq: seq5, ok: true });
   assert.equal(env.cast.active, true);
-  // Real stop (seq 5) disconnects cleanly
+  // Real stop (seq 6) disconnects cleanly
   env.cast.stop();
-  const seq5 = env.calls[4][5];
-  env.cast.onResult({ action: 'stop', deviceId: 'tvA', seq: seq5, ok: true });
+  const seq6 = env.calls[5][5];
+  assert.equal(seq6, 6);
+  env.cast.onResult({ action: 'stop', deviceId: 'tvA', seq: seq6, ok: true });
   assert.equal(env.cast.active, false);
 });
 

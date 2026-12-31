@@ -2,6 +2,15 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.3 - 2026-12-31
+
+### 修复与优化
+
+- **`js/api.js` 请求信号/超时/状态码加固与统一 `fetchVodDetail`**：为 `handleApiRequest()` 及特殊源详情请求透传外部 `AbortSignal` 并接入 10s 超时守卫（`createApiRequestGuard` / `resolveApiErrorStatus`），`window.fetch` 拦截器将 `new Response` 状态码严格收紧至 `200..599` 且排除 `204/205/304`；统一抽离 `fetchVodDetail()` 供播放器与 `QuickPlay` 复用，并在搜索、详情及特殊源等 4 处拦截空自定义源。
+- **播放器历史进度、换源弹窗、`QuickPlay` 与推荐延迟加载**：`js/player.js` 在电影/末集自然播完时正确记录 `completed` 并新增 `resetCurrentHistoryProgress()`，`art.video` `play` 事件复位 `videoHasEnded` 使原页重播/拖回重看可正常落盘并清除 `completed`；换源弹窗（`showSwitchResourceModal` / `testVideoSourceSpeed`）限制页数、复用 `resourceSwitchDetailCache`、展示 `.resource-version-tag` 版本标并保留单集进度；延迟推荐区块加载（`scheduleRecommendationsLoad` / `clearDeferredRecommendationsLoad`），`js/player-recommendations.js` 补充信号联动与请求序号防竞态；`js/quick-play.js` 完善自动播放评分、`onPause` 清理、取消信号联动与 `resolveSwitchIndex()`（新增 `test/v1103-player-core.test.mjs`）。
+- **投屏切设备/抑制本地起播与下载器韧性修复**：`js/app-cast.js` 在切换不同 `deviceId` 时先向旧设备发送 best-effort `stop`（防重复且不阻塞新设备起播）；`js/player.js` 投屏激活切集与 `openAppCast()` 回调同步清除 `art.video.autoplay` / `autoplay` 属性 / `art.option.autoplay`，退投切集后按 `!castingActive` 恢复；`js/cast-receiver.js` 非 HLS 重试保留并恢复 `resumePosition`，代理 `HEAD` 探错增加 5000ms `AbortController` 超时并在切换/`pagehide` 清理监听；`js/player-download.js` 增加单分片 15000ms 超时（`SEGMENT_TIMEOUT_MS`）、密钥请求失败时清理 `keys` 缓存、在 URI 变更/非 range 分片/`#EXT-X-DISCONTINUITY` 时重置 `EXT-X-BYTERANGE` `rangeEnd`、直链 `<a download>` 补充 `target="_blank"`/`rel="noopener noreferrer"` 并放宽 `!remuxer.started` 探测窗口至前 3 段（同步 `test/v197-cast.test.mjs`，新增 `test/v1103-download-cast.test.mjs`）。
+- **TV 遥控器豆瓣卡片、鉴权过期/并发锁、诊断页限页与离线页自包含**：`js/douban.js` 为外层 `.douban-card` 绑定确认点击并给内部 `[data-quick-entry]`/`[data-watch-later]` 补 `stopPropagation()` 防双触发；`js/tv-mode.js` 对 `.douban-card` 等卡片受控放行父子导航（上下键进出操作子按钮、左右键跨卡片浏览）；`js/password.js` 在 `handleAuthExpired()` 同步关闭 `#settingsPanel` 与 `#historyPanel`，并为 `handlePasswordSubmit()` 增加 `passwordSubmitting` 并发提交锁；`js/search.js` `searchByAPIAndKeyWord()` 兼容 `{ onBatch, maxPages, signal }` 与已中止信号短路；`js/source-health.js` 诊断探测传 `{ maxPages: 1 }`、校验 `getDetailApiParamsForSource()` 非空、`fetchWithTimeout()` 在读体完成后才清理超时、空响应体判不可用、`runSourceHealthCheck()` 接入 `withSharedProbeLock('diagnostics', ...)`、`searchOk && !ok` 记为 `'degraded'` 且 `weeklySwaps()` 在旧源 `family` 无剩余成员时释放 `taken`；`offline.html` 移除外部 CSS/JS 改为完全内联暗色自包含（`#07070d`）并重编 `css/tailwind.css`（同步 `test/libretv-defaults.test.mjs`、`test/static-css.test.mjs`、`test/v199-web-simplify.test.mjs`，新增 `test/v1103-web-auth-tv.test.mjs`）。
+
 ## 1.10.2 - 2026-12-31
 
 ### 修复与优化
