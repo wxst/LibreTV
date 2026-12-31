@@ -130,6 +130,10 @@ test('v1.9.5 config-manager validates all CONFIG_STORAGE_KEYS and rejects malfor
       mode: 'manual',
       results: { ysgc: { ok: true, kbps: 1200 } },
       undo: null
+    }),
+    sourceHostsV1: JSON.stringify({
+      'cdn:ffzy-online2.com': 1700000000000,
+      'image:lzipic.com.cn': 1700000000000
     })
   };
 
@@ -172,6 +176,9 @@ test('v1.9.5 config-manager validates all CONFIG_STORAGE_KEYS and rejects malfor
     ['videoSearchHistory', JSON.stringify([{}])],
     ['watchLaterV1', JSON.stringify([{}])],
     ['customAPIs', JSON.stringify([{ url: 'https://a.example', isAdult: 'yes' }])],
+    ['sourceHostsV1', JSON.stringify({ 'bad:ffzy.com': 100 })],
+    ['sourceHostsV1', JSON.stringify({ 'cdn:ffzy.com': -1 })],
+    ['sourceHostsV1', JSON.stringify({ 'cdn:bad..host': 100 })],
     ['unknownFutureKey', '"anything"']
   ];
   for (const [key, value] of invalidCases) {

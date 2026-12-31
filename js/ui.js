@@ -69,8 +69,42 @@ function isPanelOutsideClickBlocked(e, panel, triggerButton = null) {
 
 function setPanelVisibility(panel, open) {
     if (!panel) return;
-    panel.classList?.toggle?.('show', Boolean(open));
-    panel.setAttribute?.('aria-hidden', open ? 'false' : 'true');
+    const isOpen = Boolean(open);
+    panel.classList?.toggle?.('show', isOpen);
+    panel.setAttribute?.('aria-hidden', isOpen ? 'false' : 'true');
+    panel.inert = !isOpen;
+    if (isOpen) {
+        panel.removeAttribute?.('inert');
+    } else {
+        panel.setAttribute?.('inert', '');
+    }
+}
+
+function isUiAuthBlocked() {
+    if (typeof window !== 'undefined' && typeof window.isPasswordRequired === 'function' && window.isPasswordRequired()) {
+        return true;
+    }
+    if (typeof window !== 'undefined' && typeof window.isPasswordProtected === 'function' && typeof window.isPasswordVerified === 'function') {
+        return Boolean(window.isPasswordProtected() && !window.isPasswordVerified());
+    }
+    return false;
+}
+
+function resolveHistorySourceName(rawSource) {
+    const key = String(rawSource || '').trim();
+    if (!key) return '未知来源';
+    const sites = typeof window !== 'undefined' && window.API_SITES
+        ? window.API_SITES
+        : (typeof API_SITES !== 'undefined' ? API_SITES : null);
+    if (sites && sites[key]?.name) return sites[key].name;
+    if (key.startsWith('custom_')) {
+        const index = key.slice(7);
+        const info = typeof window !== 'undefined' && typeof window.getCustomApiInfo === 'function'
+            ? window.getCustomApiInfo(index)
+            : (typeof getCustomApiInfo === 'function' ? getCustomApiInfo(index) : null);
+        if (info?.name) return info.name;
+    }
+    return key;
 }
 
 function closeSettingsPanel() {
@@ -450,12 +484,10 @@ function deleteSingleSearchHistory(query) {
 
 // 增加清除搜索历史功能
 function clearSearchHistory() {
-    // 密码保护校验
-    if (window.isPasswordProtected && window.isPasswordVerified) {
-        if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-            showPasswordModal && showPasswordModal();
-            return;
-        }
+    // 密码保护校验（包含未配置主密码时的 isPasswordRequired 拦截）
+    if (isUiAuthBlocked()) {
+        (typeof showPasswordModal === 'function' ? showPasswordModal : window.showPasswordModal)?.();
+        return;
     }
     try {
         localStorage.removeItem(SEARCH_HISTORY_KEY);
@@ -469,12 +501,10 @@ function clearSearchHistory() {
 
 // 历史面板相关函数
 function toggleHistory(e) {
-    // 密码保护校验
-    if (window.isPasswordProtected && window.isPasswordVerified) {
-        if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-            showPasswordModal && showPasswordModal();
-            return;
-        }
+    // 密码保护校验（包含未配置主密码时的 isPasswordRequired 拦截）
+    if (isUiAuthBlocked()) {
+        (typeof showPasswordModal === 'function' ? showPasswordModal : window.showPasswordModal)?.();
+        return;
     }
     if (e) e.stopPropagation();
 
@@ -633,7 +663,7 @@ function loadViewingHistory() {
         // 防止XSS（兼容缺失标题或来源的历史记录）
         const safeTitle = escapeHtmlAttr(item.title ?? '');
 
-        const safeSource = escapeHtmlAttr(item.sourceName || '未知来源');
+        const safeSource = escapeHtmlAttr(resolveHistorySourceName(item.sourceName || item.sourceCode));
 
         const episodeNumber = Number(item.episodeIndex);
         const episodeText = Number.isInteger(episodeNumber) && episodeNumber >= 0 ?
@@ -1010,12 +1040,10 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
 // IMPORTANT: videoInfo passed to this function should include a 'showIdentifier' property
 // (ideally `${sourceName}_${vod_id}`), 'sourceName', and 'vod_id'.
 function addToViewingHistory(videoInfo) {
-    // 密码保护校验
-    if (window.isPasswordProtected && window.isPasswordVerified) {
-        if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-            showPasswordModal && showPasswordModal();
-            return;
-        }
+    // 密码保护校验（包含未配置主密码时的 isPasswordRequired 拦截）
+    if (isUiAuthBlocked()) {
+        (typeof showPasswordModal === 'function' ? showPasswordModal : window.showPasswordModal)?.();
+        return;
     }
     try {
         const history = getViewingHistory();
@@ -1105,8 +1133,13 @@ function clearViewingHistory() {
     }
 }
 
-// 点击外部关闭历史面板
+// 点击外部关闭历史面板，并同步侧栏初始 inert 状态
 document.addEventListener('DOMContentLoaded', function() {
+    ['settingsPanel', 'historyPanel'].forEach(id => {
+        const panel = document.getElementById(id);
+        if (panel) setPanelVisibility(panel, Boolean(panel.classList?.contains?.('show')));
+    });
+
     document.addEventListener('click', function(e) {
         const historyPanel = document.getElementById('historyPanel');
         const historyButton = document.querySelector('button[onclick="toggleHistory(event)"]');
@@ -1125,7 +1158,7 @@ function clearLocalStorage() {
         document.body.removeChild(modal);
     }
 
-    // 创建模态框元素（z-[70] 确保清除缓存后的 3 秒刷新提示不会被 z-[65] 密码弹窗遮挡）
+    // 创建模态框元素（clearLocalStorage 以 showModal: false 触发，z-[70] 低于 z-[80] 密码弹窗）
     modal = document.createElement('div');
     modal.id = 'messageBoxModal';
     modal.className = 'fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-[70]';

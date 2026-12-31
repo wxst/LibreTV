@@ -1,6 +1,10 @@
 // 全局变量
 // 本地设置损坏（不是 JSON 或不是数组）时回到默认值，不能让整页脚本因此中断
 function readStoredArray(key, fallback) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.readJson === 'function') {
+        const value = window.SourceUtils.readJson(key, null);
+        return Array.isArray(value) ? value : fallback;
+    }
     try {
         const value = JSON.parse(localStorage.getItem(key) || 'null');
         return Array.isArray(value) ? value : fallback;
@@ -21,10 +25,14 @@ let currentVideoMeta = { year: '', kind: '' };
 // 添加当前视频的标题
 let currentVideoTitle = '';
 let currentSearchResults = [];
+let rawSearchResults = [];
 let currentSearchGroups = [];
 let currentSearchGroupsByKey = new Map();
 let activeSearchRequest = 0;
 let activeSearchController = null;
+let activeSearchPendingSources = new Set();
+let activeSearchCompletedSources = new Set();
+let hasActiveSearchSnapshot = false;
 let searchFilter = window.SearchFilter ? window.SearchFilter.defaultFilter() : null; // 搜索结果的类型/年份/地区筛选与排序
 let lastSearchRender = { query: '', completed: 0, total: 0 };
 let searchFilterBarSignature = '';
@@ -427,10 +435,7 @@ function renderCustomApiFormButtons(isEditing = false) {
 }
 
 function submitCustomApiForm() {
-    if (editingCustomApiIndex !== null) {
-        return updateCustomApi(editingCustomApiIndex);
-    }
-    return addCustomApi();
+    return saveCustomApi(editingCustomApiIndex);
 }
 
 // 编辑自定义API
@@ -453,9 +458,10 @@ function editCustomApi(index) {
     }
 }
 
-// 更新自定义API
-function updateCustomApi(index = editingCustomApiIndex) {
-    if (index === null || index === undefined || index < 0 || index >= customAPIs.length) return;
+// 合并新增与编辑自定义API的校验、保存与状态重置逻辑
+function saveCustomApi(index = null) {
+    const isEditing = index !== null && index !== undefined;
+    if (isEditing && (index < 0 || index >= customAPIs.length)) return;
     const nameInput = document.getElementById('customApiName');
     const urlInput = document.getElementById('customApiUrl');
     const detailInput = document.getElementById('customApiDetail');
@@ -478,17 +484,31 @@ function updateCustomApi(index = editingCustomApiIndex) {
     }
     if (url.endsWith('/')) url = url.slice(0, -1);
     if (detail.endsWith('/')) detail = detail.slice(0, -1);
-    // 保存 detail 字段
-    customAPIs[index] = { name, url, detail, isAdult };
+    const entry = { name, url, detail, isAdult };
+    if (isEditing) {
+        customAPIs[index] = entry;
+    } else {
+        customAPIs.push(entry);
+    }
     localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
+    if (!isEditing) {
+        selectedAPIs.push('custom_' + (customAPIs.length - 1));
+        localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
+    }
     renderCustomAPIsList();
+    if (!isEditing) updateSelectedApiCount();
     checkAdultAPIsSelected();
     window.refreshDoubanAdultTagState?.();
     editingCustomApiIndex = null;
     restoreAddCustomApiButtons();
     resetCustomApiFormFields();
     document.getElementById('addCustomApiForm')?.classList.add('hidden');
-    showToast('已更新自定义API: ' + name, 'success');
+    showToast((isEditing ? '已更新自定义API: ' : '已添加自定义API: ') + name, 'success');
+}
+
+// 更新自定义API（保留全局函数名兼容）
+function updateCustomApi(index = editingCustomApiIndex) {
+    return saveCustomApi(index);
 }
 
 // 取消编辑自定义API
@@ -575,7 +595,19 @@ function selectAllAPIs(selectAll = true, excludeAdult = false) {
         checkbox.checked = selectAll;
     });
 
+    if (!selectAll) {
+        const customCheckboxes = document.querySelectorAll('#customApisList input[type="checkbox"]');
+        customCheckboxes.forEach(checkbox => {
+            checkbox.checked = false;
+        });
+    }
+
     updateSelectedAPIs({ preserveHiddenAdult: Boolean(selectAll && !excludeAdult) });
+    if (!selectAll && selectedAPIs.some(id => id.startsWith('custom_'))) {
+        selectedAPIs = selectedAPIs.filter(id => !id.startsWith('custom_'));
+        localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
+        updateSelectedApiCount();
+    }
     checkAdultAPIsSelected();
 }
 
@@ -603,51 +635,223 @@ function cancelAddCustomApi() {
     }
 }
 
-// 添加自定义API
+// 添加自定义API（保留全局函数名兼容）
 function addCustomApi() {
-    const nameInput = document.getElementById('customApiName');
-    const urlInput = document.getElementById('customApiUrl');
-    const detailInput = document.getElementById('customApiDetail');
-    const isAdultInput = document.getElementById('customApiIsAdult');
-    const name = nameInput.value.trim();
-    let url = urlInput.value.trim();
-    let detail = detailInput ? detailInput.value.trim() : '';
-    const isAdult = isAdultInput ? isAdultInput.checked : false;
-    if (!name || !url) {
-        showToast('请输入API名称和链接', 'warning');
-        return;
-    }
-    if (!/^https?:\/\/.+/.test(url)) {
-        showToast('API链接格式不正确，需以http://或https://开头', 'warning');
-        return;
-    }
-    if (detail && !/^https?:\/\/.+/.test(detail)) {
-        showToast('详情页链接格式不正确，需以http://或https://开头', 'warning');
-        return;
-    }
-    if (url.endsWith('/')) {
-        url = url.slice(0, -1);
-    }
-    if (detail.endsWith('/')) {
-        detail = detail.slice(0, -1);
-    }
-    // 保存 detail 字段
-    customAPIs.push({ name, url, detail, isAdult });
-    localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
-    const newApiIndex = customAPIs.length - 1;
-    selectedAPIs.push('custom_' + newApiIndex);
-    localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
+    return saveCustomApi(null);
+}
 
-    // 重新渲染自定义API列表
-    renderCustomAPIsList();
-    updateSelectedApiCount();
-    checkAdultAPIsSelected();
-    window.refreshDoubanAdultTagState?.();
-    editingCustomApiIndex = null;
-    resetCustomApiFormFields();
-    restoreAddCustomApiButtons();
-    document.getElementById('addCustomApiForm')?.classList.add('hidden');
-    showToast('已添加自定义API: ' + name, 'success');
+function remapCustomSourceId(id, removedIndex) {
+    if (typeof id !== 'string' || !id.startsWith('custom_')) return id;
+    const rawIndex = id.slice(7);
+    if (!/^\d+$/.test(rawIndex)) return id;
+    const currentIndex = Number(rawIndex);
+    if (currentIndex === removedIndex) return null;
+    return currentIndex > removedIndex ? 'custom_' + (currentIndex - 1) : id;
+}
+
+function remapCustomSourceMap(rawObj, removedIndex) {
+    if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return rawObj;
+    const next = {};
+    let changed = false;
+    for (const [key, value] of Object.entries(rawObj)) {
+        const mapped = remapCustomSourceId(key, removedIndex);
+        if (mapped === null) {
+            changed = true;
+            continue;
+        }
+        if (mapped !== key) changed = true;
+        next[mapped] = value;
+    }
+    return changed ? next : rawObj;
+}
+
+function remapCustomSourceList(list, removedIndex) {
+    if (!Array.isArray(list)) return { list, changed: false };
+    const next = [];
+    let changed = false;
+    for (const id of list) {
+        const mapped = remapCustomSourceId(id, removedIndex);
+        if (mapped === null) {
+            changed = true;
+            continue;
+        }
+        if (mapped !== id) changed = true;
+        next.push(mapped);
+    }
+    return { list: next, changed };
+}
+
+function remapCustomSourceStorage(removedIndex) {
+    for (const key of ['sourceHealthHistoryV1', 'sourcePlaybackQualityV1', 'sourceSpeedCache']) {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        try {
+            const parsed = JSON.parse(raw);
+            const next = remapCustomSourceMap(parsed, removedIndex);
+            if (next !== parsed) localStorage.setItem(key, JSON.stringify(next));
+        } catch { /* ignore corrupt storage */ }
+    }
+
+    const reportRaw = localStorage.getItem('sourceHealthReport');
+    if (reportRaw) {
+        try {
+            const report = JSON.parse(reportRaw);
+            if (report && typeof report === 'object') {
+                let changed = false;
+                if (Array.isArray(report.sources)) {
+                    const nextSources = [];
+                    for (const item of report.sources) {
+                        if (!item || typeof item !== 'object') { nextSources.push(item); continue; }
+                        const mapped = remapCustomSourceId(item.id, removedIndex);
+                        if (mapped === null) { changed = true; continue; }
+                        if (mapped !== item.id) { changed = true; nextSources.push({ ...item, id: mapped }); }
+                        else nextSources.push(item);
+                    }
+                    report.sources = nextSources;
+                }
+                for (const listKey of ['failedSourceIds', 'disabledSourceIds']) {
+                    const res = remapCustomSourceList(report[listKey], removedIndex);
+                    if (res.changed) { report[listKey] = res.list; changed = true; }
+                }
+                if (changed) localStorage.setItem('sourceHealthReport', JSON.stringify(report));
+            }
+        } catch { /* ignore corrupt storage */ }
+    }
+
+    const autoRaw = localStorage.getItem('sourceAutopilotV1');
+    if (autoRaw) {
+        try {
+            const auto = JSON.parse(autoRaw);
+            if (auto && typeof auto === 'object') {
+                let changed = false;
+                for (const mapKey of ['kept', 'dismissed', 'disabled']) {
+                    if (auto[mapKey] && typeof auto[mapKey] === 'object') {
+                        const nextMap = remapCustomSourceMap(auto[mapKey], removedIndex);
+                        if (nextMap !== auto[mapKey]) { auto[mapKey] = nextMap; changed = true; }
+                    }
+                }
+                if (auto.disabled && typeof auto.disabled === 'object' && !Array.isArray(auto.disabled)) {
+                    for (const [key, info] of Object.entries(auto.disabled)) {
+                        if (info && typeof info === 'object' && typeof info.replacement === 'string' && info.replacement.startsWith('custom_')) {
+                            const mappedReplacement = remapCustomSourceId(info.replacement, removedIndex);
+                            if (mappedReplacement !== info.replacement) {
+                                auto.disabled[key] = { ...info, replacement: mappedReplacement || '' };
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                const sug = remapCustomSourceList(auto.suggestions, removedIndex);
+                if (sug.changed) { auto.suggestions = sug.list; changed = true; }
+                if (changed) localStorage.setItem('sourceAutopilotV1', JSON.stringify(auto));
+            }
+        } catch { /* ignore corrupt storage */ }
+    }
+
+    const benchRaw = localStorage.getItem('sourceBenchmarkV1');
+    if (benchRaw) {
+        try {
+            const bench = JSON.parse(benchRaw);
+            if (bench && typeof bench === 'object') {
+                let changed = false;
+                if (bench.results && typeof bench.results === 'object') {
+                    const nextResults = remapCustomSourceMap(bench.results, removedIndex);
+                    if (nextResults !== bench.results) { bench.results = nextResults; changed = true; }
+                }
+                if (bench.undo && Array.isArray(bench.undo.selected)) {
+                    const sel = remapCustomSourceList(bench.undo.selected, removedIndex);
+                    if (sel.changed) { bench.undo.selected = sel.list; changed = true; }
+                }
+                if (changed) localStorage.setItem('sourceBenchmarkV1', JSON.stringify(bench));
+            }
+        } catch { /* ignore corrupt storage */ }
+    }
+
+    const historyRaw = localStorage.getItem('viewingHistory');
+    if (historyRaw) {
+        try {
+            const history = JSON.parse(historyRaw);
+            if (Array.isArray(history)) {
+                let changed = false;
+                const nextHistory = [];
+                for (const item of history) {
+                    if (!item || typeof item !== 'object') { nextHistory.push(item); continue; }
+                    const mappedSourceName = remapCustomSourceId(item.sourceName, removedIndex);
+                    const mappedSourceCode = remapCustomSourceId(item.sourceCode, removedIndex);
+                    if (mappedSourceName === null || mappedSourceCode === null) {
+                        changed = true;
+                        continue;
+                    }
+                    let nextItem = item;
+                    if (mappedSourceName !== item.sourceName || mappedSourceCode !== item.sourceCode) {
+                        changed = true;
+                        nextItem = { ...nextItem };
+                        if (mappedSourceName !== item.sourceName) nextItem.sourceName = mappedSourceName;
+                        if (mappedSourceCode !== item.sourceCode) nextItem.sourceCode = mappedSourceCode;
+                    }
+                    if (typeof nextItem.showIdentifier === 'string' && nextItem.showIdentifier.startsWith('custom_')) {
+                        const match = nextItem.showIdentifier.match(/^(custom_\d+)(_.*)?$/);
+                        if (match) {
+                            const mappedPrefix = remapCustomSourceId(match[1], removedIndex);
+                            if (mappedPrefix === null) {
+                                changed = true;
+                                continue;
+                            }
+                            if (mappedPrefix !== match[1]) {
+                                changed = true;
+                                nextItem = { ...nextItem, showIdentifier: `${mappedPrefix}${match[2] || ''}` };
+                            }
+                        }
+                    }
+                    if (typeof nextItem.url === 'string' && /(?:[?&](?:source|source_code)=custom_\d+(?=&|#|$))/.test(nextItem.url)) {
+                        let deletedViaUrl = false;
+                        const nextUrl = nextItem.url.replace(/([?&](?:source|source_code)=)(custom_\d+)(?=&|#|$)/g, (full, prefix, cid) => {
+                            const mappedUrlId = remapCustomSourceId(cid, removedIndex);
+                            if (mappedUrlId === null) {
+                                deletedViaUrl = true;
+                                return full;
+                            }
+                            return `${prefix}${mappedUrlId}`;
+                        });
+                        if (deletedViaUrl) {
+                            changed = true;
+                            continue;
+                        }
+                        if (nextUrl !== nextItem.url) {
+                            changed = true;
+                            nextItem = { ...nextItem, url: nextUrl };
+                        }
+                    }
+                    nextHistory.push(nextItem);
+                }
+                if (changed) localStorage.setItem('viewingHistory', JSON.stringify(nextHistory));
+            }
+        } catch { /* ignore corrupt storage */ }
+    }
+
+    const laterRaw = localStorage.getItem('watchLaterV1');
+    if (laterRaw) {
+        try {
+            const later = JSON.parse(laterRaw);
+            if (Array.isArray(later)) {
+                let changed = false;
+                const nextLater = later.map(item => {
+                    if (!item || typeof item !== 'object' || typeof item.source !== 'string' || !item.source.startsWith('custom_')) return item;
+                    const mapped = remapCustomSourceId(item.source, removedIndex);
+                    if (mapped === null) {
+                        changed = true;
+                        return { ...item, source: '', id: '' };
+                    }
+                    if (mapped !== item.source) {
+                        changed = true;
+                        return { ...item, source: mapped };
+                    }
+                    return item;
+                });
+                if (changed) localStorage.setItem('watchLaterV1', JSON.stringify(nextLater));
+            }
+        } catch { /* ignore corrupt storage */ }
+    }
 }
 
 // 移除自定义API
@@ -660,20 +864,11 @@ function removeCustomApi(index) {
     customAPIs.splice(index, 1);
     localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
 
-    // 从选中列表中移除此API
-    const customApiId = 'custom_' + index;
-    selectedAPIs = selectedAPIs.filter(id => id !== customApiId);
+    // 从选中列表中移除此API并重映射后续 custom_k 索引
+    selectedAPIs = remapCustomSourceList(selectedAPIs, index).list;
 
-    // 更新大于此索引的自定义API索引
-    selectedAPIs = selectedAPIs.map(id => {
-        if (id.startsWith('custom_')) {
-            const currentIndex = parseInt(id.replace('custom_', ''));
-            if (currentIndex > index) {
-                return 'custom_' + (currentIndex - 1);
-            }
-        }
-        return id;
-    });
+    // 同步清理/重映射健康历史、播放历史、测速缓存与稍后看里的 custom_k 索引
+    remapCustomSourceStorage(index);
 
     if (editingCustomApiIndex !== null) {
         if (editingCustomApiIndex === index) {
@@ -795,6 +990,21 @@ function setupEventListeners() {
             if (typeof window.refreshDoubanAdultTagState === 'function') {
                 window.refreshDoubanAdultTagState();
             }
+
+            // 切换黄色过滤开关后立即重新筛选并渲染当前搜索结果
+            const sourceResults = rawSearchResults.length ? rawSearchResults : currentSearchResults;
+            if (sourceResults.length) {
+                currentSearchResults = filterYellowContentResults(sourceResults);
+                currentSearchGroups = typeof LibreExperience !== 'undefined' && LibreExperience?.groupResults
+                    ? LibreExperience.groupResults(currentSearchResults)
+                    : currentSearchResults.map(item => [item]);
+                renderSearchResults(
+                    lastSearchRender.query,
+                    currentSearchGroups,
+                    lastSearchRender.completed,
+                    lastSearchRender.total
+                );
+            }
         });
     }
 
@@ -810,7 +1020,10 @@ function setupEventListeners() {
 // 重置搜索区域
 function resetSearchArea({ pushHistory = true } = {}) {
     cancelActiveSearch();
+    hasActiveSearchSnapshot = false;
+    activeSearchCompletedSources.clear();
     currentSearchResults = [];
+    rawSearchResults = [];
     currentSearchGroups = [];
     currentSearchGroupsByKey = new Map();
     // 清理搜索结果
@@ -904,6 +1117,10 @@ async function search(options = {}) {
     showLoading();
     saveSearchHistory(query);
     let allResults = [];
+    rawSearchResults = [];
+    hasActiveSearchSnapshot = true;
+    activeSearchPendingSources = new Set(searchableApiIds);
+    activeSearchCompletedSources = new Set();
     let completed = 0;
     let loadingVisible = true;
     const resultsArea = document.getElementById('resultsArea');
@@ -924,11 +1141,12 @@ async function search(options = {}) {
         renderRafId = null;
         pendingRender = false;
         if (request !== activeSearchRequest) return;
-        allResults = filterYellowContentResults(allResults);
+        rawSearchResults = [...allResults];
+        const visibleResults = filterYellowContentResults(allResults);
         // 先按片名、来源排好，保证分组和组内来源顺序稳定；展示顺序由 SearchFilter 的排序决定
-        allResults.sort((a,b) => (a.vod_name || '').localeCompare(b.vod_name || '') || (a.source_name || '').localeCompare(b.source_name || ''));
-        currentSearchResults = allResults;
-        currentSearchGroups = LibreExperience.groupResults(allResults);
+        visibleResults.sort((a,b) => (a.vod_name || '').localeCompare(b.vod_name || '') || (a.source_name || '').localeCompare(b.source_name || ''));
+        currentSearchResults = visibleResults;
+        currentSearchGroups = LibreExperience.groupResults(visibleResults);
         renderSearchResults(query, currentSearchGroups, completed, searchableApiIds.length);
         releaseLoading();
     };
@@ -955,6 +1173,8 @@ async function search(options = {}) {
             }, controller.signal);
         } finally {
             if (request !== activeSearchRequest) return;
+            activeSearchPendingSources.delete(apiId);
+            activeSearchCompletedSources.add(apiId);
             completed++;
             update();
         }
@@ -969,11 +1189,42 @@ function cancelActiveSearch() {
     activeSearchRequest++;
     activeSearchController?.abort();
     activeSearchController = null;
+    activeSearchPendingSources.clear();
     hideLoading();
 }
 window.cancelActiveSearch = cancelActiveSearch;
 
-// 搜索结果上方的筛选排序栏：选项从当前结果里统计，选项不变时不重建（避免结果陆续到达时打断正在操作的下拉框）
+// 搜索结果上方的筛选排序栏：选项结构不变时原地更新计数，避免流式到达时重建 DOM 打断下拉框
+function updateSearchFilterBarCounts(bar, groups, options) {
+    const kindCounts = new Map([['', groups.length], ...options.kinds.map(item => [item.value, item.count])]);
+    for (const chip of bar.querySelectorAll?.('[data-filter-kind]') || []) {
+        const value = chip.dataset?.filterKind ?? chip.getAttribute?.('data-filter-kind') ?? '';
+        const count = kindCounts.get(value) || 0;
+        let small = chip.querySelector?.('small');
+        if (count > 0) {
+            if (!small && typeof document.createElement === 'function') {
+                small = document.createElement('small');
+                chip.appendChild?.(small);
+            }
+            if (small && small.textContent !== String(count)) small.textContent = String(count);
+        } else if (small) {
+            small.remove?.();
+        }
+    }
+    const selectLists = { year: options.years, region: options.regions };
+    for (const [key, list] of Object.entries(selectLists)) {
+        const selectEl = bar.querySelector?.(`select[data-filter-key="${key}"]`);
+        if (!selectEl) continue;
+        const countMap = new Map(list.map(item => [item.value, item.count]));
+        for (const optionEl of selectEl.options || selectEl.children || []) {
+            if (!optionEl.value) continue;
+            const count = countMap.get(optionEl.value) || 0;
+            const label = `${optionEl.value}${count ? `（${count}）` : ''}`;
+            if (optionEl.textContent !== label) optionEl.textContent = label;
+        }
+    }
+}
+
 function renderSearchFilterBar(groups) {
     const bar = document.getElementById('searchFilterBar');
     if (!bar || !window.SearchFilter || !searchFilter) return;
@@ -984,9 +1235,19 @@ function renderSearchFilterBar(groups) {
         return;
     }
     const options = window.SearchFilter.options(groups);
-    const signature = JSON.stringify([options, searchFilter]);
+    const signature = JSON.stringify([
+        options.kinds.map(option => option.value),
+        options.years.map(option => option.value),
+        options.regions.map(option => option.value),
+        Boolean(options.hasRatings),
+        Boolean(options.hasUpdates),
+        searchFilter
+    ]);
     bar.hidden = false;
-    if (signature === searchFilterBarSignature) return;
+    if (signature === searchFilterBarSignature) {
+        updateSearchFilterBarCounts(bar, groups, options);
+        return;
+    }
     searchFilterBarSignature = signature;
 
     const chip = (value, label, count) => `<button type="button" class="search-filter-chip ${searchFilter.kind === value ? 'is-active' : ''}"
@@ -1598,6 +1859,11 @@ function refreshMovieSourcePanel(session) {
 }
 
 function movieDetailParams(sourceCode) {
+    if (typeof window !== 'undefined' && typeof window.getDetailApiParamsForSource === 'function') {
+        const params = window.getDetailApiParamsForSource(sourceCode);
+        if (!params) throw new Error('自定义API配置无效');
+        return params;
+    }
     if (!sourceCode.startsWith('custom_')) return `&source=${encodeURIComponent(sourceCode)}`;
     const customApi = getCustomApiInfo(sourceCode.slice(7));
     if (!customApi) throw new Error('自定义API配置无效');
@@ -1660,12 +1926,16 @@ function createMovieSourceSession(id, title, sourceCode) {
         const match = fromSearchResults && currentSearchResults.find(item =>
             item.source_code === key && isSameMovieSource(item, normalizedTitle, year));
         const vodId = key === sourceCode ? id : (match?.vod_id || '');
+        const isStillSearching = activeSearchPendingSources.has(key);
+        const isCompletedMissing = hasActiveSearchSnapshot
+            ? (activeSearchCompletedSources.has(key) && !isStillSearching)
+            : fromSearchResults;
         return {
             sourceCode: key,
             name: movieSourceName(key),
             vodId,
             vodName: key === sourceCode ? title : (match?.vod_name || title),
-            status: vodId ? 'pending' : (fromSearchResults ? 'missing' : 'searching'),
+            status: vodId ? 'pending' : (isCompletedMissing ? 'missing' : 'searching'),
             detailPromise: null,
             speed: null,
             error: ''
@@ -2371,5 +2641,6 @@ function saveSearchResultForLater(keyOrIndex) {
     if (!group?.length) return;
     const item = group[0];
     LibreExperience.addWatchLater({...QuickPlay.logic.identity(item), ...(group.length === 1 ? {source:item.source_code, id:item.vod_id} : {})});
+    window.renderWatchLater?.();
     showToast('已加入稍后看', 'success');
 }
