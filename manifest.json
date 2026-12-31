@@ -8,8 +8,8 @@
   "display": "standalone",
   "orientation": "any",
   "lang": "zh-CN",
-  "background_color": "#0f1622",
-  "theme_color": "#0f1622",
+  "background_color": "#07070d",
+  "theme_color": "#07070d",
   "categories": [
     "entertainment",
     "video"

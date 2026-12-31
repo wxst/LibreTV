@@ -425,70 +425,47 @@ function updateDoubanVisibility() {
     }
 }
 
+function switchDoubanKind(kind) {
+    const targetKind = kind === 'tv' ? 'tv' : 'movie';
+    if (doubanMovieTvCurrentSwitch === targetKind) return;
+    const movieToggle = document.getElementById('douban-movie-toggle');
+    const tvToggle = document.getElementById('douban-tv-toggle');
+    if (movieToggle && tvToggle) {
+        const activeToggle = targetKind === 'movie' ? movieToggle : tvToggle;
+        const inactiveToggle = targetKind === 'movie' ? tvToggle : movieToggle;
+        activeToggle.classList.add('bg-pink-600', 'text-white');
+        activeToggle.classList.remove('text-gray-300');
+        inactiveToggle.classList.remove('bg-pink-600', 'text-white');
+        inactiveToggle.classList.add('text-gray-300');
+    }
+
+    clearDoubanAutoLoadTimer();
+    doubanMovieTvCurrentSwitch = targetKind;
+    doubanCurrentTag = '热门';
+    doubanPageStart = 0;
+    doubanTagTotal = 0;
+
+    // 重新加载豆瓣内容
+    renderDoubanTags(targetKind === 'movie' ? movieTags : tvTags);
+
+    // 换一批按钮事件监听
+    setupDoubanRefreshBtn();
+
+    // 初始加载热门内容
+    if (localStorage.getItem('doubanEnabled') === 'true') {
+        renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+    }
+}
+
 // 渲染电影/电视剧切换器
 function renderDoubanMovieTvSwitch() {
-    // 获取切换按钮元素
     const movieToggle = document.getElementById('douban-movie-toggle');
     const tvToggle = document.getElementById('douban-tv-toggle');
 
-    if (!movieToggle ||!tvToggle) return;
+    if (!movieToggle || !tvToggle) return;
 
-    movieToggle.addEventListener('click', function() {
-        if (doubanMovieTvCurrentSwitch !== 'movie') {
-            // 更新按钮样式
-            movieToggle.classList.add('bg-pink-600', 'text-white');
-            movieToggle.classList.remove('text-gray-300');
-            
-            tvToggle.classList.remove('bg-pink-600', 'text-white');
-            tvToggle.classList.add('text-gray-300');
-            
-            clearDoubanAutoLoadTimer();
-            doubanMovieTvCurrentSwitch = 'movie';
-            doubanCurrentTag = '热门';
-            doubanPageStart = 0;
-            doubanTagTotal = 0;
-
-            // 重新加载豆瓣内容
-            renderDoubanTags(movieTags);
-
-            // 换一批按钮事件监听
-            setupDoubanRefreshBtn();
-            
-            // 初始加载热门内容
-            if (localStorage.getItem('doubanEnabled') === 'true') {
-                renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
-            }
-        }
-    });
-    
-    // 电视剧按钮点击事件
-    tvToggle.addEventListener('click', function() {
-        if (doubanMovieTvCurrentSwitch !== 'tv') {
-            // 更新按钮样式
-            tvToggle.classList.add('bg-pink-600', 'text-white');
-            tvToggle.classList.remove('text-gray-300');
-            
-            movieToggle.classList.remove('bg-pink-600', 'text-white');
-            movieToggle.classList.add('text-gray-300');
-            
-            clearDoubanAutoLoadTimer();
-            doubanMovieTvCurrentSwitch = 'tv';
-            doubanCurrentTag = '热门';
-            doubanPageStart = 0;
-            doubanTagTotal = 0;
-
-            // 重新加载豆瓣内容
-            renderDoubanTags(tvTags);
-
-            // 换一批按钮事件监听
-            setupDoubanRefreshBtn();
-            
-            // 初始加载热门内容
-            if (localStorage.getItem('doubanEnabled') === 'true') {
-                renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
-            }
-        }
-    });
+    movieToggle.addEventListener('click', () => switchDoubanKind('movie'));
+    tvToggle.addEventListener('click', () => switchDoubanKind('tv'));
 }
 
 // 渲染豆瓣标签选择器
@@ -686,14 +663,10 @@ function renderAdultCards(items, container) {
             const safeTitle = escapeHtmlAttr(rawTitle);
             const sourceName = escapeHtmlAttr(item.source_name || '');
             const originalCoverUrl = normalizeImageUrl(item.vod_pic, item.api_url || API_SITES[item.source_code]?.api || '');
-            const safeCoverUrl = escapeHtmlAttr(originalCoverUrl);
 
             card.innerHTML = `
                 <div class="relative w-full aspect-[2/3] overflow-hidden cursor-pointer" data-quick-entry>
-                    <img src="${safeCoverUrl}" data-original-src="${safeCoverUrl}" alt="${safeTitle}"
-                        class="w-full h-full object-cover transition-transform duration-500 hover:scale-110"
-                        onerror="window.setImageProxyFallback(this, this.dataset.originalSrc, '暂无封面')"
-                        loading="lazy" referrerpolicy="no-referrer">
+                    ${buildPosterImageHtml(originalCoverUrl, safeTitle)}
                     <div class="absolute inset-0 bg-gradient-to-t from-black to-transparent opacity-60"></div>
                     <div class="absolute bottom-2 left-2 bg-pink-500/80 text-white text-xs px-2 py-1 rounded-sm">
                         ${ADULT_RECOMMEND_TAG}
@@ -735,6 +708,26 @@ function renderAdultCards(items, container) {
     updateDoubanHiddenNote();
     container.innerHTML = "";
     container.appendChild(fragment);
+}
+
+function buildPosterImageHtml(originalCoverUrl, safeTitle) {
+    if (originalCoverUrl) {
+        const safeCoverUrl = escapeHtmlAttr(originalCoverUrl);
+        return `<img src="${safeCoverUrl}" data-original-src="${safeCoverUrl}" alt="${safeTitle}"
+                        class="w-full h-full object-cover transition-transform duration-500 hover:scale-110"
+                        onerror="window.setImageProxyFallback(this, this.dataset.originalSrc, '暂无封面')"
+                        loading="lazy" referrerpolicy="no-referrer">`;
+    }
+    const placeholderUrl = typeof createImagePlaceholder === 'function'
+        ? createImagePlaceholder('暂无封面')
+        : (typeof window !== 'undefined' && typeof window.createImagePlaceholder === 'function'
+            ? window.createImagePlaceholder('暂无封面')
+            : '');
+    if (placeholderUrl) {
+        return `<img src="${escapeHtmlAttr(placeholderUrl)}" alt="${safeTitle}"
+                        class="w-full h-full object-contain" loading="lazy">`;
+    }
+    return `<div class="w-full h-full flex items-center justify-center bg-[#111827] text-gray-400 text-xs" role="img" aria-label="${safeTitle}">暂无封面</div>`;
 }
 
 async function fetchDoubanData(url) {
@@ -802,15 +795,11 @@ function renderDoubanCards(data, container, options = {}) {
             const safeRate = escapeHtmlAttr(item.rate || '');
             
             const originalCoverUrl = normalizeImageUrl(item.cover);
-            const safeCoverUrl = escapeHtmlAttr(originalCoverUrl);
             
             // 为不同设备优化卡片布局
             card.innerHTML = `
                 <div class="relative w-full aspect-[2/3] overflow-hidden cursor-pointer" data-quick-entry>
-                    <img src="${safeCoverUrl}" data-original-src="${safeCoverUrl}" alt="${safeTitle}"
-                        class="w-full h-full object-cover transition-transform duration-500 hover:scale-110"
-                        onerror="window.setImageProxyFallback(this, this.dataset.originalSrc, '暂无封面')"
-                        loading="lazy" referrerpolicy="no-referrer">
+                    ${buildPosterImageHtml(originalCoverUrl, safeTitle)}
                     <div class="absolute inset-0 bg-gradient-to-t from-black to-transparent opacity-60"></div>
                     ${safeRate ? `<div class="absolute bottom-2 left-2 bg-black/70 text-white text-xs px-2 py-1 rounded-sm">
                         <span class="text-yellow-400">★</span> ${safeRate}
@@ -844,6 +833,7 @@ function renderDoubanCards(data, container, options = {}) {
             card.querySelector('[data-watch-later]')?.addEventListener('click', event => {
                 event?.stopPropagation?.();
                 LibreExperience.addWatchLater({title:item.title,year:item.year || '',kind:resolveDoubanItemKind(item)});
+                window.renderWatchLater?.();
                 showToast('已加入稍后看', 'success');
             });
             card.addEventListener('click', event => {

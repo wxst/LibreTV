@@ -25,7 +25,8 @@ const CONFIG_STORAGE_KEYS = [
     'sourceAutopilotV1',
     'sourceHealthHistoryV1',
     'sourcePlaybackQualityV1',
-    'sourceBenchmarkV1'
+    'sourceBenchmarkV1',
+    'sourceHostsV1'
 ];
 
 // 严格校验历史记录播放链接：仅允许相对路径或同源 http(s) 的 player.html / watch.html
@@ -130,16 +131,20 @@ const CONFIG_SHAPES = {
         (value.light === undefined || isBoolean(value.light)) &&
         (value.mode === undefined || isText(value.mode)) &&
         (value.results === undefined || (isPlainObject(value.results) && Object.values(value.results).every(isPlainObject))) &&
-        (value.undo === undefined || value.undo === null || (isPlainObject(value.undo) && (value.undo.selected === undefined || (Array.isArray(value.undo.selected) && value.undo.selected.every(isText)))))
+        (value.undo === undefined || value.undo === null || (isPlainObject(value.undo) && (value.undo.selected === undefined || (Array.isArray(value.undo.selected) && value.undo.selected.every(isText))))),
+    sourceHostsV1: value => isPlainObject(value) &&
+        Object.entries(value).every(([key, at]) =>
+            /^(?:cdn|image):[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(key) &&
+            isFiniteNumber(at) && at >= 0)
 };
 
-const MAX_DOUBAN_TAG_LENGTH = 24;
+const CONFIG_MAX_DOUBAN_TAG_LENGTH = 24;
 
 function sanitizeTagString(value) {
     return String(value ?? '')
         .replace(/[\u0000-\u001f\u007f]/g, '')
         .trim()
-        .slice(0, MAX_DOUBAN_TAG_LENGTH);
+        .slice(0, CONFIG_MAX_DOUBAN_TAG_LENGTH);
 }
 
 function sanitizeTagList(value) {

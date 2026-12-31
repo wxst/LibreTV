@@ -12,6 +12,10 @@
     const MGTV_WINDOW_BEFORE_MINUTES = 2;
     const MGTV_WINDOW_MINUTES = 12;
     const MGTV_LAZY_STEP_MINUTES = 6;
+    const QIYI_STEP_SECONDS = 300;
+    const QIYI_WINDOW_CHUNKS = 3;
+    const QIYI_LAZY_CHUNKS = 2;
+    const LAZY_PREFETCH_SECONDS = 120;
     const MGTV_LIST_CACHE_LIMIT = 20;
     const SEARCH_CACHE_LIMIT = 50;
     const MAX_TEXT = 40;
@@ -276,30 +280,146 @@
 
     // Busy scenes carry dozens of comments a second: keep the most liked ones, at most `perSecond`
     // in each second, drop very long ones and repeats of the same text close together.
-    function thin(comments, perSecond) {
+    // Incremental cache metadata for chunked streams returned by load()/onPartial so each
+    // non-overlapping segment is cleaned, bucketed, and thinned once instead of O(N^2) re-runs.
+    const incrementalRawMeta = new WeakMap();
+
+    function bucketChunk(comments) {
         const buckets = new Map();
-        for (const item of comments) {
+        for (const item of comments || []) {
             const text = cleanText(item.text);
             if (!text || text.length > MAX_TEXT || !Number.isFinite(item.time) || item.time < 0) continue;
             const second = Math.floor(item.time);
             if (!buckets.has(second)) buckets.set(second, []);
-            buckets.get(second).push({ ...item, text });
+            buckets.get(second).push({ text, time: item.time, color: item.color, likes: item.likes || 0, norm: normalize(text) });
         }
+        for (const list of buckets.values()) {
+            list.sort((a, b) => b.likes - a.likes);
+        }
+        return buckets;
+    }
+
+    function pickSecond(list, perSecond, second, recent) {
+        const picked = [];
+        for (const item of list) {
+            if (picked.length >= perSecond) break;
+            if (recent.has(item.norm) && second - recent.get(item.norm) < 10) continue;
+            recent.set(item.norm, second);
+            picked.push({ text: item.text, time: item.time, color: item.color, mode: 0, _norm: item.norm });
+        }
+        return picked;
+    }
+
+    function stripNorm(items) {
+        return items.map(({ text, time, color: c, mode }) => ({ text, time, color: c, mode }));
+    }
+
+    function thinUncached(comments, perSecond) {
+        const buckets = bucketChunk(comments);
         const recent = new Map();
         const result = [];
         for (const second of [...buckets.keys()].sort((a, b) => a - b)) {
-            const picked = buckets.get(second).sort((a, b) => (b.likes || 0) - (a.likes || 0));
-            let kept = 0;
-            for (const item of picked) {
-                if (kept >= perSecond) break;
-                const key = normalize(item.text);
-                if (recent.has(key) && second - recent.get(key) < 10) continue;
-                recent.set(key, second);
+            for (const item of pickSecond(buckets.get(second), perSecond, second, recent)) {
                 result.push({ text: item.text, time: item.time, color: item.color, mode: 0 });
-                kept++;
             }
         }
         return result;
+    }
+
+    function samePicked(a, b) {
+        if (a === b) return true;
+        if (!a || !b || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (a[i].text !== b[i].text || a[i].time !== b[i].time || a[i].color !== b[i].color) return false;
+        }
+        return true;
+    }
+
+    function mergeChunkIntoState(state, chunk, perSecond) {
+        const chunkBuckets = bucketChunk(chunk);
+        if (!chunkBuckets.size) return;
+        const chunkSeconds = [...chunkBuckets.keys()].sort((a, b) => a - b);
+        const chunkMin = chunkSeconds[0];
+        const chunkMax = chunkSeconds[chunkSeconds.length - 1];
+        const prevMax = state.sortedSeconds.length ? state.sortedSeconds[state.sortedSeconds.length - 1] : -Infinity;
+        let overlaps = false;
+        for (const second of chunkSeconds) {
+            if (state.buckets.has(second)) {
+                overlaps = true;
+                const mergedList = state.buckets.get(second).concat(chunkBuckets.get(second));
+                mergedList.sort((a, b) => b.likes - a.likes);
+                state.buckets.set(second, mergedList);
+            } else {
+                state.buckets.set(second, chunkBuckets.get(second));
+            }
+        }
+
+        // Fast path: non-overlapping segment strictly after all previously processed seconds.
+        if (!overlaps && chunkMin > prevMax) {
+            const recent = new Map();
+            for (let s = Math.max(0, chunkMin - 9); s < chunkMin; s++) {
+                const prevPicked = state.pickedBySecond.get(s);
+                if (!prevPicked) continue;
+                for (const item of prevPicked) recent.set(item._norm, s);
+            }
+            for (const second of chunkSeconds) {
+                const picked = pickSecond(state.buckets.get(second), perSecond, second, recent);
+                state.pickedBySecond.set(second, picked);
+                state.sortedSeconds.push(second);
+                for (const item of stripNorm(picked)) state.merged.push(item);
+            }
+            return;
+        }
+
+        // Out-of-order or overlapping segment: keep sortedSeconds in order and re-evaluate only
+        // the affected window using already-cleaned, already-sorted per-second buckets.
+        state.sortedSeconds = [...state.buckets.keys()].sort((a, b) => a - b);
+        const startIdx = state.sortedSeconds.indexOf(chunkMin);
+        const recent = new Map();
+        for (let i = startIdx - 1; i >= 0; i--) {
+            const s = state.sortedSeconds[i];
+            if (chunkMin - s >= 10) break;
+            const prevPicked = state.pickedBySecond.get(s);
+            if (!prevPicked) continue;
+            for (const item of prevPicked) {
+                if (!recent.has(item._norm)) recent.set(item._norm, s);
+            }
+        }
+        let lastChanged = chunkMax;
+        for (let i = startIdx; i < state.sortedSeconds.length; i++) {
+            const second = state.sortedSeconds[i];
+            const prevPicked = state.pickedBySecond.get(second);
+            const nextPicked = pickSecond(state.buckets.get(second), perSecond, second, recent);
+            state.pickedBySecond.set(second, nextPicked);
+            if (!samePicked(prevPicked, nextPicked)) lastChanged = second;
+            if (second > lastChanged + 9) break;
+        }
+        const rebuilt = [];
+        for (const second of state.sortedSeconds) {
+            const picked = state.pickedBySecond.get(second);
+            if (!picked?.length) continue;
+            for (const item of stripNorm(picked)) rebuilt.push(item);
+        }
+        state.merged = rebuilt;
+    }
+
+    function thin(comments, perSecond) {
+        const meta = comments && typeof comments === 'object' ? incrementalRawMeta.get(comments) : null;
+        if (!meta) return thinUncached(comments, perSecond);
+        let state = meta.streamState.cacheByRate.get(perSecond);
+        if (state && state.processedChunks > meta.chunkCount) {
+            // Snapshot from an earlier tick requested after later chunks arrived.
+            return thinUncached(comments, perSecond);
+        }
+        if (!state) {
+            state = { processedChunks: 0, buckets: new Map(), sortedSeconds: [], pickedBySecond: new Map(), merged: [] };
+            meta.streamState.cacheByRate.set(perSecond, state);
+        }
+        while (state.processedChunks < meta.chunkCount) {
+            mergeChunkIntoState(state, meta.streamState.chunks[state.processedChunks], perSecond);
+            state.processedChunks++;
+        }
+        return state.merged;
     }
 
     function color(value) {
@@ -359,21 +479,51 @@
         return pages.flat().filter(Boolean);
     }
 
-    async function loadQiyi({ id }, { signal, duration, from, onItems }) {
+    function qiyiChunkWindow(from, duration, maxChunks = QIYI_WINDOW_CHUNKS) {
+        const center = Math.max(0, Math.floor((Number(from) || 0) / QIYI_STEP_SECONDS));
+        const hasDuration = Number.isFinite(duration) && duration > 0;
+        if (hasDuration) {
+            const total = Math.max(1, Math.ceil(duration / QIYI_STEP_SECONDS));
+            return Array.from({ length: total }, (_, i) => i);
+        }
+        const start = Math.max(0, center - 1);
+        return Array.from({ length: maxChunks }, (_, i) => start + i);
+    }
+
+    async function fetchQiyiChunks(tvid, chunks, { signal, from, onItems, fetched, inFlight = new Set() }) {
+        const pending = chunks.filter(index => !fetched.has(index) && !inFlight.has(index));
+        if (!pending.length) return [];
+        const path = `https://cmts.iqiyi.com/bullet/${tvid.slice(-4, -2)}/${tvid.slice(-2)}/${tvid}_300_`;
+        const order = nearestFirst(pending.map(index => index * QIYI_STEP_SECONDS), from);
+        const orderedChunks = order.map(i => pending[i]);
+        const pages = await pool(orderedChunks.map(index => async () => {
+            inFlight.add(index);
+            try {
+                const file = await fetch(`${path}${index + 1}.z`, { signal, credentials: 'omit' });
+                if (!file.ok) {
+                    if (file.status === 404) fetched.add(index);
+                    return [];
+                }
+                const stream = file.body.pipeThrough(new DecompressionStream('deflate'));
+                fetched.add(index);
+                return parseIqiyiXml(await new Response(stream).text());
+            } finally {
+                inFlight.delete(index);
+            }
+        }), CONCURRENCY, signal, onItems);
+        return pages.flat().filter(Boolean);
+    }
+
+    async function loadQiyi({ id }, { signal, duration, from, onItems, fetched = new Set(), inFlight = new Set(), state = null }) {
+        if (typeof DecompressionStream === 'undefined') return [];
         const response = await fetch(`https://pcw-api.iq.com/api/decode/${id}?platformId=3&modeCode=intl&langCode=sg`, { signal, credentials: 'omit' });
         // Keep the id as text: some exceed the safe integer range of JSON numbers.
         const tvid = (await response.text()).match(/"data"\s*:\s*"?(\d{5,})/)?.[1];
         if (!tvid) return [];
-        const files = Math.max(1, Math.ceil((duration || 7200) / 300));
-        const path = `https://cmts.iqiyi.com/bullet/${tvid.slice(-4, -2)}/${tvid.slice(-2)}/${tvid}_300_`;
-        const order = nearestFirst(Array.from({ length: files }, (_, i) => i * 300), from);
-        const pages = await pool(order.map(i => async () => {
-            const file = await fetch(`${path}${i + 1}.z`, { signal, credentials: 'omit' });
-            if (!file.ok) return [];
-            const stream = file.body.pipeThrough(new DecompressionStream('deflate'));
-            return parseIqiyiXml(await new Response(stream).text());
-        }), CONCURRENCY, signal, onItems);
-        return pages.flat().filter(Boolean);
+        if (state) state.tvid = tvid;
+        // When duration is unknown, fetch a bounded window around playback instead of 24 blind requests.
+        const chunks = qiyiChunkWindow(from, duration, QIYI_WINDOW_CHUNKS);
+        return fetchQiyiChunks(tvid, chunks, { signal, from, onItems, fetched, inFlight });
     }
 
     function mgtvMinuteWindow(from, duration, maxMinutes = MGTV_WINDOW_MINUTES) {
@@ -491,7 +641,7 @@
     // `thin` picks what is shown, so a density change needs no new download. onPartial gets the same
     // shape while segments are still arriving (those near `from`, the playback position, come first).
     async function load({ title, year, kind, index = 0, episodeName = '', duration = 0, from = 0, signal, onPartial }) {
-        if (!title || typeof DecompressionStream === 'undefined') return null;
+        if (!title) return null;
         const rows = await searchRows(title, signal);
         let row = pickRow(rows, { title, year, kind });
         // 综艺的「沉浸版」在平台上是另一档节目
@@ -507,24 +657,31 @@
         let best = null;
         for (const source of sources) {
             const meta = { site: source.site, siteName: SITE_NAMES[source.site], matched: row.titleTxt };
-            const partialChunks = [];
+            const streamState = { chunks: [], cacheByRate: new Map() };
+            const partialRaw = [];
             let lastPartialAt = 0;
             const onItems = items => {
                 if (!items?.length) return;
-                partialChunks.push(items);
+                streamState.chunks.push(items);
                 if (!best && typeof onPartial === 'function') {
+                    for (const item of items) partialRaw.push(item);
                     const now = Date.now();
                     if (!lastPartialAt || now - lastPartialAt >= 1500) {
                         lastPartialAt = now;
-                        onPartial({ ...meta, raw: partialChunks.flat() });
+                        const snapshot = partialRaw.slice();
+                        incrementalRawMeta.set(snapshot, { streamState, chunkCount: streamState.chunks.length });
+                        onPartial({ ...meta, raw: snapshot });
                     }
                 }
             };
-            const fetched = source.site === 'imgo' ? new Set() : null;
-            const inFlight = source.site === 'imgo' ? new Set() : null;
-            const raw = await LOADERS[source.site](source, { signal, duration, from, onItems, fetched, inFlight }).catch(() => []);
+            const fetched = (source.site === 'imgo' || source.site === 'qiyi') ? new Set() : null;
+            const inFlight = (source.site === 'imgo' || source.site === 'qiyi') ? new Set() : null;
+            const loaderState = source.site === 'qiyi' ? { tvid: '' } : null;
+            const raw = await LOADERS[source.site](source, { signal, duration, from, onItems, fetched, inFlight, state: loaderState }).catch(() => []);
             if (signal?.aborted) return null;
-            if (raw.length > (best?.raw.length || 0)) best = { ...meta, raw, source, fetched, inFlight };
+            if (raw.length > (best?.raw.length || 0)) {
+                best = { ...meta, raw, source, fetched, inFlight, loaderState, streamState };
+            }
             if (raw.length >= ENOUGH) break;
         }
         if (!best) return null;
@@ -535,6 +692,9 @@
             seconds = list.find(item => item.vid === String(best.source.vid))?.seconds || 0;
         }
         const result = { ...best, seconds };
+        if (best.streamState?.chunks.length) {
+            incrementalRawMeta.set(result.raw, { streamState: best.streamState, chunkCount: best.streamState.chunks.length });
+        }
         if (best.site === 'imgo' && best.fetched) {
             const mgtvSource = best.source;
             const fetched = best.fetched;
@@ -542,14 +702,53 @@
             let loadingMore = false;
             result.loadAround = (position, totalDuration = seconds || duration, onUpdate = null) => {
                 if (loadingMore || signal?.aborted) return Promise.resolve(0);
-                const center = Math.max(0, Math.floor((Number(position) || 0) / 60));
-                // Only fetch lazily when the viewer enters or approaches an unfetched minute.
-                if (fetched.has(center) && fetched.has(center + 1)) return Promise.resolve(0);
-                const minutes = mgtvMinuteWindow(position, totalDuration, MGTV_LAZY_STEP_MINUTES)
+                const pos = Math.max(0, Number(position) || 0);
+                const center = Math.floor(pos / 60);
+                const hasDuration = Number.isFinite(totalDuration) && totalDuration > 0;
+                const maxMinute = hasDuration ? Math.max(1, Math.ceil(totalDuration / 60)) : Infinity;
+                let nextUnfetched = center;
+                while (nextUnfetched < maxMinute && fetched.has(nextUnfetched)) nextUnfetched++;
+                if (nextUnfetched >= maxMinute) return Promise.resolve(0);
+                // Prefetch the next window when less than 2 minutes remain in the current fetched range.
+                if (nextUnfetched * 60 - pos >= LAZY_PREFETCH_SECONDS) return Promise.resolve(0);
+                const fetchFrom = nextUnfetched > center ? nextUnfetched * 60 : pos;
+                const minutes = mgtvMinuteWindow(fetchFrom, totalDuration, MGTV_LAZY_STEP_MINUTES)
                     .filter(minute => !fetched.has(minute) && !inFlight.has(minute));
                 if (!minutes.length) return Promise.resolve(0);
                 loadingMore = true;
-                return fetchMgtvMinutes(mgtvSource, minutes, { signal, from: position, fetched, inFlight })
+                return fetchMgtvMinutes(mgtvSource, minutes, { signal, from: fetchFrom, fetched, inFlight })
+                    .then(items => {
+                        if (!signal?.aborted && items.length) {
+                            result.raw = result.raw.concat(items);
+                            onUpdate?.(result);
+                        }
+                        return items.length;
+                    })
+                    .catch(() => 0)
+                    .finally(() => { loadingMore = false; });
+            };
+        } else if (best.site === 'qiyi' && best.fetched && best.loaderState?.tvid && !(Number.isFinite(duration) && duration > 0)) {
+            const tvid = best.loaderState.tvid;
+            const fetched = best.fetched;
+            const inFlight = best.inFlight || new Set();
+            let loadingMore = false;
+            result.loadAround = (position, totalDuration = seconds || duration, onUpdate = null) => {
+                if (loadingMore || signal?.aborted) return Promise.resolve(0);
+                const pos = Math.max(0, Number(position) || 0);
+                const center = Math.floor(pos / QIYI_STEP_SECONDS);
+                const hasDuration = Number.isFinite(totalDuration) && totalDuration > 0;
+                const maxChunk = hasDuration ? Math.max(1, Math.ceil(totalDuration / QIYI_STEP_SECONDS)) : Infinity;
+                let nextUnfetched = center;
+                while (nextUnfetched < maxChunk && fetched.has(nextUnfetched)) nextUnfetched++;
+                if (nextUnfetched >= maxChunk) return Promise.resolve(0);
+                if (nextUnfetched * QIYI_STEP_SECONDS - pos >= LAZY_PREFETCH_SECONDS) return Promise.resolve(0);
+                const chunks = [];
+                for (let idx = nextUnfetched; idx < Math.min(maxChunk, nextUnfetched + QIYI_LAZY_CHUNKS); idx++) {
+                    if (!fetched.has(idx) && !inFlight.has(idx)) chunks.push(idx);
+                }
+                if (!chunks.length) return Promise.resolve(0);
+                loadingMore = true;
+                return fetchQiyiChunks(tvid, chunks, { signal, from: nextUnfetched * QIYI_STEP_SECONDS, fetched, inFlight })
                     .then(items => {
                         if (!signal?.aborted && items.length) {
                             result.raw = result.raw.concat(items);
@@ -564,6 +763,8 @@
         delete result.source;
         delete result.fetched;
         delete result.inFlight;
+        delete result.loaderState;
+        delete result.streamState;
         return result;
     }
 

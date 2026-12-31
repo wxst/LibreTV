@@ -288,7 +288,7 @@ void main() {
     }
 
     // One enhancer per player. host: the player element (.art-video-player); video: its <video>.
-    function create({ host, video, notify = () => {} }) {
+    function create({ host, video, notify = () => {}, onModeChange = null, art = null, setting = null }) {
         function createCanvas() {
             const element = document.createElement('canvas');
             element.className = 'video-enhance-canvas';
@@ -299,6 +299,7 @@ void main() {
         let canvas = createCanvas();
         video.after(canvas);
         let contextLost = false;
+        const settingApi = setting || art?.setting || null;
 
         let gl = null;
         let easu = null;
@@ -325,7 +326,39 @@ void main() {
         let watchdog = 0;
         let quality = null;
         let resizeObserver = null;
+        let filterObserver = null;
         let destroyed = false;
+
+        function syncFilter() {
+            const next = video.style?.filter || '';
+            if (canvas.style.filter !== next) canvas.style.filter = next;
+        }
+
+        function syncModeUI(nextMode, { remember = false } = {}) {
+            const label = MODES[nextMode].label;
+            if (typeof onModeChange === 'function') {
+                try { onModeChange(nextMode, { label, remember }); } catch (error) { console.warn('画质增强状态回调失败:', error); }
+            }
+            if (typeof settingApi?.update === 'function') {
+                try {
+                    settingApi.update({
+                        name: 'video-enhance',
+                        html: '画质增强',
+                        tooltip: label,
+                        selector: Object.entries(MODES).map(([value, item]) => ({
+                            html: item.label,
+                            value,
+                            default: value === nextMode
+                        }))
+                    });
+                } catch (error) { console.warn('更新播放设置失败:', error); }
+            } else if (typeof host?.querySelector === 'function') {
+                try {
+                    const tooltip = host.querySelector('.art-setting-item[data-name="video-enhance"] .art-setting-item-right-tooltip');
+                    if (tooltip) tooltip.textContent = label;
+                } catch { /* ignore DOM lookup errors in minimal hosts */ }
+            }
+        }
 
         function hideCanvas() {
             canvas.hidden = true;
@@ -493,7 +526,7 @@ void main() {
             gl.uniform1f(uniforms.rcas.sharpness, MODES[mode].sharpness);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
             // Follow the brightness gesture of the mobile fullscreen layer.
-            if (canvas.style.filter !== video.style.filter) canvas.style.filter = video.style.filter;
+            syncFilter();
             last = { source: `${width}×${height}`, output: `${size.width}×${size.height}` };
         }
 
@@ -563,7 +596,7 @@ void main() {
             quality = now;
         }
 
-        const redraw = () => { if (mode !== 'off') { render(); if (!usesFrameCallback && !frameRequest) schedule(); } };
+        const redraw = () => { if (mode !== 'off') { syncFilter(); render(); if (!usesFrameCallback && !frameRequest) schedule(); } };
         const onPlay = () => { if (mode !== 'off' && !usesFrameCallback) { stop(); schedule(); startWatchdog(); } };
         const startWatchdog = () => { clearInterval(watchdog); quality = null; watchdog = setInterval(checkPerformance, 4000); };
         ['loadeddata', 'seeked', 'resize', 'pause'].forEach(name => video.addEventListener(name, redraw));
@@ -573,6 +606,16 @@ void main() {
             resizeObserver = new ResizeObserver(redraw);
             resizeObserver.observe(host);
         }
+        if (typeof MutationObserver === 'function') {
+            try {
+                filterObserver = new MutationObserver(() => {
+                    if (mode !== 'off') syncFilter();
+                });
+                filterObserver.observe(video, { attributes: true, attributeFilter: ['style'] });
+            } catch {
+                filterObserver = null;
+            }
+        }
 
         function onContextLost() {
             if (destroyed || mode === 'off') return;
@@ -581,6 +624,7 @@ void main() {
         }
 
         function setMode(next, { remember = true } = {}) {
+            const prevMode = mode;
             const wanted = MODES[next] ? next : 'off';
             if (remember) writeMode(wanted);
             stop();
@@ -590,24 +634,32 @@ void main() {
                 try {
                     if (!setup()) {
                         hideCanvas();
+                        syncFilter();
+                        syncModeUI('off', { remember });
                         notify('这个浏览器不支持 WebGL2，无法开启画质增强');
                         return 'off';
                     }
                 } catch (error) {
                     hideCanvas();
+                    syncFilter();
+                    syncModeUI('off', { remember });
                     console.warn('画质增强初始化失败:', error);
                     notify('画质增强初始化失败，已恢复原画');
                     return 'off';
                 }
                 mode = wanted;
                 maxDpr = MAX_DPR;
+                syncFilter();
                 render();
                 schedule();
                 startWatchdog();
+            } else {
+                syncFilter();
             }
             const on = mode !== 'off';
             canvas.hidden = !on;
             host.classList.toggle('video-enhance-on', on);
+            if (mode !== prevMode) syncModeUI(mode, { remember });
             return mode;
         }
 
@@ -631,6 +683,7 @@ void main() {
                 video.removeEventListener('play', onPlay);
                 window.removeEventListener('resize', redraw);
                 resizeObserver?.disconnect();
+                filterObserver?.disconnect();
                 host.classList.remove('video-enhance-on');
                 gl?.getExtension('WEBGL_lose_context')?.loseContext();
                 canvas.remove();

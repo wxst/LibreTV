@@ -183,6 +183,10 @@
             if (event?.detail?.allowed) onAuthUnlocked();
         };
         const waitAndSchedule = async () => {
+            if (typeof window.whenAuthReady === 'function') {
+                window.whenAuthReady(onAuthUnlocked);
+                return;
+            }
             if (typeof window.waitForPasswordReady === 'function') {
                 await window.waitForPasswordReady();
             }

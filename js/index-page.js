@@ -11,6 +11,10 @@ document.addEventListener('DOMContentLoaded', function() {
     };
 
     const runAfterAuthReady = (callback) => {
+        if (typeof window.whenAuthReady === 'function') {
+            window.whenAuthReady(callback);
+            return;
+        }
         let called = false;
         const invoke = () => {
             if (called) return;
@@ -39,6 +43,9 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // 鉴权完成前不弹出使用声明，避免覆盖登录弹窗；关闭后再通知新手引导/iOS 提示串行展示
     const isDisclaimerVisible = (modal) => {
+        if (typeof window.isElementVisible === 'function') {
+            return window.isElementVisible(modal);
+        }
         if (!modal || modal.hidden) return false;
         const inlineDisplay = modal.style?.display;
         if (inlineDisplay === 'none') return false;

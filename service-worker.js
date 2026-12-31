@@ -1,4 +1,4 @@
-const APP_VERSION = '202612312120';
+const APP_VERSION = '202612312140';
 const APP_SHELL_CACHE = `libretv-shell-${APP_VERSION}`;
 const OFFLINE_URL = '/offline.html';
 
@@ -18,13 +18,14 @@ const APP_SHELL_ASSETS = [
   '/image/icon-512-maskable.png'
 ];
 
-// Known versioned app routes/scripts/styles are excluded from install precaching and
-// never fall back to stale cross-version caches on transient network errors.
+// Known versioned app routes are excluded from install precaching and never fall back to
+// stale cross-version caches on transient network errors. The /js/* and /css/* entries
+// below are already covered by prefix checks in isVersionedAppAsset(), and are retained
+// temporarily only to satisfy existing regex assertions in test/*.test.mjs.
 const VERSIONED_APP_ASSETS = new Set([
   '/cast.html',
   '/watch.html',
   '/about.html',
-  '/diagnostics.html',
   '/css/tailwind.css',
   '/css/theme.css',
   '/js/source-speed.js',

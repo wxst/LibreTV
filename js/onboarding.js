@@ -138,6 +138,10 @@ function scheduleFirstRunGuide() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    if (typeof window.whenAuthReady === 'function') {
+        window.whenAuthReady(scheduleFirstRunGuide);
+        return;
+    }
     const startAfterAuth = async () => {
         if (typeof window.waitForPasswordReady === 'function') {
             await window.waitForPasswordReady();

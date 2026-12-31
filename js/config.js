@@ -5,7 +5,6 @@ if (typeof window !== 'undefined' && typeof window._jsSha256 !== 'function' && t
 }
 
 const PROXY_URL = '/proxy/';    // 适用于 Cloudflare Pages、Node 和 Docker 部署
-// const HOPLAYER_URL = 'https://hoplayer.com/index.html';
 const SEARCH_HISTORY_KEY = 'videoSearchHistory';
 const MAX_HISTORY_ITEMS = 5;
 
@@ -22,7 +21,7 @@ const SITE_CONFIG = {
     url: '',
     description: '免费在线视频搜索与观看平台',
     logo: 'image/logo.png',
-    version: '1.10.3'
+    version: '1.10.4'
 };
 
 const DEFAULT_SELECTED_APIS = ['ysgc', 'ffzy', 'bfzy', 'jszy', 'wujin'];
@@ -380,6 +379,7 @@ window.escapeHtmlAttr = escapeHtmlAttr;
 window.escapeHtml = escapeHtmlAttr;
 window.inlineJsArg = inlineJsArg;
 window.normalizeImageUrl = normalizeImageUrl;
+window.createImagePlaceholder = createImagePlaceholder;
 window.setImageProxyFallback = setImageProxyFallback;
 window.setImagePlaceholder = setImagePlaceholder;
 window.getCustomApiInfo = getCustomApiInfo;
@@ -415,37 +415,9 @@ const API_CONFIG = {
 // 优化后的正则表达式模式
 const M3U8_PATTERN = /\$https?:\/\/[^"'\s]+?\.m3u8/g;
 
-// 添加自定义播放器URL
-const CUSTOM_PLAYER_URL = 'player.html'; // 使用相对路径引用本地player.html
-
-// 增加视频播放相关配置
+// 视频播放相关配置（仅保留当前仍被引用的存储键配置）
 const PLAYER_CONFIG = {
-    autoplay: true,
-    allowFullscreen: true,
-    width: '100%',
-    height: '600',
-    timeout: 15000,  // 播放器加载超时时间
-    filterAds: true,  // 是否启用广告过滤
-    autoPlayNext: true,  // 默认启用自动连播功能
-    adFilteringEnabled: true, // 默认开启分片广告过滤
     adFilteringStorage: 'adFilteringEnabled' // 存储广告过滤设置的键名
-};
-
-// 增加错误信息本地化
-const ERROR_MESSAGES = {
-    NETWORK_ERROR: '网络连接错误，请检查网络设置',
-    TIMEOUT_ERROR: '请求超时，服务器响应时间过长',
-    API_ERROR: 'API接口返回错误，请尝试更换数据源',
-    PLAYER_ERROR: '播放器加载失败，请尝试其他视频源',
-    UNKNOWN_ERROR: '发生未知错误，请刷新页面重试'
-};
-
-// 添加进一步安全设置
-const SECURITY_CONFIG = {
-    enableXSSProtection: true,  // 是否启用XSS保护
-    sanitizeUrls: true,         // 是否清理URL
-    maxQueryLength: 100,        // 最大搜索长度
-    // allowedApiDomains 不再需要，因为所有请求都通过内部代理
 };
 
 // 隐藏内置黄色采集站API的变量
