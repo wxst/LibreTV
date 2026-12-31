@@ -29,7 +29,7 @@
 </head>
 <body class="page-bg text-white">
     <!-- 历史记录面板 -->
-    <div id="historyPanel" class="history-panel fixed left-0 top-0 h-full p-5 z-40 transform -translate-x-full transition-transform duration-300" aria-label="观看历史" aria-hidden="true" inert>
+    <div id="historyPanel" class="history-panel fixed left-0 top-0 h-full p-5 z-40 transform -translate-x-full" aria-label="观看历史" aria-hidden="true" inert>
         <div class="lt-panel-head lt-panel-head-left">
             <button onclick="toggleHistory()" class="close-btn" aria-label="关闭观看历史">
                 <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
@@ -116,7 +116,7 @@
 
             <!-- 自定义API管理区域（默认折叠） -->
             <details class="lt-card lt-card-details">
-                <summary class="lt-card-summary">
+                <summary class="lt-card-summary" tabindex="0">
                     <span class="lt-card-title" style="margin-bottom:0">自定义API</span>
                 </summary>
                 <div class="lt-card-details-body">
@@ -149,7 +149,7 @@
 
             <!-- 路由器直连规则（默认折叠） -->
             <details class="lt-card lt-card-details">
-                <summary class="lt-card-summary">
+                <summary class="lt-card-summary" tabindex="0">
                     <span class="lt-card-title" style="margin-bottom:0">路由器直连规则</span>
                 </summary>
                 <div class="lt-card-details-body">
@@ -207,7 +207,7 @@
 
             <!-- 设置密码（本设备生效，默认未设置，默认折叠） -->
             <details class="lt-card lt-card-details">
-                <summary class="lt-card-summary">
+                <summary class="lt-card-summary" tabindex="0">
                     <span class="lt-card-title" style="margin-bottom:0">设置密码</span>
                 </summary>
                 <div class="lt-card-details-body">

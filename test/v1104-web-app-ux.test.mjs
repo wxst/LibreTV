@@ -207,6 +207,8 @@ test('v1.10.4 P2 #20: drawers toggle inert on open/close, init inert on DOMConte
 
   assert.match(indexHtml, /<meta name="theme-color" content="#0f1622">/, 'theme-color must remain unchanged for integration step');
   assert.match(indexHtml, /id="historyPanel"[^>]*aria-hidden="true"\s+inert>/);
+  assert.doesNotMatch(indexHtml, /id="historyPanel"[^>]*transition-transform/);
+  assert.doesNotMatch(indexHtml, /id="historyPanel"[^>]*duration-300/);
   assert.match(indexHtml, /id="settingsPanel"[^>]*aria-hidden="true"\s+inert>/);
 
   assert.match(css, /\.settings-panel\s*\{[^}]*visibility:\s*hidden;[^}]*visibility 0s linear 0\.3s/);
@@ -541,6 +543,7 @@ test('v1.10.4 P2 #24a/b: selectAllAPIs(false) clears custom sources and removeCu
     sourceAutopilotV1: JSON.stringify({
       kept: { custom_0: true, custom_1: true },
       dismissed: { custom_1: 12345 },
+      disabled: { custom_0: { at: 1, reason: 'err', replacement: 'custom_1' }, custom_1: { at: 2, reason: 'slow', replacement: 'custom_0' } },
       suggestions: ['custom_0', 'custom_1', 'ysgc']
     }),
     sourceBenchmarkV1: JSON.stringify({
@@ -548,8 +551,10 @@ test('v1.10.4 P2 #24a/b: selectAllAPIs(false) clears custom sources and removeCu
       undo: { selected: ['custom_0', 'custom_1', 'ysgc'] }
     }),
     viewingHistory: JSON.stringify([
-      { title: 'Deleted', sourceName: 'custom_0', sourceCode: 'custom_0', showIdentifier: 'custom_0_10', url: 'player.html?source=custom_0&id=10' },
-      { title: 'Shifted', sourceName: 'custom_1', sourceCode: 'custom_1', showIdentifier: 'custom_1_20', url: 'player.html?source=custom_1&id=20' },
+      { title: 'Deleted', sourceName: 'custom_0', sourceCode: 'custom_0', showIdentifier: 'custom_0_10', url: 'player.html?source=custom_0&source_code=custom_0&id=10' },
+      { title: 'DeletedByUrlOnly', sourceName: '未知', sourceCode: '', showIdentifier: 'x_11', url: 'player.html?id=11&source=custom_0&source_code=custom_0' },
+      { title: 'Shifted', sourceName: 'custom_1', sourceCode: 'custom_1', showIdentifier: 'custom_1_20', url: 'player.html?source=custom_1&source_code=custom_1&id=20' },
+      { title: 'MalformedCustom', sourceName: 'custom_1abc', sourceCode: 'custom_1abc', showIdentifier: 's_25', url: 'player.html?id=25' },
       { title: 'Builtin', sourceName: 'ysgc', sourceCode: 'ysgc', showIdentifier: 'ysgc_30', url: 'player.html?source=ysgc&id=30' }
     ]),
     watchLaterV1: JSON.stringify([
@@ -617,16 +622,18 @@ test('v1.10.4 P2 #24a/b: selectAllAPIs(false) clears custom sources and removeCu
   const auto = JSON.parse(storage.getItem('sourceAutopilotV1'));
   assert.deepEqual(auto.kept, { custom_0: true });
   assert.deepEqual(auto.dismissed, { custom_0: 12345 });
+  assert.deepEqual(auto.disabled, { custom_0: { at: 2, reason: 'slow', replacement: '' } });
   assert.deepEqual(auto.suggestions, ['custom_0', 'ysgc']);
   const bench = JSON.parse(storage.getItem('sourceBenchmarkV1'));
   assert.deepEqual(bench.results, { custom_0: { ok: true, kbps: 1200 } });
   assert.deepEqual(bench.undo.selected, ['custom_0', 'ysgc']);
   const history = JSON.parse(storage.getItem('viewingHistory'));
-  assert.equal(history.length, 2);
+  assert.equal(history.length, 3);
   assert.equal(history[0].sourceName, 'custom_0');
   assert.equal(history[0].sourceCode, 'custom_0');
   assert.equal(history[0].showIdentifier, 'custom_0_20');
-  assert.equal(history[0].url, 'player.html?source=custom_0&id=20');
+  assert.equal(history[0].url, 'player.html?source=custom_0&source_code=custom_0&id=20');
+  assert.equal(history[1].sourceName, 'custom_1abc');
   const later = JSON.parse(storage.getItem('watchLaterV1'));
   assert.deepEqual(later, [
     { title: 'L0', source: '', id: '' },
@@ -751,8 +758,24 @@ test('v1.10.4 P2 #24c/d & P2 #21: yellowFilter re-filters live results, in-fligh
   assert.equal(byCode.doneEmpty, 'missing');
   assert.equal(byCode.slow, 'searching');
 
+  // Cancelling search mid-flight keeps 'doneEmpty' as 'missing' and 'slow' as 'searching'
+  sandbox.cancelActiveSearch();
+  sandbox.window.cancelMovieSourceSpeedChecks();
+  const afterCancel = sandbox.createMovieSourceSession('1', '普通电影', 'fast').session;
+  const cancelByCode = Object.fromEntries(afterCancel.entries.map(e => [e.sourceCode, e.status]));
+  assert.equal(cancelByCode.doneEmpty, 'missing');
+  assert.equal(cancelByCode.slow, 'searching');
+
   deferreds.slow.resolve([]);
   await searchPromise;
+  // Also verify newly selected source after search completed stays 'searching'
+  sandbox.setSelectedApiIds(['fast', 'slow', 'doneEmpty', 'lateAdded']);
+  sandbox.window.cancelMovieSourceSpeedChecks();
+  const afterLateAdd = sandbox.createMovieSourceSession('1', '普通电影', 'fast').session;
+  const lateByCode = Object.fromEntries(afterLateAdd.entries.map(e => [e.sourceCode, e.status]));
+  assert.equal(lateByCode.doneEmpty, 'missing');
+  assert.equal(lateByCode.lateAdded, 'searching');
+  sandbox.setSelectedApiIds(['fast', 'slow', 'doneEmpty']);
   assert.equal(resultsCount.textContent, '2');
 
   // Toggle yellow filter ON -> adult item removed immediately from current results
@@ -804,9 +827,9 @@ test('v1.10.4 UX C#5/C#7 & cleanup: config-manager sourceHostsV1, index.html <de
   assert.equal('settingsPasswordV1' in migrated.data, false);
 
   const indexHtml = await read('index.html');
-  assert.match(indexHtml, /<details class="lt-card lt-card-details">\s*<summary class="lt-card-summary">\s*<span class="lt-card-title"[^>]*>自定义API<\/span>\s*<\/summary>/);
-  assert.match(indexHtml, /<details class="lt-card lt-card-details">\s*<summary class="lt-card-summary">\s*<span class="lt-card-title"[^>]*>路由器直连规则<\/span>\s*<\/summary>/);
-  assert.match(indexHtml, /<details class="lt-card lt-card-details">\s*<summary class="lt-card-summary">\s*<span class="lt-card-title"[^>]*>设置密码<\/span>\s*<\/summary>/);
+  assert.match(indexHtml, /<details class="lt-card lt-card-details">\s*<summary class="lt-card-summary" tabindex="0">\s*<span class="lt-card-title"[^>]*>自定义API<\/span>\s*<\/summary>/);
+  assert.match(indexHtml, /<details class="lt-card lt-card-details">\s*<summary class="lt-card-summary" tabindex="0">\s*<span class="lt-card-title"[^>]*>路由器直连规则<\/span>\s*<\/summary>/);
+  assert.match(indexHtml, /<details class="lt-card lt-card-details">\s*<summary class="lt-card-summary" tabindex="0">\s*<span class="lt-card-title"[^>]*>设置密码<\/span>\s*<\/summary>/);
   assert.equal(/<details[^>]*\bopen\b[^>]*class="lt-card lt-card-details"/.test(indexHtml), false);
   assert.equal(/<details class="lt-card lt-card-details"[^>]*\bopen\b/.test(indexHtml), false);
   assert.doesNotMatch(indexHtml, /<summary[^>]*>(?:(?!<\/summary>)[\s\S])*?<button/i);

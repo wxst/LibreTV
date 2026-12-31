@@ -32,6 +32,7 @@ let activeSearchRequest = 0;
 let activeSearchController = null;
 let activeSearchPendingSources = new Set();
 let activeSearchCompletedSources = new Set();
+let hasActiveSearchSnapshot = false;
 let searchFilter = window.SearchFilter ? window.SearchFilter.defaultFilter() : null; // 搜索结果的类型/年份/地区筛选与排序
 let lastSearchRender = { query: '', completed: 0, total: 0 };
 let searchFilterBarSignature = '';
@@ -641,8 +642,9 @@ function addCustomApi() {
 
 function remapCustomSourceId(id, removedIndex) {
     if (typeof id !== 'string' || !id.startsWith('custom_')) return id;
-    const currentIndex = Number.parseInt(id.slice(7), 10);
-    if (!Number.isInteger(currentIndex) || currentIndex < 0) return id;
+    const rawIndex = id.slice(7);
+    if (!/^\d+$/.test(rawIndex)) return id;
+    const currentIndex = Number(rawIndex);
     if (currentIndex === removedIndex) return null;
     return currentIndex > removedIndex ? 'custom_' + (currentIndex - 1) : id;
 }
@@ -722,10 +724,21 @@ function remapCustomSourceStorage(removedIndex) {
             const auto = JSON.parse(autoRaw);
             if (auto && typeof auto === 'object') {
                 let changed = false;
-                for (const mapKey of ['kept', 'dismissed']) {
+                for (const mapKey of ['kept', 'dismissed', 'disabled']) {
                     if (auto[mapKey] && typeof auto[mapKey] === 'object') {
                         const nextMap = remapCustomSourceMap(auto[mapKey], removedIndex);
                         if (nextMap !== auto[mapKey]) { auto[mapKey] = nextMap; changed = true; }
+                    }
+                }
+                if (auto.disabled && typeof auto.disabled === 'object' && !Array.isArray(auto.disabled)) {
+                    for (const [key, info] of Object.entries(auto.disabled)) {
+                        if (info && typeof info === 'object' && typeof info.replacement === 'string' && info.replacement.startsWith('custom_')) {
+                            const mappedReplacement = remapCustomSourceId(info.replacement, removedIndex);
+                            if (mappedReplacement !== info.replacement) {
+                                auto.disabled[key] = { ...info, replacement: mappedReplacement || '' };
+                                changed = true;
+                            }
+                        }
                     }
                 }
                 const sug = remapCustomSourceList(auto.suggestions, removedIndex);
@@ -790,11 +803,20 @@ function remapCustomSourceStorage(removedIndex) {
                             }
                         }
                     }
-                    if (typeof nextItem.url === 'string' && nextItem.url.includes('source=custom_')) {
-                        const nextUrl = nextItem.url.replace(/([?&]source=)(custom_\d+)(?=&|#|$)/, (full, prefix, cid) => {
+                    if (typeof nextItem.url === 'string' && /(?:[?&](?:source|source_code)=custom_\d+(?=&|#|$))/.test(nextItem.url)) {
+                        let deletedViaUrl = false;
+                        const nextUrl = nextItem.url.replace(/([?&](?:source|source_code)=)(custom_\d+)(?=&|#|$)/g, (full, prefix, cid) => {
                             const mappedUrlId = remapCustomSourceId(cid, removedIndex);
-                            return mappedUrlId === null ? full : `${prefix}${mappedUrlId}`;
+                            if (mappedUrlId === null) {
+                                deletedViaUrl = true;
+                                return full;
+                            }
+                            return `${prefix}${mappedUrlId}`;
                         });
+                        if (deletedViaUrl) {
+                            changed = true;
+                            continue;
+                        }
                         if (nextUrl !== nextItem.url) {
                             changed = true;
                             nextItem = { ...nextItem, url: nextUrl };
@@ -998,6 +1020,8 @@ function setupEventListeners() {
 // 重置搜索区域
 function resetSearchArea({ pushHistory = true } = {}) {
     cancelActiveSearch();
+    hasActiveSearchSnapshot = false;
+    activeSearchCompletedSources.clear();
     currentSearchResults = [];
     rawSearchResults = [];
     currentSearchGroups = [];
@@ -1094,6 +1118,7 @@ async function search(options = {}) {
     saveSearchHistory(query);
     let allResults = [];
     rawSearchResults = [];
+    hasActiveSearchSnapshot = true;
     activeSearchPendingSources = new Set(searchableApiIds);
     activeSearchCompletedSources = new Set();
     let completed = 0;
@@ -1165,7 +1190,6 @@ function cancelActiveSearch() {
     activeSearchController?.abort();
     activeSearchController = null;
     activeSearchPendingSources.clear();
-    activeSearchCompletedSources.clear();
     hideLoading();
 }
 window.cancelActiveSearch = cancelActiveSearch;
@@ -1903,12 +1927,15 @@ function createMovieSourceSession(id, title, sourceCode) {
             item.source_code === key && isSameMovieSource(item, normalizedTitle, year));
         const vodId = key === sourceCode ? id : (match?.vod_id || '');
         const isStillSearching = activeSearchPendingSources.has(key);
+        const isCompletedMissing = hasActiveSearchSnapshot
+            ? (activeSearchCompletedSources.has(key) && !isStillSearching)
+            : fromSearchResults;
         return {
             sourceCode: key,
             name: movieSourceName(key),
             vodId,
             vodName: key === sourceCode ? title : (match?.vod_name || title),
-            status: vodId ? 'pending' : (isStillSearching ? 'searching' : (fromSearchResults ? 'missing' : 'searching')),
+            status: vodId ? 'pending' : (isCompletedMissing ? 'missing' : 'searching'),
             detailPromise: null,
             speed: null,
             error: ''
