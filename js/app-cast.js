@@ -35,7 +35,7 @@
 
     function isControlSignatureError(error) {
         const msg = String(error?.message || error || '');
-        return /method not found|no matching method|wrong number of arguments|invalid argument|signature|overload|can't be invoked/i.test(msg);
+        return /method not found|no matching method|wrong number of arguments|invalid argument|signature|overload|can't be invoked|error invoking|java method|argument|parameter/i.test(msg);
     }
 
     function resetInFlight() {
@@ -241,7 +241,14 @@
             return;
         }
         const hasDeviceId = Boolean(result && typeof result.deviceId === 'string');
-        const hasSeq = Boolean(result && result.seq !== undefined && result.seq !== null && Number.isFinite(Number(result.seq)));
+        const hasSeq = Boolean(
+            result
+            && result.seq !== undefined
+            && result.seq !== null
+            && result.seq !== ''
+            && typeof result.seq !== 'boolean'
+            && Number.isFinite(Number(result.seq))
+        );
         if (hasDeviceId && result.deviceId !== state.device.id) {
             return;
         }

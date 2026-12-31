@@ -242,6 +242,31 @@ test('v1.9.7 V33 app-cast remains backward compatible with legacy 5-arg APK and 
   assert.equal(fallbackCalls[1].length, 5);
   fallbackEnv.cast.onResult({ action: 'stop', ok: true });
   assert.equal(fallbackEnv.cast.active, false);
+
+  // 3) Empty-string seq is not coerced to numeric 0, and WebView Gin Java Bridge parameter errors fall back
+  const ginCalls = [];
+  const ginEnv = loadCast(castSrc, {
+    controlFn: (...args) => {
+      if (args.length > 5) throw new Error('Error invoking control: incompatible parameter count');
+      ginCalls.push(args);
+    }
+  });
+  ginEnv.cast.open({ url: 'https://cdn.example/ep1.m3u8', title: '第1集' });
+  ginEnv.cast.onDevices({ devices: [{ id: 'tv1', name: '客厅电视' }] });
+  pickDevice(ginEnv, 0);
+  assert.equal(ginCalls.length, 1);
+  assert.equal(ginCalls[0].length, 5, 'Gin Java Bridge parameter error must fall back to 5 args');
+  // Matching play with seq:'' must be treated as missing seq (not 0), so legacy path accepts matching inFlightAction
+  ginEnv.cast.onResult({ action: 'play', seq: '', ok: true });
+  ginEnv.cast.follow({ url: 'https://cdn.example/ep2.m3u8', title: '第2集' });
+  assert.equal(ginCalls.length, 2, 'play with seq:\'\' must clear busy via legacy path so follow dispatches immediately');
+  assert.equal(ginCalls[1][3], '第2集');
+  // Stray stop with seq:'' while inFlightAction is 'play' must still be ignored
+  ginEnv.cast.onResult({ action: 'stop', seq: '', ok: false });
+  assert.equal(ginEnv.cast.active, true);
+  // Real stop with seq:0 does not match inFlightSeq (2) and must be ignored
+  ginEnv.cast.onResult({ action: 'stop', seq: 0, ok: false });
+  assert.equal(ginEnv.cast.active, true);
 });
 
 test('v1.9.7 V33-V37 Android source contracts and version 1.2.3 bump', async () => {
@@ -258,6 +283,8 @@ test('v1.9.7 V33-V37 Android source contracts and version 1.2.3 bump', async () 
   assert.match(activity, /public void control\(String deviceId, String action, String url, String title, double seconds, int seq\)/);
   assert.match(activity, /result\.put\("deviceId",\s*deviceId == null \? "" : deviceId\)/);
   assert.match(activity, /result\.put\("seq",\s*seq\.intValue\(\)\)/);
+  assert.match(activity, /if\s*\(\s*latest != null && order < latest\s*\)/);
+  assert.doesNotMatch(activity, /!"stop"\.equals\(safeAction\)\s*&&\s*latest != null/);
 
   // V34: separate discover/control/stop executors shutdown in onDestroy
   assert.match(activity, /discoverExecutor\s*=\s*Executors\.newSingleThreadExecutor/);

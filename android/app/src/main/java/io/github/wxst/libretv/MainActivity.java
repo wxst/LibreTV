@@ -843,7 +843,7 @@ public class MainActivity extends Activity {
                     JSONObject result = baseResult(safeDeviceId, safeAction, seq);
                     try {
                         Long latest = latestDeviceOrder.get(safeDeviceId);
-                        if (!"stop".equals(safeAction) && latest != null && order < latest) {
+                        if (latest != null && order < latest) {
                             result.put("ok", false).put("error", "cancelled");
                             callPage("onResult", result);
                             return;
