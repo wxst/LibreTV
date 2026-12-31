@@ -439,11 +439,11 @@ test('v1.8.0 server.mjs enforces concurrency 429, trailing-dot SSRF, ETag/304, 4
   assert.match(home.headers['content-security-policy'] || '', /default-src 'self'/);
   assert.equal(home.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
   assert.equal(home.headers['x-xss-protection'], undefined);
-  assert.match(home.headers.etag || '', /^W\/"/);
+  assert.equal(home.headers['cache-control'], 'no-store');
+  assert.equal(home.headers.etag, undefined);
+  assert.equal(home.headers['last-modified'], undefined);
 
-  // ETag / 304 on pre-rendered HTML and static files
-  const home304 = await rawHttpRequest({ port, path: '/', headers: { 'If-None-Match': home.headers.etag } });
-  assert.equal(home304.status, 304);
+  // ETag / 304 on static files (pre-rendered entry HTML stays no-store aligned with CF)
   const cfg = await rawHttpRequest({ port, path: '/js/config.js' });
   assert.equal(cfg.status, 200);
   assert.match(cfg.headers.etag || '', /^W\/"/);

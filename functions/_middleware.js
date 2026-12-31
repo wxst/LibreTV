@@ -40,8 +40,7 @@ const ALLOWED_STATIC_PATHS = new Set([
   '/manifest.json',
   '/robots.txt',
   '/service-worker.js',
-  '/VERSION.txt',
-  '/favicon.ico'
+  '/VERSION.txt'
 ]);
 
 const ALLOWED_PREFIXES = ['/js/', '/css/', '/libs/', '/image/', '/download/'];
@@ -62,7 +61,7 @@ function notFoundResponse(request, parsedUrl = null) {
     'Cache-Control': 'no-store'
   });
   applyBaselineSecurityHeaders(headers, request, parsedUrl);
-  return new Response('Not Found', { status: 404, headers });
+  return new Response(request?.method === 'HEAD' ? null : 'Not Found', { status: 404, headers });
 }
 
 function hasUnsafePathSequence(pathname, decodedPath) {
@@ -179,6 +178,11 @@ export async function onRequest(context) {
   const contentType = response.headers.get('content-type') || '';
   const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
   const emptyStatus = isNullBodyStatus(response.status);
+
+  if (!needsEnvInjection && !isPureStaticHtml && mediaType === 'text/html') {
+    await response.body?.cancel?.().catch(() => {});
+    return notFoundResponse(request, parsedUrl);
+  }
 
   if (needsEnvInjection && mediaType === 'text/html' && !emptyStatus) {
     const html = await response.text();

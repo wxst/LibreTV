@@ -18,7 +18,6 @@ import {
     PERMISSIONS_POLICY,
     PROXY_CONTENT_SECURITY_POLICY,
     buildProxyCacheControl,
-    getMediaType,
     getTargetReferer,
     isActiveContentMediaType,
     isLikelyApiUrl,
@@ -31,11 +30,12 @@ import {
 import {
     M3U8_CONTENT_TYPE,
     M3U8_MAX_CACHE_TTL,
+    M3U8_SNIFF_LIMIT,
     findFallbackPlaylistUrl,
     hasExtXMedia,
+    inspectM3u8Prefix,
     isM3u8ContentType,
     isM3u8Payload,
-    isM3u8Url,
     isMasterPlaylist,
     parseMasterVariants,
     pickHighestBandwidthVariant,
@@ -58,13 +58,7 @@ import {
 // SESSION_SECRET - 可选会话签名密钥
 // --- 配置结束 ---
 
-const MEDIA_FILE_EXTENSIONS = [
-    '.mp4', '.webm', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.f4v', '.m4v', '.m4s', '.3gp', '.3g2', '.ts', '.mts', '.m2ts',
-    '.key',
-    '.mp3', '.wav', '.ogg', '.aac', '.m4a', '.flac', '.wma', '.alac', '.aiff', '.opus',
-    '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff', '.svg', '.avif', '.heic'
-];
-const MEDIA_CONTENT_TYPES = ['video/', 'audio/', 'image/', 'application/octet-stream'];
+// 流式字节前缀嗅探替代扩展名猜测：无后缀分片及 '.m4s' / '.key' 等二进制资源直接透传不经 UTF-8 解码，无后缀 M3U8 仍触发改写。
 const FETCH_TIMEOUT_MS = 15000;
 const PROBE_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
@@ -131,8 +125,142 @@ function isBlockedTargetUrl(urlStr) {
     return !isValidPublicUrl(urlStr);
 }
 
-function limitStreamBytes(body, maxBytes) {
-    if (!body || typeof body.getReader !== 'function') return body;
+function once(fn) {
+    let called = false;
+    return () => {
+        if (called) return;
+        called = true;
+        fn?.();
+    };
+}
+
+function samplePrefixBytes(chunks, limit = M3U8_SNIFF_LIMIT) {
+    if (chunks.length === 1) {
+        return chunks[0].byteLength > limit ? chunks[0].subarray(0, limit) : chunks[0];
+    }
+    let total = 0;
+    for (const chunk of chunks) {
+        total += chunk.byteLength;
+        if (total >= limit) {
+            total = limit;
+            break;
+        }
+    }
+    const sample = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        const copyLen = Math.min(chunk.byteLength, total - offset);
+        if (copyLen > 0) {
+            sample.set(chunk.subarray(0, copyLen), offset);
+            offset += copyLen;
+        }
+        if (offset >= total) break;
+    }
+    return sample;
+}
+
+function wrapStreamWithCleanup(body, onDone) {
+    const finish = once(onDone);
+    if (!body || typeof body.getReader !== 'function') {
+        finish();
+        return body;
+    }
+    const reader = body.getReader();
+    return new ReadableStream({
+        async pull(controller) {
+            try {
+                const { done, value } = await reader.read();
+                if (done) {
+                    reader.releaseLock();
+                    finish();
+                    controller.close();
+                    return;
+                }
+                controller.enqueue(value);
+            } catch (error) {
+                try { reader.releaseLock(); } catch {}
+                finish();
+                controller.error(error);
+            }
+        },
+        cancel(reason) {
+            finish();
+            return reader.cancel(reason).finally(() => {
+                try { reader.releaseLock(); } catch {}
+            });
+        }
+    });
+}
+
+function createPrefixPassthroughStream(prefixChunks, reader, reachedEof, onDone) {
+    const finish = once(onDone);
+    let prefixIndex = 0;
+    let eof = reachedEof;
+    if (eof && prefixChunks.length === 0) {
+        try { reader?.releaseLock?.(); } catch {}
+        finish();
+        return new ReadableStream({
+            start(controller) {
+                controller.close();
+            }
+        });
+    }
+    return new ReadableStream({
+        async pull(controller) {
+            if (prefixIndex < prefixChunks.length) {
+                const chunk = prefixChunks[prefixIndex];
+                prefixChunks[prefixIndex] = null;
+                prefixIndex++;
+                controller.enqueue(chunk);
+                if (eof && prefixIndex >= prefixChunks.length) {
+                    try { reader?.releaseLock?.(); } catch {}
+                    finish();
+                    controller.close();
+                }
+                return;
+            }
+            if (eof) {
+                try { reader?.releaseLock?.(); } catch {}
+                finish();
+                controller.close();
+                return;
+            }
+            try {
+                const { done, value } = await reader.read();
+                if (done) {
+                    eof = true;
+                    reader.releaseLock();
+                    finish();
+                    controller.close();
+                    return;
+                }
+                controller.enqueue(value);
+            } catch (error) {
+                try { reader.releaseLock(); } catch {}
+                finish();
+                controller.error(error);
+            }
+        },
+        cancel(reason) {
+            prefixChunks.length = 0;
+            finish();
+            if (eof) {
+                try { reader?.releaseLock?.(); } catch {}
+                return;
+            }
+            return reader.cancel(reason).finally(() => {
+                try { reader.releaseLock(); } catch {}
+            });
+        }
+    });
+}
+
+function limitStreamBytes(body, maxBytes, onDone) {
+    const finish = once(onDone);
+    if (!body || typeof body.getReader !== 'function') {
+        finish();
+        return body;
+    }
     const reader = body.getReader();
     let sent = 0;
     return new ReadableStream({
@@ -140,12 +268,16 @@ function limitStreamBytes(body, maxBytes) {
             try {
                 const { done, value } = await reader.read();
                 if (done) {
+                    reader.releaseLock();
+                    finish();
                     controller.close();
                     return;
                 }
                 const remaining = maxBytes - sent;
                 if (remaining <= 0) {
                     await reader.cancel('probe limit exceeded').catch(() => {});
+                    try { reader.releaseLock(); } catch {}
+                    finish();
                     controller.close();
                     return;
                 }
@@ -153,17 +285,24 @@ function limitStreamBytes(body, maxBytes) {
                     controller.enqueue(value.subarray(0, remaining));
                     sent += remaining;
                     await reader.cancel('probe limit exceeded').catch(() => {});
+                    try { reader.releaseLock(); } catch {}
+                    finish();
                     controller.close();
                     return;
                 }
                 sent += value.byteLength;
                 controller.enqueue(value);
             } catch (error) {
+                try { reader.releaseLock(); } catch {}
+                finish();
                 controller.error(error);
             }
         },
         cancel(reason) {
-            return reader.cancel(reason);
+            finish();
+            return reader.cancel(reason).finally(() => {
+                try { reader.releaseLock(); } catch {}
+            });
         }
     });
 }
@@ -416,13 +555,16 @@ export async function onRequest(context) {
                 return { content: null, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
 
-            const isBinary = isMediaFile(finalUrl, contentType) && !isM3u8ContentType(contentType) && !isM3u8Url(finalUrl);
-            // 二进制媒体和 Range 请求直接流式透传 response.body，避免 128 MB Worker OOM。
-            const streamDirectly = isBinary || Boolean(rangeHeader);
-            let content;
-            if (streamDirectly) {
-                content = response.body;
-            } else {
+            // Range 或非 200 响应直接流式透传 response.body，避免 128 MB Worker OOM，并在流完成/取消时释放 signal 监听。
+            if (Boolean(rangeHeader) || response.status !== 200) {
+                const content = wrapStreamWithCleanup(response.body, cleanup);
+                logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=true`);
+                return { content, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
+            }
+
+            // 显式声明为 M3U8 Content-Type 时缓冲解码并校验 #EXTM3U（兼容伪 M3U8 返回 502 及 2 MiB 上限 413）。
+            if (isM3u8ContentType(contentType)) {
+                let content;
                 try {
                     content = await readResponseTextWithLimit(response, MAX_TEXT_BYTES, {
                         message: '上游响应超过大小限制',
@@ -431,9 +573,107 @@ export async function onRequest(context) {
                 } finally {
                     cleanup();
                 }
+                logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=false`);
+                return { content, contentType, responseHeaders: response.headers, isBinary: false, streamDirectly: false, status: response.status, finalUrl };
             }
-            logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=${streamDirectly}`);
-            return { content, contentType, responseHeaders: response.headers, isBinary, streamDirectly, status: response.status, finalUrl };
+
+            if (!response.body || typeof response.body.getReader !== 'function') {
+                cleanup();
+                logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=true`);
+                return { content: response.body, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
+            }
+
+            // 其余响应通过 ReadableStream 读取首 <=144B 前缀字节调 inspectM3u8Prefix：
+            // 仅命中 #EXTM3U 时才缓冲 UTF-8 解码并改写；其余原样拼接首段字节与剩余流二进制透传（不经 TextDecoder）。
+            const reader = response.body.getReader();
+            const prefixChunks = [];
+            let bufferedBytes = 0;
+            let reachedEof = false;
+            let verdict = 'need_more';
+
+            try {
+                while (verdict === 'need_more' && bufferedBytes < M3U8_SNIFF_LIMIT) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        reachedEof = true;
+                        break;
+                    }
+                    if (value && value.byteLength > 0) {
+                        const bytes = value instanceof Uint8Array
+                            ? value
+                            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+                        prefixChunks.push(bytes);
+                        bufferedBytes += bytes.byteLength;
+                        verdict = inspectM3u8Prefix(samplePrefixBytes(prefixChunks, M3U8_SNIFF_LIMIT));
+                    }
+                }
+            } catch (readError) {
+                try { reader.releaseLock(); } catch {}
+                cleanup();
+                throw readError;
+            }
+
+            if (verdict === 'need_more' && reachedEof && bufferedBytes > 0) {
+                const sample = samplePrefixBytes(prefixChunks, M3U8_SNIFF_LIMIT);
+                const withEol = new Uint8Array(sample.byteLength + 1);
+                withEol.set(sample, 0);
+                withEol[sample.byteLength] = 0x0a;
+                verdict = inspectM3u8Prefix(withEol);
+            }
+
+            if (verdict === 'yes') {
+                try {
+                    const rawLength = response.headers.get('content-length');
+                    if (rawLength !== null && String(rawLength).trim() !== '') {
+                        const declaredLength = Number(rawLength);
+                        if (Number.isFinite(declaredLength) && declaredLength > MAX_TEXT_BYTES) {
+                            if (!reachedEof) await reader.cancel('上游响应超过大小限制').catch(() => {});
+                            const err = new Error('上游响应超过大小限制');
+                            err.status = 413;
+                            throw err;
+                        }
+                    }
+                    if (bufferedBytes > MAX_TEXT_BYTES) {
+                        if (!reachedEof) await reader.cancel('上游响应超过大小限制').catch(() => {});
+                        const err = new Error('上游响应超过大小限制');
+                        err.status = 413;
+                        throw err;
+                    }
+                    const decoder = new TextDecoder('utf-8');
+                    let total = bufferedBytes;
+                    let content = '';
+                    for (const chunk of prefixChunks) {
+                        content += decoder.decode(chunk, { stream: true });
+                    }
+                    while (!reachedEof) {
+                        const { done, value } = await reader.read();
+                        if (done) {
+                            reachedEof = true;
+                            break;
+                        }
+                        if (value && value.byteLength > 0) {
+                            total += value.byteLength;
+                            if (total > MAX_TEXT_BYTES) {
+                                await reader.cancel('上游响应超过大小限制').catch(() => {});
+                                const err = new Error('上游响应超过大小限制');
+                                err.status = 413;
+                                throw err;
+                            }
+                            content += decoder.decode(value, { stream: true });
+                        }
+                    }
+                    content += decoder.decode();
+                    logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=false (sniffed M3U8)`);
+                    return { content, contentType, responseHeaders: response.headers, isBinary: false, streamDirectly: false, status: response.status, finalUrl };
+                } finally {
+                    try { reader.releaseLock(); } catch {}
+                    cleanup();
+                }
+            }
+
+            const passthrough = createPrefixPassthroughStream(prefixChunks, reader, reachedEof, cleanup);
+            logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=true`);
+            return { content: passthrough, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
         } catch (error) {
             if (error?.status === 403 || error?.status === 413 || error?.status === 502) {
                 throw error;
@@ -443,30 +683,6 @@ export async function onRequest(context) {
             err.status = 502;
             throw err;
         }
-    }
-
-    function isMediaFile(targetUrl, contentType) {
-        if (contentType) {
-            const ctLower = getMediaType(contentType);
-            for (const mediaType of MEDIA_CONTENT_TYPES) {
-                if (ctLower.startsWith(mediaType)) {
-                    return true;
-                }
-            }
-        }
-        let pathLower = '';
-        try {
-            pathLower = new URL(targetUrl).pathname.toLowerCase();
-        } catch {
-            pathLower = String(targetUrl || '').toLowerCase();
-        }
-        const urlLower = String(targetUrl || '').toLowerCase();
-        for (const ext of MEDIA_FILE_EXTENSIONS) {
-            if (pathLower.endsWith(ext) || urlLower.endsWith(ext) || urlLower.includes(`${ext}?`)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     function processMediaPlaylist(playlistUrl, content) {
@@ -498,7 +714,9 @@ export async function onRequest(context) {
 
     async function processMasterPlaylist(playlistUrl, content, recursionDepth, env, upstreamCacheControl = '') {
         if (recursionDepth > MAX_RECURSION) {
-            throw new Error(`处理主列表时递归层数过多 (${MAX_RECURSION})`);
+            const err = new Error(`处理主列表时递归层数过多 (${MAX_RECURSION})`);
+            err.status = 502;
+            throw err;
         }
 
         // 存在独立音轨/字幕轨道时保留主列表结构，逐行重写 URI= 与变体地址，避免丢音轨/字幕。
@@ -550,13 +768,8 @@ export async function onRequest(context) {
             finalUrl: variantFinalUrl
         } = await fetchContentWithType(bestVariantUrl);
 
-        if (variantIsBinary || variantStreamed || typeof variantContent !== 'string') {
+        if (variantIsBinary || variantStreamed || typeof variantContent !== 'string' || !isM3u8Payload(variantContent)) {
             await variantContent?.cancel?.().catch(() => {});
-            logDebug(`子列表 ${variantFinalUrl} 返回二进制内容，回退重写主列表。`);
-            return { content: processMediaPlaylist(playlistUrl, content), cacheControl: upstreamCacheControl };
-        }
-
-        if (!isM3u8Payload(variantContent)) {
             logDebug(`获取到的子列表 ${variantFinalUrl} 不是有效的 M3U8 内容 (类型: ${variantContentType})。`);
             const err = new Error('上游返回的子播放列表不是有效的 M3U8 内容');
             err.status = 502;
@@ -615,7 +828,19 @@ export async function onRequest(context) {
                 'Referer': getTargetReferer(targetUrl),
                 'Range': range
             });
-            const { response: upstream, cleanup } = await safeFetch(targetUrl, probeHeaders, isHead ? 'HEAD' : 'GET');
+            let probeFetchResult;
+            try {
+                probeFetchResult = await safeFetch(targetUrl, probeHeaders, isHead ? 'HEAD' : 'GET');
+            } catch (error) {
+                if (error?.status === 403 || error?.status === 413 || error?.status === 502) {
+                    throw error;
+                }
+                logDebug(`测速探针请求失败: ${targetUrl}: ${error.message}`);
+                const err = new Error('上游资源请求失败');
+                err.status = 502;
+                throw err;
+            }
+            const { response: upstream, cleanup } = probeFetchResult;
             if (isUpstreamAuthStatus(upstream.status)) {
                 cleanup();
                 await upstream.body?.cancel?.().catch(() => {});
@@ -633,7 +858,7 @@ export async function onRequest(context) {
                 await upstream.body?.cancel?.().catch(() => {});
                 return createResponse(null, upstream.status, responseHeaders, { probe: true });
             }
-            const cappedBody = limitStreamBytes(upstream.body, PROBE_MAX_BYTES);
+            const cappedBody = limitStreamBytes(upstream.body, PROBE_MAX_BYTES, cleanup);
             return createResponse(cappedBody, upstream.status, responseHeaders, { probe: true });
         }
 
@@ -644,36 +869,40 @@ export async function onRequest(context) {
         const kvNamespace = !rangeHeader && !isHead && !isLikelyApiUrl(targetUrl) ? (env.LIBRETV_PROXY_KV || null) : null;
 
         if (kvNamespace) {
+            let cachedData = null;
             try {
                 const cachedDataJson = await kvNamespace.get(cacheKey);
                 if (cachedDataJson) {
                     logDebug(`[缓存命中] 原始内容: ${targetUrl}`);
-                    const cachedData = JSON.parse(cachedDataJson);
-                    const content = cachedData.body;
-                    const cachedFinalUrl = cachedData.finalUrl || targetUrl;
-                    const cachedCacheControl = typeof cachedData.cacheControl === 'string' ? cachedData.cacheControl : '';
-                    let headers = {};
-                    try { headers = JSON.parse(cachedData.headers); } catch {}
-                    const contentType = headers['content-type'] || headers['Content-Type'] || '';
-
-                    if (!isLikelyApiUrl(cachedFinalUrl) && !isNoStoreContentType(contentType)) {
-                        if (isM3u8Payload(content)) {
-                            const processedM3u8 = await processM3u8Content(cachedFinalUrl, content, 0, env, cachedCacheControl);
-                            return createM3u8Response(processedM3u8.content, processedM3u8.cacheControl, cachedFinalUrl);
-                        }
-                        const cachedHeaders = new Headers(headers);
-                        cachedHeaders.delete('content-encoding');
-                        cachedHeaders.delete('content-length');
-                        if (cachedCacheControl) {
-                            cachedHeaders.set('Cache-Control', cachedCacheControl);
-                        } else {
-                            cachedHeaders.delete('Cache-Control');
-                        }
-                        return createResponse(content, 200, cachedHeaders, { finalUrl: cachedFinalUrl });
-                    }
+                    cachedData = JSON.parse(cachedDataJson);
                 }
             } catch (kvError) {
                 logDebug(`从 KV 读取或解析缓存失败 (${cacheKey}): ${kvError.message}`);
+            }
+
+            if (cachedData && typeof cachedData === 'object') {
+                const content = cachedData.body;
+                const cachedFinalUrl = cachedData.finalUrl || targetUrl;
+                const cachedCacheControl = typeof cachedData.cacheControl === 'string' ? cachedData.cacheControl : '';
+                let headers = {};
+                try { headers = JSON.parse(cachedData.headers); } catch {}
+                const contentType = headers['content-type'] || headers['Content-Type'] || '';
+
+                if (!isLikelyApiUrl(cachedFinalUrl) && !isNoStoreContentType(contentType)) {
+                    if (isM3u8Payload(content)) {
+                        const processedM3u8 = await processM3u8Content(cachedFinalUrl, content, 0, env, cachedCacheControl);
+                        return createM3u8Response(processedM3u8.content, processedM3u8.cacheControl, cachedFinalUrl);
+                    }
+                    const cachedHeaders = new Headers(headers);
+                    cachedHeaders.delete('content-encoding');
+                    cachedHeaders.delete('content-length');
+                    if (cachedCacheControl) {
+                        cachedHeaders.set('Cache-Control', cachedCacheControl);
+                    } else {
+                        cachedHeaders.delete('Cache-Control');
+                    }
+                    return createResponse(content, 200, cachedHeaders, { finalUrl: cachedFinalUrl });
+                }
             }
         }
 

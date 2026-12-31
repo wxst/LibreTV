@@ -260,6 +260,7 @@ const AUTH_BODY_LIMIT_BYTES = 4 * 1024;
 const AUTH_BODY_TIMEOUT_MS = 5000;
 const MAX_CONCURRENT_LOGINS_PER_IP = 2;
 const PROBE_MAX_BYTES = 2 * 1024 * 1024;
+const PROXY_RANGE_WINDOW_BYTES = 16 * 1024 * 1024;
 const API_FETCH_MAX_BYTES = 12 * 1024 * 1024;
 const RETRY_BACKOFF_MIN_MS = 150;
 const RETRY_BACKOFF_MAX_MS = 300;
@@ -468,20 +469,26 @@ function getClientIp(req) {
     const xff = String(req.headers['x-forwarded-for'] || '').trim();
     if (xff) {
       const parts = xff.split(',').map(part => part.trim()).filter(Boolean);
-      if (config.trustProxy.mode === 'list') {
+      if (config.trustProxy.mode === 'list' || config.trustProxy.mode === 'loopback') {
         for (let i = parts.length - 1; i >= 0; i--) {
           const candidate = normalizeIpAddress(parts[i]);
-          if (candidate && !isTrustedProxyAddress(candidate)) {
+          if (!candidate || !net.isIP(candidate)) {
+            break;
+          }
+          if (!isTrustedProxyAddress(candidate)) {
             return candidate;
           }
         }
+      } else if (config.trustProxy.mode === 'always') {
+        const candidate = normalizeIpAddress(parts[parts.length - 1]);
+        if (candidate && net.isIP(candidate)) {
+          return candidate;
+        }
       }
-      const rightmost = parts[parts.length - 1];
-      if (rightmost) return rightmost.startsWith('::ffff:') ? rightmost.slice(7) : rightmost;
     }
   }
-  const raw = String(req.socket?.remoteAddress || 'unknown').trim();
-  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  const raw = normalizeIpAddress(req.socket?.remoteAddress || '');
+  return raw || 'unknown';
 }
 
 function isSecureRequest(req) {
@@ -493,17 +500,35 @@ function isSecureRequest(req) {
   return parts[parts.length - 1] === 'https';
 }
 
+function isInternalUpstreamHost(rawHost) {
+  if (!rawHost) return true;
+  try {
+    const parsed = new URL(`http://${rawHost}`);
+    const hostname = normalizeIpAddress(parsed.hostname);
+    if (!hostname) return true;
+    if (hostname === 'localhost' || hostname === '::1') return true;
+    if (net.isIPv4(hostname) && hostname.startsWith('127.')) return true;
+    if (config.trustProxy.mode === 'list' && net.isIP(hostname) && isTrustedProxyAddress(hostname)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function getExpectedRequestOrigin(req) {
-  let host = '';
-  if (isTrustedProxy(req)) {
+  const rawHost = String(req.headers.host || '').trim();
+  const explicitTrustProxy = config.trustProxy.mode === 'list' || config.trustProxy.mode === 'always';
+  let host = rawHost;
+  if (explicitTrustProxy && isTrustedProxy(req) && isInternalUpstreamHost(rawHost)) {
     const xfh = String(req.headers['x-forwarded-host'] || '').trim();
     if (xfh) {
       const parts = xfh.split(',').map(part => part.trim()).filter(Boolean);
-      host = parts[parts.length - 1] || '';
+      if (parts.length > 0) {
+        host = parts[parts.length - 1];
+      }
     }
-  }
-  if (!host) {
-    host = String(req.headers.host || '').trim();
   }
   if (!host) return '';
   const proto = isSecureRequest(req) ? 'https' : 'http';
@@ -587,7 +612,7 @@ function buildWeakEtag(size, mtimeMs, suffix = '') {
   return suffix ? `W/"${sizeHex}-${mtimeHex}-${suffix}"` : `W/"${sizeHex}-${mtimeHex}"`;
 }
 
-function isNotModified(req, etag, mtimeMs) {
+function isNotModified(req, etag, mtimeMs, { allowIfModifiedSince = true } = {}) {
   const ifNoneMatch = req.headers['if-none-match'];
   if (typeof ifNoneMatch === 'string' && ifNoneMatch.trim()) {
     const trimmed = ifNoneMatch.trim();
@@ -595,6 +620,9 @@ function isNotModified(req, etag, mtimeMs) {
     const stripWeak = tag => tag.trim().replace(/^W\//i, '');
     const target = stripWeak(etag);
     return trimmed.split(',').some(candidate => stripWeak(candidate) === target);
+  }
+  if (!allowIfModifiedSince) {
+    return false;
   }
   const ifModifiedSince = req.headers['if-modified-since'];
   if (typeof ifModifiedSince === 'string' && ifModifiedSince.trim()) {
@@ -612,20 +640,14 @@ function renderPage(filePath) {
   return renderEnvInjection(content, { passwordConfigured: Boolean(canonicalHash) });
 }
 
-// 启动时一次性预渲染入口 HTML，避免每次请求重复读盘与正则替换
+// 启动时一次性预渲染入口 HTML，避免每次请求重复读盘与正则替换；与 CF _middleware.js 对齐发 no-store 且不下发 Last-Modified/ETag
 const PRE_RENDERED_PAGES = new Map();
 for (const pageName of ['index.html', 'player.html', 'diagnostics.html']) {
   const filePath = path.join(__dirname, pageName);
   try {
-    const stat = fs.statSync(filePath);
     const buffer = Buffer.from(renderPage(filePath), 'utf8');
-    const etagBaseSuffix = canonicalHash ? '1' : '0';
     PRE_RENDERED_PAGES.set(pageName, {
       buffer,
-      etagBaseSuffix,
-      etag: buildWeakEtag(buffer.length, stat.mtimeMs, etagBaseSuffix),
-      lastModified: stat.mtime.toUTCString(),
-      mtimeMs: stat.mtimeMs,
       compressed: Object.create(null)
     });
   } catch (error) {
@@ -1303,7 +1325,7 @@ async function serveStaticFile(req, res, realFile, cacheControl) {
     res.setHeader('Content-Security-Policy', HTML_CSP);
   }
 
-  if (!cacheControl.includes('no-store') && isNotModified(req, etag, stat.mtimeMs)) {
+  if (!cacheControl.includes('no-store') && isNotModified(req, etag, stat.mtimeMs, { allowIfModifiedSince: !encoding })) {
     res.statusCode = 304;
     res.end();
     return;
@@ -1499,7 +1521,41 @@ async function tryServeAllowlistedStatic(req, res, rawPathname) {
   return false;
 }
 
+function clampProxyRangeHeader(rawRange, maxBytes = config.proxyMaxBytes) {
+  const trimmed = String(rawRange || '').trim();
+  if (!trimmed) return '';
+  const windowBytes = Math.max(1, Math.min(PROXY_RANGE_WINDOW_BYTES, maxBytes));
+
+  const openMatch = /^bytes=(\d+)-$/i.exec(trimmed);
+  if (openMatch) {
+    const start = Number(openMatch[1]);
+    if (Number.isSafeInteger(start) && start >= 0 && start <= Number.MAX_SAFE_INTEGER - windowBytes) {
+      return `bytes=${start}-${start + windowBytes - 1}`;
+    }
+    return trimmed;
+  }
+
+  const closedMatch = /^bytes=(\d+)-(\d+)$/i.exec(trimmed);
+  if (closedMatch) {
+    const start = Number(closedMatch[1]);
+    const end = Number(closedMatch[2]);
+    if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && end >= start) {
+      if ((end - start) >= windowBytes && start <= Number.MAX_SAFE_INTEGER - windowBytes) {
+        return `bytes=${start}-${start + windowBytes - 1}`;
+      }
+    }
+  }
+  return trimmed;
+}
+
 async function handleProxyRoute(req, res, rawPathname, searchParams) {
+  if (config.stealthMode && !config.corsOrigin && req.method !== 'GET' && req.method !== 'HEAD') {
+    if (!(await hasValidSession(req))) {
+      sendNotFound(req, res, { 'Cache-Control': 'no-store' });
+      return;
+    }
+  }
+
   if (req.method === 'OPTIONS') {
     const preflightHeaders = {
       ...proxyPreflightCorsHeaders,
@@ -1595,15 +1651,17 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
     }
 
     const probe = searchParams.get('probe') === '1';
-    const range = String(req.headers.range || '');
+    const rawRange = String(req.headers.range || '');
     // 测速只读开头至多 2 MiB，与 Cloudflare 版代理一致
     if (probe) {
-      const rangeEnd = /^bytes=0-(\d+)$/.exec(range);
+      const rangeEnd = /^bytes=0-(\d+)$/.exec(rawRange);
       if (!rangeEnd || Number(rangeEnd[1]) > PROBE_MAX_BYTES - 1) {
         sendText(req, res, 400, errorText('无效的测速范围', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
         return;
       }
     }
+    // 非 probe 的开放区间/超大单段 Range 改写为有界分片窗口，避免 >50 MiB MP4 触发 413 断流
+    const range = probe ? rawRange : clampProxyRangeHeader(rawRange, config.proxyMaxBytes);
 
     if (!isAllowedTargetUrl(targetUrl)) {
       sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
@@ -1755,32 +1813,15 @@ async function handleRequest(req, res) {
         break;
     }
 
-    const cacheControl = stealthProtected ? 'private, no-store' : 'no-cache';
+    const cacheControl = stealthProtected ? 'private, no-store' : 'no-store';
     const cached = PRE_RENDERED_PAGES.get(pageName);
     if (cached) {
       const compressible = cached.buffer.length >= STATIC_COMPRESS_MIN_BYTES;
       const encoding = compressible ? negotiateStaticEncoding(req.headers['accept-encoding']) : null;
-      const etagSuffix = encoding ? `${cached.etagBaseSuffix}-${encoding}` : cached.etagBaseSuffix;
-      const etag = buildWeakEtag(cached.buffer.length, cached.mtimeMs, etagSuffix);
-
-      res.setHeader('Cache-Control', cacheControl);
-      res.setHeader('ETag', etag);
-      res.setHeader('Last-Modified', cached.lastModified);
-      res.setHeader('Content-Security-Policy', HTML_CSP);
-      if (compressible) {
-        res.setHeader('Vary', 'Accept-Encoding');
-      }
-      if (!stealthProtected && isNotModified(req, etag, cached.mtimeMs)) {
-        res.statusCode = 304;
-        res.end();
-        return;
-      }
 
       let payload = cached.buffer;
       const extraHeaders = {
         'Cache-Control': cacheControl,
-        ETag: etag,
-        'Last-Modified': cached.lastModified,
         ...(compressible ? { Vary: 'Accept-Encoding' } : {})
       };
       if (encoding) {
@@ -1919,10 +1960,12 @@ async function handleRequest(req, res) {
       sendJson(req, res, 403, { ok: false, error: errorText('拒绝跨站退出登录请求', 'Forbidden') }, { 'Cache-Control': 'no-store' });
       return;
     }
-    sendJson(req, res, 200, { ok: true }, {
-      'Cache-Control': 'no-store',
-      'Set-Cookie': buildClearCookieHeader({ secure: shouldSetSecureCookie(req) })
-    });
+    const cookies = parseCookies(req.headers.cookie || '');
+    const headers = { 'Cache-Control': 'no-store' };
+    if (!config.stealthMode || Boolean(cookies[SESSION_COOKIE_NAME])) {
+      headers['Set-Cookie'] = buildClearCookieHeader({ secure: shouldSetSecureCookie(req) });
+    }
+    sendJson(req, res, 200, { ok: true }, headers);
     return;
   }
 
