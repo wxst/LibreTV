@@ -2,6 +2,15 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.9 - 2026-12-31
+
+### 修复与优化
+
+- **后端配置漂移与安全头/CORS/静态 I/O/CF ABR 代理收敛（V21）**：`Dockerfile`（`REQUEST_TIMEOUT=8000`）、`.env.example` 与 `docker-compose.yml` 与 `server.mjs` 对齐；6 处入口（`server.mjs`、`server-api/standalone.mjs`、`functions/_middleware.js`、`functions/api/auth/[[action]].js`、`functions/api/v1/[[path]].js`、`functions/proxy/[[path]].js`）统一接入 `applyBaselineSecurityHeaders()`（`api/auth` 补齐 `X-Frame-Options: DENY`，`proxy` 保持 `frameOptions: null` 与 `PROXY_CONTENT_SECURITY_POLICY`），并通过 `mergeCorsHeaders`/`applyProxyCorsHeaders` 跨平台安全合并去重 `Vary`、冻结 `proxyNoStoreHeaders`；`server.mjs` `resolveAllowlistedFile` 改为异步 `fs.promises.realpath` + 白名单/符号链接越界校验 + `fs.promises.stat` 透传；`functions/proxy/[[path]].js` 移除冗余 `processMasterPlaylist` 改走 `rewriteM3u8Playlist` 与 `M3U8_MAX_BYTES`（新增 `test/v199-backend-simplify.test.mjs`）。
+- **播放器与测速工具收敛及死代码清理（V11）**：`js/config.js` `SourceUtils` 统一导出 `parseProxyUrl`、`linkSignals`、`isSameOriginAuthUrl`、`isDirectPlayableUrl`（别名 `isPlayableMediaUrl`）与 `escapeHtml`；收紧 `normalizeBaseOrigin` 与 3 处回退仅接受 `http:`/`https:` 并拦截非法协议与跨源路径，`linkSignals` 提前中止/超时即刻清理并限制 `timeoutMs <= 2147483647`；清理 `closeVideoPlayer` 与 `/api/special` 残留并确保 `initPlayerChrome()` 按 `art` 实例绑定一次（新增 `test/v199-player-simplify.test.mjs`）。
+- **Web 守卫统一与 CSS 去重瘦身（V32）**：`js/password.js` 导出 `window.requireAuth`/`window.isAuthReady`，`js/ui.js` 导出 `window.isElementVisible`/`window.isPanelOutsideClickBlocked`，供 `app.js`/`ui.js`/`ios-install.js`/`onboarding.js` 复用；`css/styles.css` 清理失效与重复样式（保留 `@keyframes fadeIn`/`fadeOut`），以 `css/theme.css` 作为开关样式唯一真源、`css/player.css` 作为 `.position-restore-hint` 唯一真源（新增 `test/v199-web-simplify.test.mjs`）。
+- **VPS 部署加固与发版自动化工具（V41–V42）**：`scripts/deploy-vps.sh` 将 `.env` 收紧为 `root:root` `0600`，强化 `REPO_URL`/`BRANCH` 参数校验与 `--` 分隔符，并修复 `--single-branch` 已有仓库切换远程/非 `main` 分支；新增 `scripts/bump-version.mjs` 与 `version:bump` / `version:check` 脚本统一同步并校验 6 个版本元数据文件（含 `Date.UTC` 日历校验与 `--scaffold-changelog`），`test/libretv-defaults.test.mjs` 改为动态跨文件校验并同步 `README.md`/`android/README.md`；使用新工具完成 `1.9.9`（build `202612311745`）发版并重编检查 `css/tailwind.css`（新增 `test/v199-ops-release.test.mjs`）。
+
 ## 1.9.8 - 2026-12-31
 
 ### 修复与优化
