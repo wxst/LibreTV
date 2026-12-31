@@ -3,6 +3,7 @@
 // 环境变量：API_KEY 必填；HOST 默认 127.0.0.1；PORT 默认 8787。
 import http from 'node:http';
 import { readFileSync, realpathSync } from 'node:fs';
+import net from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { probeSourceTiers, useSources } from './catalog.mjs';
 import {
@@ -11,17 +12,55 @@ import {
   sendNodeResponse
 } from './node-api-adapter.mjs';
 import { fetchText } from './node-fetch.mjs';
+import { applyBaselineSecurityHeaders } from './proxy-headers.mjs';
 import { SITES } from './shared.mjs';
 
 const adFilter = readFileSync(new URL('../js/hls-ad-filter.js', import.meta.url), 'utf8');
 const MAX_CONCURRENT_REQUESTS = 64;
 
+function normalizeIp(raw) {
+  let ip = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIndex = ip.indexOf('%');
+  if (zoneIndex !== -1) ip = ip.slice(0, zoneIndex);
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice(7);
+    if (net.isIPv4(mapped)) return mapped;
+  }
+  return ip;
+}
+
+function parseTrustProxyMode(raw) {
+  if (raw === true) return 'always';
+  if (raw === false) return 'never';
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (!value || value === 'auto' || value === 'loopback') return 'loopback';
+  if (['1', 'true', 'yes', 'on', '*', 'always'].includes(value)) return 'always';
+  if (['0', 'false', 'no', 'off', 'never'].includes(value)) return 'never';
+  return 'loopback';
+}
+
+function isStandaloneHttpsRequest(req, trustProxyMode) {
+  if (req.socket?.encrypted) return true;
+  if (trustProxyMode === 'never') return false;
+  if (trustProxyMode === 'loopback') {
+    const ip = normalizeIp(req.socket?.remoteAddress || '');
+    const isLoopback = ip === '::1' || (net.isIPv4(ip) && ip.startsWith('127.'));
+    if (!isLoopback) return false;
+  }
+  const protoHeader = String(req.headers?.['x-forwarded-proto'] || '').trim();
+  if (!protoHeader) return false;
+  const parts = protoHeader.split(',').map(part => part.trim().toLowerCase()).filter(Boolean);
+  return parts[parts.length - 1] === 'https';
+}
+
 export function createServer({
   apiKey,
   fetcher = fetchText,
   maxConcurrent = MAX_CONCURRENT_REQUESTS,
-  corsOrigin = process.env.CORS_ORIGIN ?? ''
+  corsOrigin = process.env.CORS_ORIGIN ?? '',
+  trustProxy = process.env.TRUST_PROXY ?? 'auto'
 }) {
+  const trustProxyMode = parseTrustProxyMode(trustProxy);
   const handleApiV1 = createNodeApiV1Handler({
     apiKey,
     fetchText: fetcher,
@@ -30,10 +69,13 @@ export function createServer({
   });
 
   const server = http.createServer(async (req, res) => {
+    const isHttps = isStandaloneHttpsRequest(req, trustProxyMode);
+    applyBaselineSecurityHeaders(res, { isHttps });
+
     if (typeof req.url !== 'string' || !req.url.startsWith('/') || req.url.startsWith('//')) {
+      applyBaselineSecurityHeaders(res, { isHttps, includeNoStore: true });
       sendNodeResponse(req, res, 400, 'Bad Request', {
-        'content-type': 'text/plain; charset=utf-8',
-        'x-content-type-options': 'nosniff'
+        'content-type': 'text/plain; charset=utf-8'
       });
       return;
     }
@@ -41,9 +83,9 @@ export function createServer({
     try {
       reqUrl = new URL(req.url, 'http://localhost');
     } catch {
+      applyBaselineSecurityHeaders(res, { isHttps, includeNoStore: true });
       sendNodeResponse(req, res, 400, 'Bad Request', {
-        'content-type': 'text/plain; charset=utf-8',
-        'x-content-type-options': 'nosniff'
+        'content-type': 'text/plain; charset=utf-8'
       });
       return;
     }
@@ -59,17 +101,20 @@ export function createServer({
       if (pathname === '/js/hls-ad-filter.js' && (method === 'GET' || method === 'HEAD')) {
         sendNodeResponse(req, res, 200, adFilter, {
           'content-type': 'text/javascript; charset=utf-8',
-          'cache-control': 'no-cache',
-          'x-content-type-options': 'nosniff'
+          'cache-control': 'no-cache'
         });
         return;
       }
-      sendNodeResponse(req, res, 404, null, { 'x-content-type-options': 'nosniff' });
+      applyBaselineSecurityHeaders(res, { isHttps, includeNoStore: true });
+      sendNodeResponse(req, res, 404, null);
     } catch (error) {
       if (!req.destroyed && !res.destroyed && error?.name !== 'AbortError') {
         console.error('请求处理失败:', error?.message || error);
       }
-      if (!res.headersSent && !res.destroyed) res.writeHead(500, { 'x-content-type-options': 'nosniff' });
+      if (!res.headersSent && !res.destroyed) {
+        applyBaselineSecurityHeaders(res, { isHttps, includeNoStore: true });
+        res.writeHead(500);
+      }
       if (!res.writableEnded && !res.destroyed) res.end();
     }
   });

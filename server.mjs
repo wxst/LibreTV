@@ -41,6 +41,7 @@ import {
   M3U8_MAX_CACHE_TTL,
   M3U8_SNIFF_LIMIT,
   inspectM3u8Prefix,
+  isM3u8ContentType,
   isM3u8Payload,
   rewriteM3u8Playlist,
   toProxyUrl
@@ -774,6 +775,13 @@ function proxyResponseHeaders(upstreamHeaders, {
     headers['content-type'] = 'text/plain; charset=utf-8';
   }
 
+  // 响应体经过解压、M3U8 改写或 ?probe=1 截断后，原强验证器与字节范围声明已失效（RFC 9110 §8.8.3）
+  if (isCompressed || isM3u8 || probe) {
+    delete headers.etag;
+    delete headers['content-md5'];
+    delete headers['accept-ranges'];
+  }
+
   const declaredLength = parseDeclaredContentLength(upstreamHeaders?.['content-length']);
   if (
     !isM3u8 &&
@@ -944,13 +952,28 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     return;
   }
 
+  const upstreamContentType = String(upstreamRes.headers?.['content-type'] || '');
+  const declaredM3u8ContentType = isM3u8ContentType(upstreamContentType);
   const m3u8MaxBytes = Math.min(maxBytes, M3U8_MAX_BYTES);
   const canRewriteM3u8 =
     req.method !== 'HEAD' &&
     !isRangeRequest &&
     !probe &&
-    statusCode === 200 &&
-    (isCompressed || declaredLength === null || declaredLength <= m3u8MaxBytes);
+    statusCode === 200;
+
+  // 对齐 CF 代理：显式声明 M3U8 且未压缩体积已超 2 MiB 时直接返回 413，不再透传未改写原文
+  if (canRewriteM3u8 && declaredM3u8ContentType && !isCompressed && declaredLength !== null && declaredLength > m3u8MaxBytes) {
+    finished = true;
+    exceeded = true;
+    controller.abort();
+    destroyAll();
+    if (!res.headersSent) {
+      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), withProxyCors({ 'Cache-Control': 'no-store' }));
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+    return;
+  }
 
   if (canRewriteM3u8) {
     mode = 'sniff';
@@ -1019,6 +1042,19 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     // 首包即超限时尚未写头，确保完整返回 413 且后续上游 error 事件不会中途销毁连接
     if (!res.headersSent) {
       sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), withProxyCors({ 'Cache-Control': 'no-store' }));
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  };
+
+  const handleInvalidM3u8 = () => {
+    if (finished || exceeded) return;
+    finished = true;
+    controller.abort();
+    destroyAll();
+    if (isDisconnected()) return;
+    if (!res.headersSent) {
+      sendText(req, res, 502, errorText('上游响应不是有效的 M3U8 播放列表', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -1152,15 +1188,19 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
       const verdict = inspectM3u8Prefix(readSniffSample(bufferedChunks));
       if (verdict === 'yes') {
         mode = 'buffer_m3u8';
-        if (bufferedBytes > m3u8MaxBytes) {
-          flushAndSwitchToPassthrough();
+        if (bufferedBytes > m3u8MaxBytes || (!isCompressed && declaredLength !== null && declaredLength > m3u8MaxBytes)) {
+          handleExceed();
         } else {
           armIdleTimer();
         }
         return;
       }
       if (verdict === 'no' || bufferedBytes >= M3U8_SNIFF_LIMIT) {
-        flushAndSwitchToPassthrough();
+        if (declaredM3u8ContentType) {
+          handleInvalidM3u8();
+        } else {
+          flushAndSwitchToPassthrough();
+        }
         return;
       }
       armIdleTimer();
@@ -1170,7 +1210,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
       bufferedChunks.push(chunk);
       bufferedBytes += chunk.length;
       if (bufferedBytes > m3u8MaxBytes) {
-        flushAndSwitchToPassthrough();
+        handleExceed();
         return;
       }
       armIdleTimer();
@@ -1221,6 +1261,15 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
           destroyAll();
           return;
         }
+      }
+      if (declaredM3u8ContentType) {
+        if (!res.headersSent) {
+          sendText(req, res, 502, errorText('上游响应不是有效的 M3U8 播放列表', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+        destroyAll();
+        return;
       }
       writeResponseHeaders();
       if (rawBuffer.length > 0) {
