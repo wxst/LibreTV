@@ -29,11 +29,15 @@
         return [...result.values()];
     }
     function findHistory(records, request) {
-        return [...records].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).find(record => {
-            if (norm(record.title) !== norm(request.title) || !(record.playbackPosition > 0)) return false;
+        const matched = [...records].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).find(record => {
+            if (norm(record.title) !== norm(request.title)) return false;
             if (request.source && request.id && record.sourceName === request.source && String(record.vod_id) === String(request.id)) return true;
-            return request.year && request.kind && record.movieYear === request.year && record.movieKind === request.kind;
+            return Boolean(request.year && request.kind && record.movieYear === request.year && record.movieKind === request.kind);
         }) || null;
+        if (!matched) return null;
+        if (matched.completed || !(matched.playbackPosition > 0)) return null;
+        if (Number(matched.duration) > 0 && Number(matched.playbackPosition) >= Number(matched.duration) - 2) return null;
+        return matched;
     }
     function episodeKey(label) {
         return norm(label).replace(/第0*(\d+)[集话期]/g, '$1').replace(/^0+(?=\d)/, '');
@@ -73,7 +77,7 @@
     }
 
     function open(request) {
-        if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) { window.showPasswordModal?.(); return; }
+        if (window.isPasswordRequired?.() || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())) { window.showPasswordModal?.(); return; }
         const url = new URL('player.html', location.origin);
         url.searchParams.set('quick', '1');
         for (const key of ['title', 'year', 'kind', 'id', 'source']) if (request[key]) url.searchParams.set(key, request[key]);
@@ -164,25 +168,31 @@
         return new Promise(resolve => { session.choiceResolve = item => { session.choiceResolve = null; session.forced = null; resolve(item); }; });
     }
     async function detailFor(item, outerSignal) {
-        const params = getDetailApiParamsForSource(item.source_code);
-        const controller = new AbortController();
-        const onOuterAbort = () => controller.abort();
-        outerSignal?.addEventListener?.('abort', onOuterAbort, { once: true });
-        const timer = setTimeout(() => controller.abort(), 8000);
-        try {
-            const response = await fetch(`/api/detail?id=${encodeURIComponent(item.vod_id)}${params}`, { signal: controller.signal });
-            if (response.status === 401) {
-                window.handleAuthExpired?.();
-                throw new Error('登录已过期，请重新验证');
+        let detail;
+        if (typeof window.fetchVodDetail === 'function') {
+            detail = await window.fetchVodDetail(item.source_code, item.vod_id, { signal: outerSignal, timeoutMs: 8000 });
+        } else {
+            const params = getDetailApiParamsForSource(item.source_code);
+            if (!params) throw new Error('API配置无效');
+            const controller = new AbortController();
+            const onOuterAbort = () => controller.abort();
+            outerSignal?.addEventListener?.('abort', onOuterAbort, { once: true });
+            const timer = setTimeout(() => controller.abort(), 8000);
+            try {
+                const response = await fetch(`/api/detail?id=${encodeURIComponent(item.vod_id)}${params}`, { signal: controller.signal });
+                if (response.status === 401) {
+                    window.handleAuthExpired?.();
+                    throw new Error('登录已过期，请重新验证');
+                }
+                if (!response.ok) throw new Error('详情获取失败');
+                detail = await response.json();
+            } finally {
+                clearTimeout(timer);
+                outerSignal?.removeEventListener?.('abort', onOuterAbort);
             }
-            if (!response.ok) throw new Error('详情获取失败');
-            const detail = await response.json();
-            if (!detail.episodes?.some(playable)) throw new Error('未找到播放地址');
-            return detail;
-        } finally {
-            clearTimeout(timer);
-            outerSignal?.removeEventListener?.('abort', onOuterAbort);
         }
+        if (!detail.episodes?.some(playable)) throw new Error('未找到播放地址');
+        return detail;
     }
     async function select(item, session, resume = session.history) {
         const token = requestToken;
@@ -276,7 +286,11 @@
         if (session.manual && !confirmed) item = null;
         for (;;) {
             if (session.manual && !item) item = await waitForChoice(session);
-            if (!item) { session.manual = true; setStatus('暂未找到可自动播放的资源，请手动选择'); item = await waitForChoice(session); }
+            if (!item) {
+                session.manual = true;
+                setStatus(session.items.length ? '暂未找到可自动播放的资源，请手动选择' : '未找到可用片源，可返回首页换个片名搜索');
+                item = await waitForChoice(session);
+            }
             session.tried.add(`${item.source_code}:${item.vod_id}`);
             try {
                 if (session.manual) {
@@ -343,7 +357,7 @@
                 if (!matches(item, state.request)) continue;
                 const info = identity(item);
                 if (state.request.year && info.year !== state.request.year) continue;
-                if (state.request.kind && info.kind !== state.request.kind) continue;
+                if (state.request.kind && info.kind && info.kind !== state.request.kind) continue;
                 state.tried.add(key);
                 state.retries++;
                 setStatus(`启动失败，正在尝试 ${name(item.source_code)}（${state.retries}/2）`);
@@ -376,8 +390,9 @@
         const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
         let frameRecorded = false;
         let hasPlayed = false;
+        let timingTainted = false;
         const recordFirstFrame = () => {
-            if (activeVideo !== video || frameRecorded) return;
+            if (activeVideo !== video || frameRecorded || timingTainted) return;
             frameRecorded = true;
             const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
             window.LibreExperience?.recordQuality(source, {started:true, firstFrameMs:elapsed});
@@ -391,6 +406,10 @@
             }
             clearTimeout(startupTimer);
             setStatus('播放中');
+            if (timingTainted) {
+                frameRecorded = true;
+                return;
+            }
             if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(recordFirstFrame);
             else recordFirstFrame();
         };
@@ -398,7 +417,10 @@
             if (activeVideo === video && hasPlayed && !video.paused && !video.seeking) window.LibreExperience?.recordStall(source);
         };
         const onErrorListener = () => { if (activeVideo === video) onError(); };
-        const onPause = () => { if (activeVideo === video && video.readyState >= 2 && !state?.retrying) stop(); };
+        const onPause = () => {
+            if (activeVideo !== video) return;
+            if (!hasPlayed) timingTainted = true;
+        };
         video.addEventListener('playing', onPlaying, { once: true });
         video.addEventListener('waiting', onWaiting);
         video.addEventListener('error', onErrorListener);
@@ -412,7 +434,11 @@
         if (!state || state.manual) return;
         startupTimer = setTimeout(() => {
             // Loaded/paused media usually means autoplay was blocked: do not change source.
-            if (video.readyState >= 2) { setStatus('已准备好，点击播放器开始观看'); return; }
+            if (video.readyState >= 2) {
+                if (!hasPlayed) timingTainted = true;
+                setStatus('已准备好，点击播放器开始观看');
+                return;
+            }
             if (!onError() && state && !state.played && !state.manual) {
                 state.manual = true;
                 setStatus('自动尝试已停止，请手动换源或选集');
@@ -448,10 +474,11 @@
         window.clearVideoProgress?.();
         if (typeof art !== 'undefined' && art?.video) { art.video.currentTime = 0; art.video.play().catch(() => {}); }
     }
-    async function resolveSwitchIndex(detail, item) {
+    async function resolveSwitchIndex(detail, item, options = {}) {
         const params = new URLSearchParams(location.search);
         const current = { sourceName: params.get('source'), vod_id: params.get('id'), episodeIndex: Number(params.get('index') || 0), episodeName: historyInfo().episodeName };
-        if (params.get('kind') === 'movie' && detail.episodes.length === 1) return 0;
+        const currentEpisodeCount = Number(options?.currentEpisodeCount || 0);
+        if ((params.get('kind') === 'movie' || currentEpisodeCount === 1) && detail.episodes.length === 1) return 0;
         const index = episodeIndex(detail, item, current);
         if (index >= 0) return index;
         const modal = document.getElementById('modal');

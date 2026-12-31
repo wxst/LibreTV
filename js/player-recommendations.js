@@ -2,6 +2,8 @@
 (() => {
     let activeKey = '';
     let activeRequest = null;
+    let activeRequestGuard = null;
+    let activeRequestId = 0;
     const text = value => String(value ?? '').trim();
     const normalizeTitle = value => text(value).normalize('NFKC').toLowerCase().replace(/[\s·:：]+/g, '');
 
@@ -47,7 +49,8 @@
         }
     }
 
-    function doubanPoster(id, kind) {
+    function doubanPoster(id, kind, signal) {
+        if (signal?.aborted) return Promise.resolve('');
         const cached = readPosterCache()[id];
         if (cached) return Promise.resolve(cached);
         if (!posterRequests.has(id)) {
@@ -56,10 +59,16 @@
             }
             posterRequests.set(id, new Promise(resolve => {
                 posterQueue.push(async () => {
+                    if (signal?.aborted) {
+                        posterRequests.delete(id);
+                        resolve('');
+                        return;
+                    }
                     let url = '';
                     for (const type of kind === 'movie' ? ['movie', 'tv'] : ['tv', 'movie']) {
+                        if (signal?.aborted) break;
                         try {
-                            const data = await window.fetchVodApiJson(`https://m.douban.com/rexxar/api/v2/${type}/${id}`, API_CONFIG.search.headers);
+                            const data = await window.fetchVodApiJson(`https://m.douban.com/rexxar/api/v2/${type}/${id}`, API_CONFIG.search.headers, signal);
                             url = text(data?.pic?.large || data?.pic?.normal || data?.cover_url);
                             if (url) break;
                         } catch { /* wrong subject type or blocked: try the other one */ }
@@ -77,20 +86,23 @@
 
     // Poster chain: source covers → (optional) covers of the same title from other sources →
     // Douban poster by ID → the Douban poster through the proxy → placeholder.
-    function loadPoster(image, { title, covers = [], moreCovers = null, item = null, kind = '' }) {
+    function loadPoster(image, { title, covers = [], moreCovers = null, item = null, kind = '', signal = null }) {
         const queue = covers.filter(Boolean);
         let stage = 'covers';
         let doubanUrl = '';
         const advance = async () => {
+            if (signal?.aborted) return;
             if (!queue.length && stage === 'covers' && moreCovers) {
                 stage = 'more';
                 queue.push(...(await moreCovers().catch(() => [])).filter(Boolean));
+                if (signal?.aborted) return;
             }
             if (queue.length) { image.src = queue.shift(); return; }
             if (stage === 'covers' || stage === 'more') {
                 stage = 'douban';
                 const id = doubanId(item);
-                doubanUrl = id ? await doubanPoster(id, kind) : '';
+                doubanUrl = id ? await doubanPoster(id, kind, signal) : '';
+                if (signal?.aborted) return;
                 if (doubanUrl) { image.src = doubanUrl; return; }
             }
             if (stage === 'douban' && doubanUrl) {
@@ -105,7 +117,7 @@
         void advance();
     }
 
-    function card(item, sectionKind) {
+    function card(item, sectionKind, signal) {
         const kind = item.kind || sectionKind;
         const title = text(item.vod_name || item.title);
         const year = window.LibreExperience.year(item.vod_year || item.year);
@@ -119,7 +131,7 @@
         image.loading = 'lazy';
         image.alt = '';
         image.referrerPolicy = 'no-referrer';
-        loadPoster(image, { title, covers: [cover], item, kind });
+        loadPoster(image, { title, covers: [cover], item, kind, signal });
         const poster = document.createElement('span');
         poster.className = 'player-recommendation-poster';
         poster.appendChild(image);
@@ -162,11 +174,11 @@
         return button;
     }
 
-    function renderCards(target, items, kind) {
-        target.replaceChildren(...items.map(item => card(item, kind)));
+    function renderCards(target, items, kind, signal) {
+        target.replaceChildren(...items.map(item => card(item, kind, signal)));
     }
 
-    function renderSynopsis(info, fallbackTitle, source, { kind = '', moreCovers = null } = {}) {
+    function renderSynopsis(info, fallbackTitle, source, { kind = '', moreCovers = null, signal = null } = {}) {
         const target = document.getElementById('playerSynopsis');
         if (!target) return;
         target.replaceChildren();
@@ -182,7 +194,8 @@
                 covers: [window.normalizeImageUrl(info.cover, window.API_SITES?.[source]?.api || '')],
                 moreCovers,
                 item: info,
-                kind
+                kind,
+                signal
             });
             layout.appendChild(cover);
         }
@@ -410,15 +423,21 @@
         }
     }
 
-    function linkRequestSignal(timeoutMs) {
+    function linkRequestSignal(timeoutMs, outerSignal = null) {
         const sharedLink = window.SourceUtils?.linkSignals || window.SourceSpeed?.linkSignals;
-        if (typeof sharedLink === 'function') return sharedLink(null, timeoutMs);
+        if (typeof sharedLink === 'function') return sharedLink(outerSignal, timeoutMs);
         const controller = new AbortController();
+        const onOuterAbort = () => controller.abort();
+        if (outerSignal?.aborted) controller.abort();
+        else outerSignal?.addEventListener?.('abort', onOuterAbort, { once: true });
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         return {
             signal: controller.signal,
             timedOut: () => controller.signal.aborted,
-            dispose: () => clearTimeout(timer)
+            dispose: () => {
+                clearTimeout(timer);
+                outerSignal?.removeEventListener?.('abort', onOuterAbort);
+            }
         };
     }
 
@@ -429,31 +448,56 @@
         const id = text(params.get('id'));
         const key = [title, source, id, params.get('year'), params.get('kind')].join('|');
         if (!force && key === activeKey && activeRequest) return activeRequest;
+        if (activeRequestGuard) {
+            activeRequestGuard.abort();
+            activeRequestGuard.dispose();
+            activeRequestGuard = null;
+        }
         activeKey = key;
-        const requestGuard = linkRequestSignal(10000);
-        const signal = requestGuard.signal;
+        const requestId = ++activeRequestId;
+        const outerController = new AbortController();
+        const requestGuard = linkRequestSignal(10000, outerController.signal);
+        const currentGuard = {
+            abort: () => outerController.abort(),
+            dispose: () => requestGuard.dispose(),
+            signal: requestGuard.signal
+        };
+        activeRequestGuard = currentGuard;
+        const signal = currentGuard.signal;
         const relatedTarget = document.getElementById('relatedRecommendations');
         const franchiseSection = document.getElementById('franchiseSection');
         const franchiseTarget = document.getElementById('franchiseRecommendations');
         if (!relatedTarget || !franchiseSection || !franchiseTarget) {
-            requestGuard.dispose();
+            currentGuard.dispose();
+            if (activeRequestGuard === currentGuard) activeRequestGuard = null;
             return;
         }
-        renderSynopsis({}, title || '当前视频', source);
+        renderSynopsis({}, title || '当前视频', source, { signal });
         setRelatedHeading('相似推荐', '看过的人也喜欢');
         relatedTarget.textContent = '正在查找相似作品…';
         franchiseSection.hidden = true;
         activeRequest = (async () => {
             try {
                 await window.waitForPasswordReady?.();
+                if (requestId !== activeRequestId || signal.aborted) return;
                 let detail = window.QuickPlay?.currentDetail?.();
                 if (!detail && source && id) {
                     try {
-                        const response = await fetch(`/api/detail?id=${encodeURIComponent(id)}${window.getDetailApiParamsForSource(source)}`, {signal});
-                        if (response.status === 401) window.handleAuthExpired?.();
-                        else if (response.ok) detail = await response.json();
+                        if (typeof window.fetchVodDetail === 'function') {
+                            detail = await window.fetchVodDetail(source, id, { signal, timeoutMs: 10000 });
+                        } else {
+                            const apiParams = typeof window.getDetailApiParamsForSource === 'function'
+                                ? window.getDetailApiParamsForSource(source)
+                                : '';
+                            if (apiParams) {
+                                const response = await fetch(`/api/detail?id=${encodeURIComponent(id)}${apiParams}`, {signal});
+                                if (response.status === 401) window.handleAuthExpired?.();
+                                else if (response.ok) detail = await response.json();
+                            }
+                        }
                     } catch { /* Direct links still show title and broad recommendations. */ }
                 }
+                if (requestId !== activeRequestId || signal.aborted) return;
                 const info = detail?.videoInfo || {};
                 const inferred = window.QuickPlay.logic.identity({vod_name:title, vod_year:info.year, type_name:info.type});
                 const current = {
@@ -464,22 +508,24 @@
                 const franchiseSearch = findFranchise(current, source, signal);
                 renderSynopsis(info, title || '当前视频', source, {
                     kind: current.kind,
-                    moreCovers: () => franchiseSearch.then(result => result.covers, () => [])
+                    moreCovers: () => franchiseSearch.then(result => result.covers, () => []),
+                    signal
                 });
                 const franchise = franchiseSearch.then(({ items }) => {
-                    if (activeKey !== key) return;
+                    if (requestId !== activeRequestId || activeKey !== key || signal.aborted) return;
                     franchiseSection.hidden = !items.length;
-                    if (items.length) renderCards(franchiseTarget, items, current.kind);
-                }).catch(() => { franchiseSection.hidden = true; });
+                    if (items.length) renderCards(franchiseTarget, items, current.kind, signal);
+                }).catch(() => { if (requestId === activeRequestId) franchiseSection.hidden = true; });
                 const related = findRelated(current, info, franchiseSearch, signal).then(result => {
-                    if (activeKey !== key) return;
+                    if (requestId !== activeRequestId || activeKey !== key || signal.aborted) return;
                     setRelatedHeading(result.title, result.note);
-                    if (result.items.length) renderCards(relatedTarget, result.items, current.kind);
+                    if (result.items.length) renderCards(relatedTarget, result.items, current.kind, signal);
                     else renderUnavailable(relatedTarget, '暂无相似推荐', () => load(true));
-                }).catch(() => { if (activeKey === key) renderUnavailable(relatedTarget, '推荐暂时无法加载', () => load(true)); });
+                }).catch(() => { if (requestId === activeRequestId && activeKey === key && !signal.aborted) renderUnavailable(relatedTarget, '推荐暂时无法加载', () => load(true)); });
                 await Promise.allSettled([franchise, related]);
             } finally {
-                requestGuard.dispose();
+                currentGuard.dispose();
+                if (activeRequestGuard === currentGuard) activeRequestGuard = null;
             }
         })();
         return activeRequest;
