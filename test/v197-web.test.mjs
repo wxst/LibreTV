@@ -894,4 +894,75 @@ test('V26: TV Back uses #closeBoxModal, ?s= uses skipHistory and aborts if user 
 
   const homeDouban = await runHidePasswordCase({ loadDouban: true });
   assert.equal(homeDouban.doubanHidden, false);
+
+  // 4) Already logged in / direct ?s= or /s= load: initDouban() skips initial show/fetch; returning home restores it
+  const runInitDoubanEntryCase = async ({ pathname = '/', search = '', useWaitForPasswordReady = true }) => {
+    const doubanArea = createMiniElement('section', 'doubanArea', { classes: ['hidden'] });
+    const doubanResults = createMiniElement('div', 'douban-results');
+    const doubanToggle = createMiniElement('input', 'doubanToggle');
+    const resultsArea = createMiniElement('section', 'resultsArea', { classes: ['hidden'] });
+    const searchInput = createMiniElement('input', 'searchInput', { value: '' });
+    const byId = new Map([
+      ['doubanArea', doubanArea],
+      ['douban-results', doubanResults],
+      ['doubanToggle', doubanToggle],
+      ['resultsArea', resultsArea],
+      ['searchInput', searchInput]
+    ]);
+    const doc = createMiniDocument(byId);
+    let fetchCalls = 0;
+    const sandbox = {
+      console: { log() {}, warn() {}, error() {} },
+      AbortController,
+      PROXY_URL: '/proxy/',
+      Date, Math, JSON, Set, Map, Array, Object, String, Number, Boolean, RegExp, Promise, URL, URLSearchParams,
+      CustomEvent: class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
+      setTimeout: () => 1,
+      clearTimeout() {},
+      scrollTo() {},
+      localStorage: createMemoryStorage({ doubanEnabled: 'true' }),
+      location: { pathname, search },
+      document: doc,
+      isPasswordRequired: () => false,
+      isPasswordProtected: () => true,
+      isPasswordVerified: () => true,
+      DoubanFilter: {
+        readState: () => ({ open: false, movie: {}, tv: {} }),
+        buildTagUrl: () => 'https://m.douban.com/rexxar/api/v2/subject/recent_hot/movie'
+      },
+      fetch: async () => { fetchCalls++; return { ok: true, json: async () => ({ items: [], total: 0 }) }; }
+    };
+    if (useWaitForPasswordReady) {
+      sandbox.waitForPasswordReady = async () => true;
+    }
+    sandbox.window = sandbox;
+    vm.runInNewContext(await readProjectFile('js/douban.js'), sandbox);
+    sandbox.initDouban();
+    await new Promise(resolve => setImmediate(resolve));
+    const initialHidden = doubanArea.classList.contains('hidden');
+    const initialFetchCalls = fetchCalls;
+    // Simulate returning home via resetSearchArea() calling updateDoubanVisibility() before pushState('/')
+    resultsArea.classList.add('hidden');
+    searchInput.value = '';
+    sandbox.updateDoubanVisibility();
+    return {
+      initialHidden,
+      initialFetchCalls,
+      restoredHidden: doubanArea.classList.contains('hidden'),
+      restoredFetchCalls: fetchCalls
+    };
+  };
+
+  for (const opts of [
+    { search: '?s=%E4%B8%89%E4%BD%93', useWaitForPasswordReady: true },
+    { pathname: '/s=%E4%B8%89%E4%BD%93', useWaitForPasswordReady: true },
+    { search: '?s=%E4%B8%89%E4%BD%93', useWaitForPasswordReady: false },
+    { pathname: '/s=%E4%B8%89%E4%BD%93', useWaitForPasswordReady: false }
+  ]) {
+    const res = await runInitDoubanEntryCase(opts);
+    assert.equal(res.initialHidden, true, `initDouban should keep doubanArea hidden for ${JSON.stringify(opts)}`);
+    assert.equal(res.initialFetchCalls, 0, `initDouban should skip douban fetch for ${JSON.stringify(opts)}`);
+    assert.equal(res.restoredHidden, false, `updateDoubanVisibility should restore doubanArea when returning home for ${JSON.stringify(opts)}`);
+    assert.equal(res.restoredFetchCalls, 1, `returning home should load douban once for ${JSON.stringify(opts)}`);
+  }
 });

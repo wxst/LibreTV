@@ -347,7 +347,9 @@ function hasRealDoubanCards(container) {
 function initDouban() {
     // 密码验证通过后会再次调用：只刷新显示状态，避免重复绑定事件和重复加载封面
     if (doubanInitialized) {
-        updateDoubanVisibility();
+        if (!hasActiveSearchEntryForDouban()) {
+            updateDoubanVisibility();
+        }
         return;
     }
     doubanInitialized = true;
@@ -373,14 +375,14 @@ function initDouban() {
             updateDoubanVisibility();
         });
         
-        // 等待密码状态检查完成后再做首次数据拉取，避免未登录触发 401 错误卡片
+        // 等待密码状态检查完成后再做首次数据拉取，避免未登录触发 401 错误卡片或搜索入口闪烁
         if (typeof window.waitForPasswordReady === 'function') {
             window.waitForPasswordReady().then(() => {
-                if (!isDoubanAuthBlocked()) {
+                if (!isDoubanAuthBlocked() && !hasActiveSearchEntryForDouban()) {
                     updateDoubanVisibility();
                 }
             });
-        } else {
+        } else if (!hasActiveSearchEntryForDouban()) {
             updateDoubanVisibility();
         }
 
