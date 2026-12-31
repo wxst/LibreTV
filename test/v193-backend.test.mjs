@@ -415,7 +415,8 @@ test('v1.9.3 #128.3 enforces isLikelyApiUrl no-store/no-KV, respects upstream Ca
       }
     }
 
-    // Master M3U8 -> variant M3U8: m3u8_processed KV TTL capped at 60s; variant no-store propagates to response and skips KV
+    // Master M3U8 -> variant M3U8 (ABR passthrough): both master and followed variant cap Cache-Control & KV TTL at 60s,
+    // and no-store variant emits no-store without writing to KV
     kvPuts.length = 0;
     kvStore.clear();
     globalThis.fetch = async url => {
@@ -438,8 +439,19 @@ test('v1.9.3 #128.3 enforces isLikelyApiUrl no-store/no-KV, respects upstream Ca
     await Promise.all(pending.splice(0));
     assert.equal(masterLong.status, 200);
     assert.equal(masterLong.headers.get('cache-control'), 'private, max-age=60');
+    assert.ok((await masterLong.text()).includes('/proxy/https%3A%2F%2Fcdn.example%2Fvar-long.m3u8'));
+    assert.equal(kvPuts.length, 1);
+
+    const variantLong = await cfProxy({
+      request: new Request(`https://tv.example/proxy/${encodeURIComponent('https://cdn.example/var-long.m3u8')}`, { headers: { Cookie: cfCookie } }),
+      env,
+      waitUntil
+    });
+    await Promise.all(pending.splice(0));
+    assert.equal(variantLong.status, 200);
+    assert.equal(variantLong.headers.get('cache-control'), 'private, max-age=60');
     assert.equal(kvPuts.length, 2);
-    assert.ok(kvPuts.every(entry => entry.opts.expirationTtl <= 60), 'both raw and processed M3U8 KV TTLs must be <= 60s');
+    assert.ok(kvPuts.every(entry => entry.opts.expirationTtl <= 60), 'both master and variant M3U8 KV TTLs must be <= 60s');
 
     kvPuts.length = 0;
     globalThis.fetch = async url => {
@@ -461,8 +473,18 @@ test('v1.9.3 #128.3 enforces isLikelyApiUrl no-store/no-KV, respects upstream Ca
     });
     await Promise.all(pending.splice(0));
     assert.equal(masterVarNoStore.status, 200);
-    assert.equal(masterVarNoStore.headers.get('cache-control'), 'no-store');
-    assert.equal(kvPuts.some(entry => entry.k.startsWith('m3u8_processed:')), false, 'no-store variant must not be cached in KV');
+    assert.ok((await masterVarNoStore.text()).includes('/proxy/https%3A%2F%2Fcdn.example%2Fvar-nostore.m3u8'));
+    kvPuts.length = 0;
+
+    const varNoStore = await cfProxy({
+      request: new Request(`https://tv.example/proxy/${encodeURIComponent('https://cdn.example/var-nostore.m3u8')}`, { headers: { Cookie: cfCookie } }),
+      env,
+      waitUntil
+    });
+    await Promise.all(pending.splice(0));
+    assert.equal(varNoStore.status, 200);
+    assert.equal(varNoStore.headers.get('cache-control'), 'no-store');
+    assert.equal(kvPuts.length, 0, 'no-store variant must not be cached in KV');
   } finally {
     globalThis.fetch = origFetch;
   }

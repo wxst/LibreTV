@@ -341,13 +341,7 @@ function checkAdultAPIsSelected() {
     if (!yellowFilterToggle) return;
     const yellowFilterContainer = yellowFilterToggle.closest('div').parentNode;
     const filterDescription = yellowFilterContainer.querySelector('p.filter-description');
-    const existingTooltip = yellowFilterContainer.querySelector('.filter-tooltip');
-    if (existingTooltip) {
-        existingTooltip.remove();
-    }
-
     yellowFilterToggle.disabled = false;
-    yellowFilterContainer.classList.remove('filter-disabled');
 
     if (hasAdultSelected && yellowFilterToggle.checked) {
         if (filterDescription) {
@@ -762,40 +756,11 @@ function setupEventListeners() {
         const settingsButton = document.querySelector('button[onclick="toggleSettings(event)"]');
         const blocked = typeof window.isPanelOutsideClickBlocked === 'function'
             ? window.isPanelOutsideClickBlocked(e, settingsPanel, settingsButton)
-            : (() => {
-                const path = typeof e?.composedPath === 'function' ? e.composedPath() : [];
-                if (path.length > 0) {
-                    if (path.includes(settingsPanel) || (settingsButton && path.includes(settingsButton))) {
-                        return true;
-                    }
-                    const topIds = new Set(['modal', 'passwordModal', 'disclaimerModal', 'firstRunGuideModal', 'showImportBoxModal', 'importUrlModal', 'tagManageModal', 'messageBoxModal']);
-                    const isDialog = el => Boolean(
-                        el && typeof el === 'object' && (
-                            (el.id && topIds.has(el.id)) ||
-                            el.classList?.contains?.('first-run-guide') ||
-                            el.getAttribute?.('role') === 'dialog' ||
-                            el.getAttribute?.('aria-modal') === 'true'
-                        )
-                    );
-                    if (path.some(isDialog)) return true;
-                } else if (settingsPanel.contains?.(e?.target) || settingsButton?.contains?.(e?.target)) {
-                    return true;
-                }
-                const topVisible = el => {
-                    if (!el || el.hidden) return false;
-                    if (el.style?.display === 'none') return false;
-                    if (el.style?.display) return true;
-                    return !el.classList?.contains?.('hidden');
-                };
-                for (const id of ['modal', 'passwordModal', 'disclaimerModal', 'firstRunGuideModal', 'showImportBoxModal', 'importUrlModal', 'tagManageModal', 'messageBoxModal']) {
-                    if (topVisible(document.getElementById?.(id))) return true;
-                }
-                const dialogs = document.querySelectorAll?.('[role="dialog"], [aria-modal="true"], .first-run-guide') || [];
-                for (const el of dialogs) {
-                    if (topVisible(el)) return true;
-                }
-                return false;
-            })();
+            : Boolean(
+                settingsPanel.contains?.(e?.target)
+                || settingsButton?.contains?.(e?.target)
+                || (typeof e?.composedPath === 'function' && (e.composedPath().includes(settingsPanel) || (settingsButton && e.composedPath().includes(settingsButton))))
+            );
         if (blocked) return;
         if (typeof window.closeSettingsPanel === 'function') {
             window.closeSettingsPanel();
@@ -887,26 +852,31 @@ function resetSearchArea({ pushHistory = true } = {}) {
     }
 }
 
+function requireAppAuth() {
+    if (typeof window.requireAuth === 'function') {
+        return window.requireAuth();
+    }
+    try {
+        if (typeof window.ensurePasswordProtection === 'function') {
+            window.ensurePasswordProtection();
+            return true;
+        }
+        if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) {
+            window.showPasswordModal?.();
+            return false;
+        }
+        return true;
+    } catch (error) {
+        console.warn('Password protection check failed:', error?.message || error);
+        return false;
+    }
+}
+
 // 搜索功能 - 修改为支持多选API和多页结果
 async function search(options = {}) {
     const skipHistory = options?.skipHistory === true;
-    // 强化的密码保护校验 - 防止绕过
-    try {
-        if (window.ensurePasswordProtection) {
-            window.ensurePasswordProtection();
-        } else {
-            // 兼容性检查
-            if (window.isPasswordProtected && window.isPasswordVerified) {
-                if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-                    showPasswordModal && showPasswordModal();
-                    return;
-                }
-            }
-        }
-    } catch (error) {
-        console.warn('Password protection check failed:', error.message);
-        return;
-    }
+    // 强化的密码保护校验 - 复用 password.js 的 requireAuth
+    if (!requireAppAuth()) return;
     const query = document.getElementById('searchInput').value.trim();
 
     if (!query) {
@@ -1785,17 +1755,7 @@ function htmlToPlainText(html) {
 // 显示详情 - 修改为支持自定义API
 async function showDetails(id, vod_name, sourceCode) {
     // 强化的密码保护校验
-    try {
-        if (window.ensurePasswordProtection) {
-            window.ensurePasswordProtection();
-        } else if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) {
-            showPasswordModal?.();
-            return;
-        }
-    } catch (error) {
-        console.warn('Password protection check failed:', error.message);
-        return;
-    }
+    if (!requireAppAuth()) return;
     if (!id) {
         showToast('视频ID无效', 'error');
         return;
@@ -1908,17 +1868,7 @@ async function showDetails(id, vod_name, sourceCode) {
 // 播放视频：直接跳转到 player.html，避免 watch.html 中间跳转延迟
 function playVideo(url, vod_name, sourceCode, episodeIndex = 0, vodId = '', meta = null) {
     // 强化的密码保护校验
-    try {
-        if (window.ensurePasswordProtection) {
-            window.ensurePasswordProtection();
-        } else if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) {
-            showPasswordModal?.();
-            return;
-        }
-    } catch (error) {
-        console.warn('Password protection check failed:', error.message);
-        return;
-    }
+    if (!requireAppAuth()) return;
 
     // 获取当前路径作为返回页面
     const currentPath = window.location.href;

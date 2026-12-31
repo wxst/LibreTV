@@ -349,20 +349,26 @@ test('v1.9.7 V13+V17: CF /proxy/ sniffs M3U8 via inspectM3u8Prefix, preserves ra
   });
   assert.equal(probeSsrf.status, 403);
 
-  // V17b) MAX_RECURSION exceeded maps to 502 (not 500)
-  globalThis.fetch = async url => new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nnext.m3u8\n', {
-    status: 200,
-    headers: { 'Content-Type': 'application/vnd.apple.mpegurl' }
-  });
+  // V17b) Self-referencing master playlist never recurses server-side (single fetch, rewrites URI to /proxy/ directly)
+  let loopFetches = 0;
+  globalThis.fetch = async () => {
+    loopFetches++;
+    return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nnext.m3u8\n', {
+      status: 200,
+      headers: { 'Content-Type': 'application/vnd.apple.mpegurl' }
+    });
+  };
   const recRes = await cfProxy({
     request: new Request(`https://tv.example/proxy/${encodeURIComponent('https://cdn.example/loop/master.m3u8')}`, {
       headers: { Cookie: cfCookie }
     }),
-    env: { ...cfEnv, MAX_RECURSION: '1' }
+    env: cfEnv
   });
-  assert.equal(recRes.status, 502, 'MAX_RECURSION overflow must return 502, never 500');
+  assert.equal(recRes.status, 200, 'non-recursive ABR rewrite handles self-referencing master safely in one hop');
+  assert.equal(loopFetches, 1, 'master playlist rewrite must not recursively fetch sub-playlists');
+  assert.ok((await recRes.text()).includes('/proxy/https%3A%2F%2Fcdn.example%2Floop%2Fnext.m3u8'));
 
-  // V17c) KV hit does NOT swallow processM3u8Content errors (no duplicate upstream master re-fetch)
+  // V17c) KV hit serves rewritten master with zero upstream fetches and rejects poisoned M3U8 KV entry as 502 without falling back
   const masterUrl = 'https://cdn.example/kv-master/index.m3u8';
   const kvKey = `proxy_raw:${await sha256Hex(masterUrl)}`;
   const kvMap = new Map([[kvKey, JSON.stringify({
@@ -373,28 +379,34 @@ test('v1.9.7 V13+V17: CF /proxy/ sniffs M3U8 via inspectM3u8Prefix, preserves ra
   })]]);
   const kv = { get: async k => kvMap.get(k) ?? null, put: async () => {} };
   let masterFetches = 0;
-  let variantFetches = 0;
-  globalThis.fetch = async url => {
-    const target = String(url);
-    if (target === masterUrl) {
-      masterFetches++;
-      return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nvariant.m3u8\n', {
-        status: 200,
-        headers: { 'Content-Type': 'application/vnd.apple.mpegurl' }
-      });
-    }
-    variantFetches++;
-    return new Response('upstream down', { status: 503 });
+  globalThis.fetch = async () => {
+    masterFetches++;
+    return new Response('should not fetch', { status: 503 });
   };
+  const kvHitOk = await cfProxy({
+    request: new Request(`https://tv.example/proxy/${encodeURIComponent(masterUrl)}`, {
+      headers: { Cookie: cfCookie }
+    }),
+    env: { ...cfEnv, LIBRETV_PROXY_KV: kv }
+  });
+  assert.equal(kvHitOk.status, 200);
+  assert.ok((await kvHitOk.text()).includes('/proxy/https%3A%2F%2Fcdn.example%2Fkv-master%2Fvariant.m3u8'));
+  assert.equal(masterFetches, 0, 'KV hit must rewrite master directly without calling upstream');
+
+  kvMap.set(kvKey, JSON.stringify({
+    body: '<html>not a playlist</html>',
+    finalUrl: masterUrl,
+    cacheControl: 'public, max-age=60',
+    headers: JSON.stringify({ 'content-type': 'application/vnd.apple.mpegurl' })
+  }));
   const kvHitErr = await cfProxy({
     request: new Request(`https://tv.example/proxy/${encodeURIComponent(masterUrl)}`, {
       headers: { Cookie: cfCookie }
     }),
     env: { ...cfEnv, LIBRETV_PROXY_KV: kv }
   });
-  assert.equal(kvHitErr.status, 502);
-  assert.equal(masterFetches, 0, 'KV hit must not re-fetch master playlist when sub-playlist fails');
-  assert.equal(variantFetches, 1, 'sub-playlist must only be attempted once');
+  assert.equal(kvHitErr.status, 502, 'invalid cached M3U8 payload must return 502 without falling through');
+  assert.equal(masterFetches, 0, 'KV hit error must not re-fetch upstream');
 
   // Corrupt JSON in KV still falls back gracefully to upstream fetch
   kvMap.set(kvKey, '{broken-json');

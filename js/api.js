@@ -1,7 +1,3 @@
-function isDirectPlayableUrl(url) {
-    return /^https?:\/\/.+\.(m3u8|mp4|webm|mov|m4v|ts)(\?.*)?$/i.test(String(url || '').trim());
-}
-
 function extractUrlsFromPlaySource(playSource) {
     return String(playSource || '')
         .split('#')
@@ -18,7 +14,7 @@ function extractPlayableEpisodeNames(videoDetail, episodes) {
         const entries = group.split('#').map(entry => {
             const separator = entry.indexOf('$');
             return { url: (separator >= 0 ? entry.slice(separator + 1) : entry).trim(), name: separator >= 0 ? entry.slice(0, separator).trim() : '' };
-        }).filter(entry => isDirectPlayableUrl(entry.url));
+        }).filter(entry => window.SourceUtils.isDirectPlayableUrl(entry.url));
         if (entries.length === episodes.length && entries.every((entry, index) => entry.url === episodes[index])) {
             return entries.map(entry => entry.name);
         }
@@ -33,7 +29,7 @@ function extractPlayableEpisodes(videoDetail) {
     const playSourceNames = String(videoDetail.vod_play_from || '').split('$$$');
     const sourceGroups = playSources.map((source, index) => {
         const urls = extractUrlsFromPlaySource(source);
-        const playableUrls = urls.filter(isDirectPlayableUrl);
+        const playableUrls = urls.filter(url => window.SourceUtils.isDirectPlayableUrl(url));
         const sourceName = playSourceNames[index] || '';
         return { sourceName, urls, playableUrls };
     });
@@ -328,7 +324,7 @@ function handleSpecialSourceDetail(id, sourceCode) {
 // 拦截API请求
 (function() {
     const originalFetch = window.fetch;
-    const INTERCEPTED_API_PATHS = new Set(['/api/search', '/api/detail', '/api/special']);
+    const INTERCEPTED_API_PATHS = new Set(['/api/search', '/api/detail']);
     
     window.fetch = async function(input, init) {
         const requestUrl = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input), window.location.origin);

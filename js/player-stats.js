@@ -2,7 +2,12 @@
 // Opens from the right-click menu or the player settings; refreshed once a second while open.
 (() => {
     const HISTORY = 60; // seconds shown in each graph
-    const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+    const escapeHtml = value => {
+        const shared = typeof window !== 'undefined' && (window.SourceUtils?.escapeHtml || window.escapeHtml || window.escapeHtmlAttr);
+        if (typeof shared === 'function') return shared(value);
+        // Standalone VM fallback when loaded without js/config.js.
+        return String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+    };
 
     function formatBits(bps) {
         const value = Number(bps);

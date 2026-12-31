@@ -38,6 +38,10 @@ function isAuthReadyForApp() {
     return true;
 }
 
+function isAuthReady() {
+    return isAuthReadyForApp();
+}
+
 function emitAuthReady() {
     const allowed = isAuthReadyForApp();
     lastAuthState = {
@@ -458,6 +462,27 @@ function ensurePasswordProtection() {
 }
 
 /**
+ * 统一鉴权守卫：封装 ensurePasswordProtection 的 try/catch 与告警/提示样板
+ */
+function requireAuth(options = {}) {
+    try {
+        const check = typeof window.ensurePasswordProtection === 'function'
+            ? window.ensurePasswordProtection
+            : ensurePasswordProtection;
+        check();
+        return true;
+    } catch (error) {
+        if (!options?.silent) {
+            console.warn('Password protection check failed:', error?.message || error);
+        }
+        if (options?.message && typeof window.showToast === 'function') {
+            window.showToast(options.message, 'warning');
+        }
+        return false;
+    }
+}
+
+/**
  * 通过后端会话接口验证密码（不保存密码或哈希）
  */
 async function verifyPassword(password, { emitEvent = true } = {}) {
@@ -621,10 +646,12 @@ window.verifyPassword = verifyPassword;
 window.logoutPassword = logoutPassword;
 window.hasActiveSearchQuery = hasActiveSearchForDoubanSuppress;
 window.ensurePasswordProtection = ensurePasswordProtection;
+window.requireAuth = requireAuth;
 window.checkSession = checkSession;
 window.waitForPasswordReady = waitForPasswordReady;
 window.getAuthState = getAuthState;
 window.isAuthReadyForApp = isAuthReadyForApp;
+window.isAuthReady = isAuthReady;
 window.handleAuthExpired = handleAuthExpired;
 
 // SHA-256 实现（保留供配置导出等非鉴权功能使用；HTTP 环境下按需懒加载 libs/sha256.min.js）

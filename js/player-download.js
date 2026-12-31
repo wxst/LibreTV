@@ -11,13 +11,18 @@
     const isM3u8 = url => window.PlayerUrlUtils.isM3u8Url(url);
 
     function getBaseOrigin() {
-        if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
-            return window.location.origin;
+        const raw = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
+            ? window.location.origin
+            : (typeof location !== 'undefined' && location?.origin && location.origin !== 'null'
+                ? location.origin
+                : '');
+        if (!raw) return '';
+        try {
+            const parsed = new URL(raw);
+            return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.origin : '';
+        } catch {
+            return '';
         }
-        if (typeof location !== 'undefined' && location?.origin && location.origin !== 'null') {
-            return location.origin;
-        }
-        return '';
     }
 
     function parseProxyUrl(rawUrl) {
@@ -25,7 +30,7 @@
         if (!raw) return null;
         const origin = getBaseOrigin();
         if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
-            const result = window.SourceUtils.parseProxyUrl(raw);
+            const result = window.SourceUtils.parseProxyUrl(raw, origin);
             if (!result || !/^https?:\/\//i.test(String(result.targetUrl || ''))) return null;
             if (origin && result.proxyUrl) {
                 try {
@@ -36,6 +41,8 @@
             }
             return result;
         }
+        // Standalone VM fallback when loaded without js/config.js.
+        if (!origin && /^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(raw)) return null;
         const parseBase = origin || 'http://libretv.local';
         let parsed;
         try {
@@ -43,8 +50,8 @@
         } catch {
             return null;
         }
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== parseBase) return null;
         if (!parsed.pathname.startsWith('/proxy/')) return null;
-        if (origin ? parsed.origin !== origin : /^(?:https?:)?\/\//i.test(raw)) return null;
         const encoded = parsed.pathname.slice('/proxy/'.length);
         if (!encoded) return null;
         try {
@@ -57,15 +64,16 @@
     }
 
     function isSameOriginAuthUrl(rawUrl) {
-        const value = String(rawUrl || '').trim();
-        if (!value) return false;
         const origin = getBaseOrigin();
-        if (!origin) return false;
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.isSameOriginAuthUrl === 'function') {
+            return window.SourceUtils.isSameOriginAuthUrl(rawUrl, origin);
+        }
+        // Standalone VM fallback when loaded without js/config.js.
+        const value = String(rawUrl || '').trim();
+        if (!value || !origin) return false;
         try {
             const parsed = new URL(value, origin);
-            if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
-                return false;
-            }
+            if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return false;
             return parsed.pathname.startsWith('/proxy/') || parsed.pathname === '/proxy'
                 || parsed.pathname.startsWith('/api/') || parsed.pathname === '/api';
         } catch {

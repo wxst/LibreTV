@@ -1108,14 +1108,16 @@ html body .history-time, html body .progress-text { color: var(--lt-faint); }
 html body .progress-bar { background-color: rgba(255, 255, 255, 0.08); }
 html body .progress-filled { background: var(--lt-grad); }
 
-/* 开关 */
+/* 开关（唯一真源：涵盖基础过渡、选中、悬停、焦点与 TV 模式） */
 html body .toggle-bg {
     background-color: rgba(255, 255, 255, 0.1);
     border: 1px solid var(--lt-line);
+    transition: background-color 0.3s ease-in-out;
 }
 
 html body .toggle-dot {
     background: #fff;
+    transition: transform 0.3s ease-in-out;
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
 }
 
@@ -1127,7 +1129,11 @@ html body #doubanToggle:checked + .toggle-bg {
     box-shadow: 0 0 16px -2px rgba(139, 92, 246, 0.7);
 }
 
-html body #doubanToggle:checked ~ .toggle-dot { transform: translateX(1.5rem); }
+html body #yellowFilterToggle:checked ~ .toggle-dot,
+html body #adFilterToggle:checked ~ .toggle-dot,
+html body #doubanToggle:checked ~ .toggle-dot {
+    transform: translateX(1.5rem);
+}
 
 html body #yellowFilterToggle:hover + .toggle-bg,
 html body #adFilterToggle:hover + .toggle-bg,

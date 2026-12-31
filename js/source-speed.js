@@ -27,18 +27,43 @@
         if (typeof window !== 'undefined' && typeof window.SourceUtils?.linkSignals === 'function') {
             return window.SourceUtils.linkSignals(signal, timeoutMs);
         }
+        // Standalone VM fallback when loaded without js/config.js.
         const controller = new AbortController();
-        const abort = () => controller.abort();
-        if (signal?.aborted) controller.abort();
+        let aborted = false;
+        let timedOut = false;
+        let timer = null;
+        let abort = null;
+        const cleanup = () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (abort) signal?.removeEventListener('abort', abort);
+        };
+        abort = () => {
+            if (aborted) return;
+            aborted = true;
+            cleanup();
+            controller.abort();
+        };
+        if (signal?.aborted) abort();
         else signal?.addEventListener('abort', abort, { once: true });
-        const timer = setTimeout(abort, timeoutMs);
+        if (!aborted && Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647) {
+            timer = setTimeout(() => {
+                timer = null;
+                if (aborted) return;
+                timedOut = true;
+                aborted = true;
+                cleanup();
+                controller.abort();
+            }, timeoutMs);
+        }
         return {
             signal: controller.signal,
-            timedOut: () => controller.signal.aborted && !signal?.aborted,
-            dispose() {
-                clearTimeout(timer);
-                signal?.removeEventListener('abort', abort);
-            }
+            get aborted() { return aborted || controller.signal.aborted; },
+            timedOut: () => timedOut,
+            cleanup,
+            dispose: cleanup
         };
     }
 
@@ -46,25 +71,35 @@
         if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
             return window.SourceUtils.parseProxyUrl(targetUrl);
         }
+        // Standalone VM fallback when loaded without js/config.js.
         const raw = String(targetUrl || '').trim();
         if (!raw) return null;
-        const base = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
+        const rawOrigin = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
             ? window.location.origin
-            : 'https://libretv.local';
+            : '';
+        let origin = '';
+        if (rawOrigin) {
+            try {
+                const originUrl = new URL(rawOrigin);
+                if (originUrl.protocol === 'http:' || originUrl.protocol === 'https:') origin = originUrl.origin;
+            } catch {}
+        }
+        if (!origin && /^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(raw)) return null;
+        const parseBase = origin || 'http://libretv.local';
         let parsed;
         try {
-            parsed = new URL(raw, base);
+            parsed = new URL(raw, parseBase);
         } catch {
             return null;
         }
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== parseBase) return null;
         if (!parsed.pathname.startsWith('/proxy/')) return null;
-        if (/^https?:\/\//i.test(raw) && parsed.origin !== base) return null;
         const encoded = parsed.pathname.slice('/proxy/'.length);
         if (!encoded) return null;
         try {
             const decoded = decodeURIComponent(encoded);
-            if (!decoded) return null;
-            return { proxyUrl: parsed.href, targetUrl: decoded, search: parsed.search, hash: parsed.hash };
+            if (!decoded || !/^https?:\/\//i.test(decoded)) return null;
+            return { proxyUrl: origin ? parsed.href : (parsed.pathname + parsed.search + parsed.hash), targetUrl: decoded, search: parsed.search, hash: parsed.hash };
         } catch {
             return null;
         }

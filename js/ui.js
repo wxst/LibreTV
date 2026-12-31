@@ -11,7 +11,7 @@ const TOP_DIALOG_IDS = new Set([
     'messageBoxModal'
 ]);
 
-function isDialogElementVisible(el) {
+function isElementVisible(el) {
     if (!el || el.hidden) return false;
     const inlineDisplay = el.style?.display;
     if (inlineDisplay === 'none') return false;
@@ -45,11 +45,11 @@ function isTopDialogElement(el) {
 
 function hasVisibleTopDialog() {
     for (const id of TOP_DIALOG_IDS) {
-        if (isDialogElementVisible(document.getElementById(id))) return true;
+        if (isElementVisible(document.getElementById(id))) return true;
     }
     const dialogs = document.querySelectorAll?.('[role="dialog"], [aria-modal="true"], .first-run-guide') || [];
     for (const el of dialogs) {
-        if (isDialogElementVisible(el)) return true;
+        if (isElementVisible(el)) return true;
     }
     return false;
 }
@@ -104,26 +104,30 @@ window.openSettingsPanel = openSettingsPanel;
 window.closeSettingsPanel = closeSettingsPanel;
 window.openHistoryPanel = openHistoryPanel;
 window.closeHistoryPanel = closeHistoryPanel;
+window.isElementVisible = isElementVisible;
 window.isPanelOutsideClickBlocked = isPanelOutsideClickBlocked;
 
 function toggleSettings(e) {
-    // 强化的密码保护校验 - 防止绕过
-    try {
-        if (window.ensurePasswordProtection) {
-            window.ensurePasswordProtection();
-        } else {
-            // 兼容性检查
-            if (window.isPasswordProtected && window.isPasswordVerified) {
-                if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-                    showPasswordModal && showPasswordModal();
-                    return;
+    // 强化的密码保护校验 - 复用 password.js 提供的 requireAuth（保留单文件单测轻量回退）
+    const authorized = typeof window.requireAuth === 'function'
+        ? window.requireAuth()
+        : (() => {
+            try {
+                if (typeof window.ensurePasswordProtection === 'function') {
+                    window.ensurePasswordProtection();
+                    return true;
                 }
+                if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) {
+                    window.showPasswordModal?.();
+                    return false;
+                }
+                return true;
+            } catch (error) {
+                console.warn('Password protection check failed:', error?.message || error);
+                return false;
             }
-        }
-    } catch (error) {
-        console.warn('Password protection check failed:', error.message);
-        return;
-    }
+        })();
+    if (!authorized) return;
     // 阻止事件冒泡，防止触发document的点击事件
     e && e.stopPropagation();
     const panel = document.getElementById('settingsPanel');

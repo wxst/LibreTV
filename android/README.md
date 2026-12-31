@@ -28,7 +28,7 @@
 ```bash
 cd android
 echo "sdk.dir=/path/to/android-sdk" > local.properties
-./gradlew testPhoneReleaseUnitTest   # DLNA 单元测试
+./gradlew testPhoneDebugUnitTest testTvDebugUnitTest lintPhoneDebug lintTvDebug   # 单元测试与 Lint（与 CI 对齐）
 ./gradlew assemblePhoneRelease assembleTvRelease
 # 输出 app/build/outputs/apk/phone/release/app-phone-release.apk 和 app/build/outputs/apk/tv/release/app-tv-release.apk
 ```

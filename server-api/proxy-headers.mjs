@@ -223,7 +223,8 @@ function setBaselineHeader(target, name, value) {
 export function applyBaselineSecurityHeaders(headers = {}, {
   isHttps = false,
   includeNoStore = false,
-  frameOptions = 'DENY'
+  frameOptions = 'DENY',
+  contentSecurityPolicy = ''
 } = {}) {
   const target = headers && typeof headers === 'object' ? headers : {};
   setBaselineHeader(target, 'X-Content-Type-Options', 'nosniff');
@@ -232,6 +233,9 @@ export function applyBaselineSecurityHeaders(headers = {}, {
   }
   setBaselineHeader(target, 'Referrer-Policy', 'no-referrer');
   setBaselineHeader(target, 'Permissions-Policy', PERMISSIONS_POLICY);
+  if (contentSecurityPolicy) {
+    setBaselineHeader(target, 'Content-Security-Policy', contentSecurityPolicy);
+  }
   if (isHttps) {
     setBaselineHeader(target, 'Strict-Transport-Security', HSTS_HEADER);
   }

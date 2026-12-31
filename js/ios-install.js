@@ -40,6 +40,9 @@
     }
 
     function isAuthReady() {
+        if (typeof window.isAuthReady === 'function') {
+            return window.isAuthReady();
+        }
         if (typeof window.isAuthReadyForApp === 'function') {
             return window.isAuthReadyForApp();
         }
@@ -50,6 +53,9 @@
     }
 
     function isElementVisible(el) {
+        if (typeof window.isElementVisible === 'function') {
+            return window.isElementVisible(el);
+        }
         if (!el || el.hidden) return false;
         const inlineDisplay = el.style?.display;
         if (inlineDisplay === 'none') return false;

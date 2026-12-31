@@ -15,10 +15,7 @@ import {
   isHttpsWebRequest,
   readBodyTextWithLimit
 } from '../../../server-api/http-utils.mjs';
-import {
-  HSTS_HEADER,
-  PERMISSIONS_POLICY
-} from '../../../server-api/proxy-headers.mjs';
+import { applyBaselineSecurityHeaders } from '../../../server-api/proxy-headers.mjs';
 import {
   createRateLimiter,
   pruneWindow
@@ -85,15 +82,12 @@ function clearLoginFailures(clientIp, kv, kvKey, schedule) {
 function jsonResponse(payload, status = 200, extraHeaders = {}, { head = false, secure = false } = {}) {
   const headers = new Headers({
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
-    'Permissions-Policy': PERMISSIONS_POLICY,
     ...extraHeaders
   });
-  if (secure) {
-    headers.set('Strict-Transport-Security', HSTS_HEADER);
-  }
+  applyBaselineSecurityHeaders(headers, {
+    isHttps: secure,
+    includeNoStore: true
+  });
   return new Response(head ? null : JSON.stringify(payload), { status, headers });
 }
 

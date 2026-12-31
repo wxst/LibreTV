@@ -2,8 +2,7 @@ import { resolvePasswordHash, renderEnvInjection } from '../server-api/auth.mjs'
 import { isHttpsWebRequest } from '../server-api/http-utils.mjs';
 import {
   HTML_CSP,
-  HSTS_HEADER,
-  PERMISSIONS_POLICY,
+  applyBaselineSecurityHeaders,
   isNullBodyStatus
 } from '../server-api/proxy-headers.mjs';
 
@@ -45,22 +44,21 @@ const ALLOWED_STATIC_PATHS = new Set([
 
 const ALLOWED_PREFIXES = ['/js/', '/css/', '/libs/', '/image/', '/download/'];
 
-function applyBaselineSecurityHeaders(headers, request, parsedUrl = null) {
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('X-Frame-Options', 'SAMEORIGIN');
-  headers.set('Referrer-Policy', 'no-referrer');
-  headers.set('Permissions-Policy', PERMISSIONS_POLICY);
-  if (isHttpsWebRequest(request, parsedUrl)) {
-    headers.set('Strict-Transport-Security', HSTS_HEADER);
-  }
+function applyMiddlewareSecurityHeaders(headers, request, parsedUrl = null, options = {}) {
+  return applyBaselineSecurityHeaders(headers, {
+    isHttps: isHttpsWebRequest(request, parsedUrl),
+    frameOptions: 'SAMEORIGIN',
+    ...options
+  });
 }
 
 function notFoundResponse(request, parsedUrl = null) {
-  const headers = new Headers({
-    'Content-Type': 'text/plain; charset=utf-8',
-    'Cache-Control': 'no-store'
-  });
-  applyBaselineSecurityHeaders(headers, request, parsedUrl);
+  const headers = applyMiddlewareSecurityHeaders(
+    new Headers({ 'Content-Type': 'text/plain; charset=utf-8' }),
+    request,
+    parsedUrl,
+    { includeNoStore: true }
+  );
   return new Response(request?.method === 'HEAD' ? null : 'Not Found', { status: 404, headers });
 }
 
@@ -199,9 +197,10 @@ export async function onRequest(context) {
     headers.delete('content-length');
     headers.delete('etag');
     headers.delete('last-modified');
-    headers.set('Cache-Control', 'no-store');
-    headers.set('Content-Security-Policy', HTML_CSP);
-    applyBaselineSecurityHeaders(headers, request, parsedUrl);
+    applyMiddlewareSecurityHeaders(headers, request, parsedUrl, {
+      includeNoStore: true,
+      contentSecurityPolicy: HTML_CSP
+    });
     return new Response(request?.method === 'HEAD' ? null : rendered, {
       headers,
       status: response.status,
@@ -210,17 +209,19 @@ export async function onRequest(context) {
   }
 
   const headers = new Headers(response.headers);
+  let includeNoStore = false;
+  let contentSecurityPolicy = '';
   if (isPureStaticHtml) {
     if (response.status === 200 || response.status === 304) {
       headers.set('Cache-Control', STATIC_HTML_CACHE_CONTROL);
     } else if (response.status >= 400) {
-      headers.set('Cache-Control', 'no-store');
+      includeNoStore = true;
     }
     if (mediaType === 'text/html' || response.status === 304) {
-      headers.set('Content-Security-Policy', HTML_CSP);
+      contentSecurityPolicy = HTML_CSP;
     }
   }
-  applyBaselineSecurityHeaders(headers, request, parsedUrl);
+  applyMiddlewareSecurityHeaders(headers, request, parsedUrl, { includeNoStore, contentSecurityPolicy });
   if (emptyStatus || request?.method === 'HEAD') {
     await response.body?.cancel?.().catch(() => {});
     return new Response(null, {

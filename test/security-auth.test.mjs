@@ -354,13 +354,17 @@ test('frontend password.js, api.js, and diagnostics.js use session auth without 
   assert.equal(typeof sandbox.window.waitForPasswordReady, 'function');
   assert.equal(typeof sandbox.window.handleAuthExpired, 'function');
 
-  // api.js passes /api/auth/* and /api/v1/* straight through to original fetch,
-  // and blocks unverified /api/search, /api/detail, /api/special with 401 JSON Response
+  // api.js passes /api/auth/*, /api/v1/*, and removed dead route /api/special straight through to original fetch,
+  // and blocks unverified /api/search and /api/detail with 401 JSON Response
   const v1Res = await sandbox.window.fetch('/api/v1/play');
   assert.equal(v1Res.status, 200);
   assert.equal((await v1Res.json()).passthrough, true);
 
-  for (const blockedPath of ['/api/search?wd=test', '/api/detail?id=1', '/api/special']) {
+  const specialRes = await sandbox.window.fetch('/api/special');
+  assert.equal(specialRes.status, 200);
+  assert.equal(await specialRes.text(), 'ok');
+
+  for (const blockedPath of ['/api/search?wd=test', '/api/detail?id=1']) {
     const res = await sandbox.window.fetch(blockedPath);
     assert.ok(res instanceof Response, `${blockedPath} must return Response, not undefined`);
     assert.equal(res.status, 401, `${blockedPath} must return 401 when unverified`);
