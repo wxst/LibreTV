@@ -317,6 +317,15 @@ test('v1.10.3 api.js forwards init.signal, returns real HTTP status codes, and k
   // Direct handleApiRequest unknown path returns code 404
   const unknownPayload = JSON.parse(await sandbox.handleApiRequest(new URL('https://tv.example/api/nope')));
   assert.equal(unknownPayload.code, 404);
+
+  // Interceptor rejects invalid Response body status codes (1xx, 204, 205, 304) safely to 200
+  const origHandler = sandbox.handleApiRequest;
+  for (const invalidCode of [101, 204, 205, 304]) {
+    sandbox.handleApiRequest = async () => JSON.stringify({ code: invalidCode, list: [] });
+    const safeRes = await sandbox.window.fetch('/api/search?wd=test&source=s1');
+    assert.equal(safeRes.status, 200, `status ${invalidCode} must fall back to 200 when body is present`);
+  }
+  sandbox.handleApiRequest = origHandler;
 });
 
 test('v1.10.3 fetchSpecialSourceDetail trims trailing slash, deduplicates after truncating (, and fills episodeNames', async () => {
@@ -522,6 +531,23 @@ test('v1.10.3 saveCurrentProgress skips tail 2s and resetCurrentHistoryProgress 
 
   // video:ended listener wires resetCurrentHistoryProgress()
   assert.match(playerSrc, /art\.on\('video:ended'[\s\S]*?clearVideoProgress\(\);\s*resetCurrentHistoryProgress\(\);/);
+
+  // Replaying on the same page (video:ended -> play -> saveCurrentProgress) resets videoHasEnded and clears completed
+  assert.match(playerSrc, /art\.video\.addEventListener\('play',\s*\(\)\s*=>\s*\{[\s\S]*?videoHasEnded\s*=\s*false;/);
+  const playListenerMatch = playerSrc.match(/art\.video\.addEventListener\('play',\s*(\(\)\s*=>\s*\{[\s\S]*?\})\);/);
+  assert.ok(playListenerMatch, 'play listener must exist');
+  sandbox.videoHasEnded = true;
+  sandbox.ignoreNextPauseEvent = true;
+  sandbox.userPaused = true;
+  sandbox.initialAutoplayAttempted = false;
+  sandbox.art.video.currentTime = 30;
+  const replayHandler = vm.runInContext(`(${playListenerMatch[1]})`, sandbox);
+  replayHandler();
+  assert.equal(sandbox.videoHasEnded, false);
+  sandbox.saveCurrentProgress();
+  const afterReplay = JSON.parse(storage.getItem('viewingHistory'));
+  assert.equal(afterReplay[0].playbackPosition, 30);
+  assert.equal(afterReplay[0].completed, false);
 
   // QuickPlay.findHistory skips completed / tail-2s records without resurrecting older record
   const qpSandbox = { window: {}, URL, URLSearchParams, console, setTimeout, clearTimeout };
@@ -853,6 +879,8 @@ test('v1.10.3 casting suppresses local autoplay on playEpisode follow and openAp
 
   const followed = [];
   let pausedCalls = 0;
+  let autoplayDuringSwitch = null;
+  let removedAutoplayAttrCount = 0;
   const loc = new URL('https://tv.example/player.html?source=s1&id=1&index=0&url=https://cdn.example/1.m3u8');
   const sandbox = {
     URL,
@@ -874,7 +902,13 @@ test('v1.10.3 casting suppresses local autoplay on playEpisode follow and openAp
     isWebkit: false,
     recommendationsLoadTriggered: true,
     art: {
-      video: { paused: false, pause() { pausedCalls++; this.paused = true; } },
+      option: { autoplay: true },
+      video: {
+        autoplay: true,
+        paused: false,
+        pause() { pausedCalls++; this.paused = true; },
+        removeAttribute(attr) { if (attr === 'autoplay') removedAutoplayAttrCount++; }
+      },
       pause() { pausedCalls++; this.video.paused = true; }
     },
     runProgrammaticPause: fn => fn(),
@@ -883,7 +917,12 @@ test('v1.10.3 casting suppresses local autoplay on playEpisode follow and openAp
     clearPlaybackTimers() {},
     destroyProgressPreview() {},
     setPlayerLoading() {},
-    switchEpisodeSource() {},
+    switchEpisodeSource() {
+      autoplayDuringSwitch = {
+        videoAutoplay: sandbox.art.video.autoplay,
+        optionAutoplay: sandbox.art.option.autoplay
+      };
+    },
     updateEpisodeInfo() {},
     updateButtonStates() {},
     renderEpisodes() {},
@@ -908,19 +947,34 @@ test('v1.10.3 casting suppresses local autoplay on playEpisode follow and openAp
   vm.createContext(sandbox);
   vm.runInContext(`${playEpisodeSrc}\n${openAppCastSrc}`, sandbox);
 
+  // While casting, playEpisode must clear video/option autoplay BEFORE switchEpisodeSource
   sandbox.playEpisode(1);
   assert.equal(sandbox.userPaused, true);
   assert.equal(sandbox.initialAutoplayAttempted, true);
+  assert.deepEqual(autoplayDuringSwitch, { videoAutoplay: false, optionAutoplay: false });
+  assert.ok(removedAutoplayAttrCount >= 1);
   assert.equal(followed.length, 1);
   assert.ok(pausedCalls >= 1);
 
+  // After exiting cast, playEpisode restores normal autoplay on reused video/option
+  sandbox.window.LibreTVCast.active = false;
+  sandbox.playEpisode(0);
+  assert.deepEqual(autoplayDuringSwitch, { videoAutoplay: true, optionAutoplay: true });
+
+  // openAppCast callback must also clear video.autoplay, autoplay attr, and option.autoplay
   sandbox.userPaused = false;
   sandbox.initialAutoplayAttempted = false;
   sandbox.art.video.paused = false;
+  sandbox.art.video.autoplay = true;
+  sandbox.art.option.autoplay = true;
+  const attrBeforeOpen = removedAutoplayAttrCount;
   sandbox.openAppCast();
   assert.equal(sandbox.userPaused, true);
   assert.equal(sandbox.initialAutoplayAttempted, true);
   assert.equal(sandbox.art.video.paused, true);
+  assert.equal(sandbox.art.video.autoplay, false);
+  assert.equal(sandbox.art.option.autoplay, false);
+  assert.equal(removedAutoplayAttrCount, attrBeforeOpen + 1);
 });
 
 // ---------------------------------------------------------------------------

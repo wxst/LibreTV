@@ -543,7 +543,8 @@ function handleSpecialSourceDetail(id, sourceCode, signal) {
                 let status = 200;
                 try {
                     const parsed = JSON.parse(data);
-                    if (Number.isInteger(parsed?.code) && parsed.code >= 100 && parsed.code <= 599) {
+                    if (Number.isInteger(parsed?.code) && parsed.code >= 200 && parsed.code <= 599
+                        && parsed.code !== 204 && parsed.code !== 205 && parsed.code !== 304) {
                         status = parsed.code;
                     }
                 } catch { /* 非JSON兜底按200处理 */ }

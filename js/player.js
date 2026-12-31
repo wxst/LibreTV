@@ -3170,6 +3170,7 @@ function initPlayer(videoUrl) {
     let lastProgressSaveAt = 0;
     art.video.addEventListener('play', () => {
         if (!art) return;
+        videoHasEnded = false;
         ignoreNextPauseEvent = false;
         userPaused = false;
         initialAutoplayAttempted = true;
@@ -3721,6 +3722,13 @@ function playEpisode(index) {
     if (castingActive) {
         userPaused = true;
         initialAutoplayAttempted = true;
+    }
+    if (art?.option) {
+        art.option.autoplay = !castingActive;
+    }
+    if (art?.video) {
+        art.video.autoplay = !castingActive;
+        if (castingActive) art.video.removeAttribute?.('autoplay');
     }
     if (isWebkit || !art) {
         initPlayer(url);
@@ -4282,6 +4290,13 @@ function openAppCast() {
         // 电视开始播放后，抑制手机本地自动起播并暂停，避免两边同时出声
         userPaused = true;
         initialAutoplayAttempted = true;
+        if (art?.video) {
+            art.video.autoplay = false;
+            art.video.removeAttribute?.('autoplay');
+        }
+        if (art?.option) {
+            art.option.autoplay = false;
+        }
         if (art?.video && !art.video.paused) art.pause();
     });
 }
