@@ -1401,7 +1401,6 @@ export async function getPeopleWorks(params, { fetchText, signal } = {}) {
           celebNamePromise,
           new Promise(resolve => {
             graceTimer = setTimeout(() => resolve(null), 250);
-            graceTimer.unref?.();
           })
         ]);
         if (resolvedName) personMeta.name = resolvedName;
