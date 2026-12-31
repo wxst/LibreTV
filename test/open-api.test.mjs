@@ -172,10 +172,24 @@ test('the playlist has absolute addresses, no key, and respects the height limit
 test('browse maps Douban results to playable requests', async () => {
   const fetchText = async url => {
     assert.match(url, /^https:\/\/m\.douban\.com\/rexxar\/api\/v2\/movie\/recommend/);
-    return { body: JSON.stringify({ total: 50, items: [{ type: 'movie', id: '1', title: '美丽人生', card_subtitle: '1997 / 意大利 / 剧情', rating: { value: 9.5 } }] }), url };
+    return { body: JSON.stringify({ total: 50, items: [{ type: 'movie', id: '1292063', title: '美丽人生', card_subtitle: '1997 / 意大利 / 剧情', rating: { value: 9.5, count: 1400000 }, pic: { normal: 'https://img3.doubanio.com/view/photo/s_ratio_poster/public/p2578474613.jpg' } }] }), url };
   };
   const { body } = await call(`/browse${q({ genre: '喜剧', sort: 'score' })}`, { fetchText });
-  assert.deepEqual({ ...body.results[0], play_path: undefined }, { title: '美丽人生', year: '1997', region: '意大利', rating: 9.5, play_path: undefined });
+  assert.deepEqual({ ...body.results[0], play_path: undefined }, {
+    douban_id: '1292063',
+    title: '美丽人生',
+    year: '1997',
+    kind: '电影',
+    region: '意大利',
+    rating: 9.5,
+    rating_count: 1400000,
+    genres: ['剧情'],
+    directors: [],
+    actors: [],
+    intro: null,
+    poster_path: '/api/v1/poster?douban_id=1292063',
+    play_path: undefined
+  });
   assert.equal(body.has_more, true);
 });
 
@@ -418,6 +432,7 @@ test('standalone.mjs CLI boot passes fetchText to probeSourceTiers and logs tier
 import { SITES } from './shared.mjs';
 const DELAYS = { guangsu: 5, huya: 30, wujin: 15 };
 export function isPrivateAddress() { return false; }
+export async function fetchBinary() { throw new Error('unused'); }
 export async function fetchText(url) {
   const source = Object.keys(SITES).find(code => url.startsWith(SITES[code].api + '?'));
   if (!DELAYS[source]) throw new Error('down');

@@ -272,10 +272,11 @@ curl -H "Authorization: Bearer 你的key" -G "https://你的网站/api/v1/play" 
 
 | 接口 | 作用 |
 |---|---|
-| `/api/v1/play` | 按片名（或编号）和集数取播放地址，自动挑线路，附上一集、下一集、换线路的地址 |
-| `/api/v1/search` | 按片名搜索，多个资源站的同一部片合并成一条 |
-| `/api/v1/detail` | 简介、演员、评分、分集列表 |
-| `/api/v1/browse` | 热门、分类、高分推荐 |
+| `/api/v1/play` | 按片名（或编号）和集数取播放地址，自动挑线路，附上一集、下一集、换线路的地址和 `poster_path` |
+| `/api/v1/search` | 按片名搜索，多个资源站的同一部片合并成一条，返回 `poster_path` |
+| `/api/v1/detail` | 简介、演员、评分、分集列表和 `poster_path` |
+| `/api/v1/poster` | 服务端代理海报图片（仅收 `id` 或 `douban_id`，可选 `width=160..600`，校验图片头/2MB/6s/SSRF） |
+| `/api/v1/browse` | 热门、分类、评分区间、多类型/排除类型、家庭友好（`family=1`）与仅可播（`playable=1`）推荐 |
 | `/api/v1/playlist` | 去掉广告的播放列表 |
 | `/api/v1/guide` | 给 agent 看的使用说明，直接放进提示词即可 |
 | `/api/v1/openapi.json` | OpenAPI 描述，可直接生成工具 |

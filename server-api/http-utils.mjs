@@ -311,3 +311,148 @@ export async function readBodyTextWithLimit(messageLike, maxBytes, { message = '
 }
 
 export const readResponseTextWithLimit = readBodyTextWithLimit;
+
+export async function readResponseBytesWithLimit(messageLike, maxBytes, { message = '内容过大', status, signal } = {}) {
+  const makeError = () => {
+    const err = new Error(message);
+    err.code = 'too_large';
+    if (status !== undefined) err.status = status;
+    return err;
+  };
+  const makeAbortError = () => {
+    if (signal?.reason instanceof Error) return signal.reason;
+    return createTimeoutError();
+  };
+
+  if (signal?.aborted) {
+    await messageLike.body?.cancel?.(message).catch(() => {});
+    throw makeAbortError();
+  }
+
+  const rawLength = messageLike.headers?.get?.('content-length');
+  if (rawLength !== null && rawLength !== undefined && String(rawLength).trim() !== '') {
+    const declaredLength = Number(rawLength);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await messageLike.body?.cancel?.(message).catch(() => {});
+      throw makeError();
+    }
+  }
+
+  if (!messageLike.body || typeof messageLike.body.getReader !== 'function') {
+    const buf = new Uint8Array(await messageLike.arrayBuffer());
+    if (signal?.aborted) throw makeAbortError();
+    if (buf.byteLength > maxBytes) throw makeError();
+    return buf;
+  }
+
+  const reader = messageLike.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let onAbort = null;
+  const abortPromise = signal
+    ? new Promise((_, reject) => {
+        onAbort = () => {
+          reject(makeAbortError());
+          reader.cancel(message).catch(() => {});
+        };
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      })
+    : null;
+  abortPromise?.catch(() => {});
+
+  try {
+    while (true) {
+      const readPromise = reader.read();
+      if (abortPromise) readPromise.catch(() => {});
+      const { done, value } = abortPromise
+        ? await Promise.race([readPromise, abortPromise])
+        : await readPromise;
+      if (signal?.aborted) throw makeAbortError();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel(message).catch(() => {});
+        throw makeError();
+      }
+      chunks.push(chunk);
+    }
+    if (signal?.aborted) throw makeAbortError();
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  } finally {
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    reader.releaseLock();
+  }
+}
+
+export function buildByteLimitedCache({ maxEntries, maxBytes, ttlMs }) {
+  const entries = new Map();
+  let totalBytes = 0;
+
+  const remove = key => {
+    const entry = entries.get(key);
+    if (!entry) return;
+    entries.delete(key);
+    totalBytes = Math.max(0, totalBytes - entry.bytes);
+  };
+
+  const pruneExpired = now => {
+    for (const [key, entry] of entries) {
+      if (entry.expires <= now) remove(key);
+    }
+  };
+
+  return {
+    get(key) {
+      const entry = entries.get(key);
+      if (!entry) return null;
+      if (entry.expires <= Date.now()) {
+        remove(key);
+        return null;
+      }
+      entries.delete(key);
+      entries.set(key, entry);
+      return entry.value;
+    },
+    set(key, value, bytes, entryTtlMs = ttlMs) {
+      if (!Number.isFinite(bytes) || bytes < 0 || bytes > maxBytes) return;
+      const now = Date.now();
+      pruneExpired(now);
+      remove(key);
+      while (entries.size >= maxEntries || (entries.size > 0 && totalBytes + bytes > maxBytes)) {
+        remove(entries.keys().next().value);
+      }
+      if (totalBytes + bytes > maxBytes) return;
+      entries.set(key, { value, bytes, expires: now + entryTtlMs });
+      totalBytes += bytes;
+    },
+    find(predicate) {
+      const now = Date.now();
+      for (const [key, entry] of entries) {
+        if (entry.expires <= now) {
+          remove(key);
+          continue;
+        }
+        const matched = predicate(entry.value, key);
+        if (matched) return matched;
+      }
+      return null;
+    },
+    clear() {
+      entries.clear();
+      totalBytes = 0;
+    }
+  };
+}

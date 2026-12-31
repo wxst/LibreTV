@@ -5,7 +5,7 @@ import {
   mergeCorsHeaders
 } from '../../../server-api/http-utils.mjs';
 import { applyBaselineSecurityHeaders } from '../../../server-api/proxy-headers.mjs';
-import { fetchWebText } from '../../../server-api/web-fetch.mjs';
+import { fetchWebBinary, fetchWebText } from '../../../server-api/web-fetch.mjs';
 
 export function onRequestOptions({ request, env = {} } = {}) {
   const headers = applyBaselineSecurityHeaders(
@@ -20,7 +20,7 @@ export async function onRequest({ request, env = {} }) {
     return onRequestOptions({ request, env });
   }
   const apiKey = typeof env.API_KEY === 'string' ? env.API_KEY : '';
-  const response = await handleApi(request, { apiKey, fetchText: fetchWebText, signal: request.signal });
+  const response = await handleApi(request, { apiKey, fetchText: fetchWebText, fetchBinary: fetchWebBinary, signal: request.signal });
   const headers = new Headers(response.headers);
   mergeCorsHeaders(headers, buildApiCorsHeaders(env.CORS_ORIGIN));
   applyBaselineSecurityHeaders(headers, { isHttps: isHttpsWebRequest(request) });

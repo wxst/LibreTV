@@ -1,5 +1,6 @@
 // 找片：查资源站、合并同一部片、解析分集。
 import { SITES, SearchFilter } from './shared.mjs';
+import { buildByteLimitedCache } from './http-utils.mjs';
 
 // 与网页默认勾选的资源站一致（js/config.js 的 DEFAULT_SELECTED_APIS，有测试保证同步）
 export const DEFAULT_SOURCES = ['ysgc', 'ffzy', 'bfzy', 'jszy', 'wujin'];
@@ -102,72 +103,38 @@ const blocked = item => {
 };
 const notFeature = item => /解说|预告|花絮/.test(item.type_name || '');
 
-function buildByteLimitedCache({ maxEntries, maxBytes, ttlMs }) {
-  const entries = new Map();
-  let totalBytes = 0;
-
-  const remove = key => {
-    const entry = entries.get(key);
-    if (!entry) return;
-    entries.delete(key);
-    totalBytes = Math.max(0, totalBytes - entry.bytes);
-  };
-
-  const pruneExpired = now => {
-    for (const [key, entry] of entries) {
-      if (entry.expires <= now) remove(key);
-    }
-  };
-
-  return {
-    get(key) {
-      const entry = entries.get(key);
-      if (!entry) return null;
-      if (entry.expires <= Date.now()) {
-        remove(key);
-        return null;
-      }
-      entries.delete(key);
-      entries.set(key, entry);
-      return entry.value;
-    },
-    set(key, value, bytes) {
-      if (!Number.isFinite(bytes) || bytes < 0 || bytes > maxBytes) return;
-      const now = Date.now();
-      pruneExpired(now);
-      remove(key);
-      while (entries.size >= maxEntries || (entries.size > 0 && totalBytes + bytes > maxBytes)) {
-        remove(entries.keys().next().value);
-      }
-      if (totalBytes + bytes > maxBytes) return;
-      entries.set(key, { value, bytes, expires: now + ttlMs });
-      totalBytes += bytes;
-    },
-    find(predicate) {
-      const now = Date.now();
-      for (const [key, entry] of entries) {
-        if (entry.expires <= now) {
-          remove(key);
-          continue;
-        }
-        const matched = predicate(entry.value, key);
-        if (matched) return matched;
-      }
-      return null;
-    },
-    clear() {
-      entries.clear();
-      totalBytes = 0;
-    }
-  };
-}
-
 const cache = buildByteLimitedCache({ maxEntries: CACHE_LIMIT, maxBytes: CACHE_MAX_BYTES, ttlMs: CACHE_TTL });
+const posterMetaCache = buildByteLimitedCache({ maxEntries: 500, maxBytes: 1024 * 1024, ttlMs: 30 * 60 * 1000 });
 let inFlightByFetcher = new WeakMap();
 export const clearCache = () => {
   cache.clear();
+  posterMetaCache.clear();
   inFlightByFetcher = new WeakMap();
 };
+
+export function posterUrlOf(item) {
+  const raw = String(item?.vod_pic || '').trim();
+  if (!/^https?:\/\//i.test(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export function rememberItemPosters(id, meta) {
+  if (!id || !meta) return;
+  const key = String(id);
+  const bytes = JSON.stringify(meta).length * 2 + key.length;
+  posterMetaCache.set(key, meta, bytes);
+}
+
+export function getItemPosters(id) {
+  const key = String(id || '').trim();
+  if (!key) return null;
+  return posterMetaCache.get(key);
+}
 
 function getInFlightMap(fetchText) {
   let map = inFlightByFetcher.get(fetchText);
@@ -439,15 +406,22 @@ export function summarize(group) {
   const first = group[0];
   const longest = group.reduce((best, item) => episodesOf(item).length > episodesOf(best).length ? item : best, first);
   const rating = Math.max(0, ...group.map(SearchFilter.ratingOf));
+  const firstId = idOf(first);
+  const title = text(first.vod_name);
+  const year = SearchFilter.yearOf(first) || null;
+  const kind = SearchFilter.kindOf(first);
+  const urls = [...new Set(group.map(posterUrlOf).filter(Boolean))];
+  rememberItemPosters(firstId, { urls, title, year, kind });
   return {
-    id: idOf(first),
-    title: text(first.vod_name),
-    year: SearchFilter.yearOf(first) || null,
-    kind: SearchFilter.kindOf(first),
+    id: firstId,
+    title,
+    year,
+    kind,
     region: group.map(SearchFilter.regionOf).find(Boolean) || null,
     rating: rating || null,
     episode_count: episodesOf(longest).length,
     status: text(longest.vod_remarks) || null,
+    poster_path: urls.length ? `/api/v1/poster?id=${encodeURIComponent(firstId)}` : null,
     source_ids: group.map(idOf)
   };
 }

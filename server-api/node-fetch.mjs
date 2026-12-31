@@ -537,7 +537,7 @@ export async function fetchUpstreamWithRedirects(initialUrl, {
   throw new Error('跳转次数过多');
 }
 
-function readUpstreamTextBody({ response, destroyTransport, statusCode, finalUrl }, { signal, maxBytes }) {
+function readUpstreamBufferBody({ response, destroyTransport, statusCode, finalUrl }, { signal, maxBytes }) {
   if (signal?.aborted) {
     destroyResponseStream(response);
     destroyTransport();
@@ -547,7 +547,7 @@ function readUpstreamTextBody({ response, destroyTransport, statusCode, finalUrl
   if (statusCode !== 200) {
     destroyResponseStream(response);
     destroyTransport();
-    return Promise.reject(new Error(`HTTP ${statusCode}`));
+    return Promise.reject(Object.assign(new Error(`HTTP ${statusCode}`), { status: statusCode }));
   }
 
   const rawContentLength = Array.isArray(response.headers?.['content-length'])
@@ -558,7 +558,7 @@ function readUpstreamTextBody({ response, destroyTransport, statusCode, finalUrl
     if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
       destroyResponseStream(response);
       destroyTransport();
-      return Promise.reject(new Error('内容过大'));
+      return Promise.reject(Object.assign(new Error('内容过大'), { code: 'too_large' }));
     }
   }
 
@@ -570,6 +570,11 @@ function readUpstreamTextBody({ response, destroyTransport, statusCode, finalUrl
   }
 
   const { stream, decoders } = chain;
+  const contentType = String(
+    Array.isArray(response.headers?.['content-type'])
+      ? response.headers['content-type'][0]
+      : (response.headers?.['content-type'] || '')
+  );
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -608,7 +613,7 @@ function readUpstreamTextBody({ response, destroyTransport, statusCode, finalUrl
       if (settled) return;
       size += chunk.length;
       if (size > maxBytes) {
-        fail(new Error('内容过大'));
+        fail(Object.assign(new Error('内容过大'), { code: 'too_large' }));
         return;
       }
       chunks.push(chunk);
@@ -619,9 +624,53 @@ function readUpstreamTextBody({ response, destroyTransport, statusCode, finalUrl
       settled = true;
       signal?.removeEventListener('abort', onAbort);
       destroyAll();
-      resolve({ body: Buffer.concat(chunks).toString('utf8'), url: finalUrl });
+      resolve({ buffer: Buffer.concat(chunks), contentType, url: finalUrl, status: statusCode });
     });
   });
+}
+
+async function readUpstreamTextBody(upstream, options) {
+  const { buffer, url } = await readUpstreamBufferBody(upstream, options);
+  return { body: buffer.toString('utf8'), url };
+}
+
+export async function fetchBinary(url, {
+  timeout = 6000,
+  accept = 'image/webp,image/jpeg,image/png,*/*',
+  referer,
+  signal: outerSignal,
+  maxBytes = 2 * 1024 * 1024,
+  userAgent = USER_AGENT
+} = {}) {
+  const { signal, cleanup: cleanupSignal } = combineSignal(timeout, outerSignal);
+  const cleanups = [];
+  const registerCleanup = fn => cleanups.push(fn);
+
+  try {
+    const { buffer, contentType, url: finalUrl, status } = await fetchUpstreamWithRedirects(url, {
+      method: 'GET',
+      headersBuilder: () => ({
+        'User-Agent': userAgent,
+        Accept: accept,
+        ...(referer ? { Referer: referer } : {})
+      }),
+      timeout,
+      signal,
+      registerCleanup,
+      onFinalResponse: upstream => readUpstreamBufferBody(upstream, { signal, maxBytes })
+    });
+    return {
+      bytes: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
+      contentType,
+      url: finalUrl,
+      status
+    };
+  } finally {
+    cleanupSignal();
+    for (const fn of cleanups.splice(0)) {
+      fn();
+    }
+  }
 }
 
 export async function fetchText(url, {

@@ -1,5 +1,5 @@
 // 零 node:* 依赖跨运行时 Web Fetch SSRF 重定向模块：兼容 Cloudflare Workers 与 Node 20+。
-import { combineSignal, readResponseTextWithLimit } from './http-utils.mjs';
+import { combineSignal, readResponseBytesWithLimit, readResponseTextWithLimit } from './http-utils.mjs';
 import { isValidPublicUrl, stripUrlCredentialsAndHash } from './ssrf.mjs';
 
 export const DEFAULT_WEB_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
@@ -140,6 +140,51 @@ export async function fetchWebText(url, {
       signal: activeSignal
     });
     return { body, url: finalUrl };
+  } finally {
+    cleanup();
+  }
+}
+
+export async function fetchWebBinary(url, {
+  timeout = 6000,
+  accept = 'image/webp,image/jpeg,image/png,*/*',
+  referer,
+  signal,
+  maxBytes = 2 * 1024 * 1024,
+  maxRedirects = DEFAULT_MAX_REDIRECTS,
+  userAgent = DEFAULT_WEB_USER_AGENT,
+  fetchImpl
+} = {}) {
+  const { response, finalUrl, signal: activeSignal, cleanup } = await fetchWithSsrfRedirects(url, {
+    method: 'GET',
+    headersBuilder: () => ({
+      'User-Agent': userAgent,
+      Accept: accept,
+      ...(referer ? { Referer: referer } : {})
+    }),
+    timeout,
+    signal,
+    maxRedirects,
+    clearTimeoutOnHeaders: false,
+    fetchImpl
+  });
+
+  try {
+    if (response.status !== 200) {
+      await response.body?.cancel?.().catch(() => {});
+      throw createHttpError(`HTTP ${response.status}`, response.status);
+    }
+    const bytes = await readResponseBytesWithLimit(response, maxBytes, {
+      message: '内容过大',
+      status: 413,
+      signal: activeSignal
+    });
+    return {
+      bytes,
+      contentType: String(response.headers?.get?.('content-type') || ''),
+      url: finalUrl,
+      status: response.status
+    };
   } finally {
     cleanup();
   }
