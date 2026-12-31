@@ -2,6 +2,13 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.6 - 2026-12-31
+
+### 修复
+
+- **修复触屏/移动端点击视频中央大播放按钮无反应**：将 `.art-state` 与 `.art-mini-state` 纳入 `PLAYER_SURFACE_INTERACTIVE_SELECTOR`（并将 `.art-state` 纳入 `LONG_PRESS_EXCLUDED_SELECTOR`），防止 `setupPlayerSurfaceToggle()` 的捕获阶段点击监听拦截 Artplayer 原生播放事件；补充 `.art-video-player.art-mask-show .art-state` 指针样式（新增 `test/v196-center-play.test.mjs`）。
+- **修复自动播放与静音回退均被拦截时误留静音和假提示**：`tryStartPlayback()` 改为仅在静音 `play()` 实际成功后才显示「已静音自动播放」提示；若静音自动播放同样被浏览器拦截（如微信内置浏览器），自动恢复 `muted = false` 以确保用户点按中央播放按钮时直接有声起播。
+
 ## 1.9.5 - 2026-12-30
 
 ### 变更与修复

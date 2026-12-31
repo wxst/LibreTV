@@ -193,8 +193,10 @@ let playbackRecovery = null; // 当前 HLS 实例的中途错误恢复计划
 let playbackRecoveryTimer = null;
 const modalHome = { parent: null, nextSibling: null };
 const isWebkit = (typeof window.webkitConvertPointFromNodeToPage === 'function')
-const LONG_PRESS_EXCLUDED_SELECTOR = 'button, input, a, .art-controls, .art-setting, .art-settings, .player-top-actions, .player-episode-drawer, .player-next-card, .player-shortcut-help, .player-stats-panel, .art-info, .player-interrupted-notice, .mobile-fullscreen-header, .mobile-fullscreen-footer';
+const LONG_PRESS_EXCLUDED_SELECTOR = 'button, input, a, .art-state, .art-controls, .art-setting, .art-settings, .player-top-actions, .player-episode-drawer, .player-next-card, .player-shortcut-help, .player-stats-panel, .art-info, .player-interrupted-notice, .mobile-fullscreen-header, .mobile-fullscreen-footer';
 const PLAYER_SURFACE_INTERACTIVE_SELECTOR = [
+    '.art-state',
+    '.art-mini-state',
     '.art-controls',
     '.art-control',
     '.art-bottom',
@@ -535,16 +537,25 @@ function tryStartPlayback() {
         if (!window.PlayerEnhancements?.shouldMuteAfterPlayRejection(error)) return false;
         art.muted = true;
         art.video.muted = true;
-        showAutoplayMutedNotice();
 
         const mutedPlaybackPromise = art.video.play();
         if (!mutedPlaybackPromise || typeof mutedPlaybackPromise.catch !== 'function') {
+            showAutoplayMutedNotice();
             return true;
         }
 
         return mutedPlaybackPromise
-            .then(() => true)
-            .catch(() => false);
+            .then(() => {
+                showAutoplayMutedNotice();
+                return true;
+            })
+            .catch(() => {
+                if (art && art.video) {
+                    art.muted = false;
+                    art.video.muted = false;
+                }
+                return false;
+            });
     })
         .then(result => result !== false);
 }
