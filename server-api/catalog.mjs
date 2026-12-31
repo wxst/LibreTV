@@ -143,6 +143,18 @@ function buildByteLimitedCache({ maxEntries, maxBytes, ttlMs }) {
       entries.set(key, { value, bytes, expires: now + ttlMs });
       totalBytes += bytes;
     },
+    find(predicate) {
+      const now = Date.now();
+      for (const [key, entry] of entries) {
+        if (entry.expires <= now) {
+          remove(key);
+          continue;
+        }
+        const matched = predicate(entry.value, key);
+        if (matched) return matched;
+      }
+      return null;
+    },
     clear() {
       entries.clear();
       totalBytes = 0;
@@ -206,33 +218,36 @@ function awaitWithSignal(entry, url, inFlight, signal) {
   });
 }
 
-async function fetchSourceList(url, source, fetchText, signal) {
+async function fetchSourceList(url, source, fetchText, signal, { writeCache = true } = {}) {
   const { body } = await fetchText(url, { timeout: SOURCE_TIMEOUT, accept: 'application/json', signal });
   const data = JSON.parse(body);
   if (!Array.isArray(data?.list)) throw new Error('资源站返回的数据格式无效');
   const list = data.list.filter(item => item?.vod_id && !blocked(item)).map(item => ({ ...item, source }));
-  // 不缓存空结果 []，避免上游瞬时抖动把「暂无结果」缓存 5 分钟
-  if (list.length > 0) {
+  // 不缓存空结果 []，避免上游瞬时抖动把「暂无结果」缓存 5 分钟；探活（writeCache: false）不污染用户 LRU 缓存
+  if (writeCache && list.length > 0) {
     const estimatedBytes = typeof body === 'string' ? body.length * 2 : 0;
     cache.set(url, list, estimatedBytes);
   }
   return list;
 }
 
-export async function querySource(source, params, fetchText, signal, { bypassCache = false } = {}) {
+export async function querySource(source, params, fetchText, signal, { bypassCache = false, writeCache = !bypassCache } = {}) {
   const url = `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ...params })}`;
   if (bypassCache) {
-    return fetchSourceList(url, source, fetchText, signal);
+    return fetchSourceList(url, source, fetchText, signal, { writeCache });
   }
   const hit = cache.get(url);
   if (hit) return hit;
+  if (!writeCache) {
+    return fetchSourceList(url, source, fetchText, signal, { writeCache: false });
+  }
 
   const inFlight = getInFlightMap(fetchText);
   let entry = inFlight.get(url);
   if (!entry) {
     const controller = new AbortController();
     entry = { controller, waiters: 0, settled: false, promise: null };
-    entry.promise = fetchSourceList(url, source, fetchText, controller.signal).finally(() => {
+    entry.promise = fetchSourceList(url, source, fetchText, controller.signal, { writeCache: true }).finally(() => {
       entry.settled = true;
       if (inFlight.get(url) === entry) inFlight.delete(url);
     });
@@ -245,13 +260,13 @@ export async function querySource(source, params, fetchText, signal, { bypassCac
 
 // 哪些资源站能连上，取决于服务器在哪里。按实测耗时从快到慢排，
 // 每一家先放最快的一个进 first，同一家的其余镜像放进 then 当备用线路。
-export async function probeSourceTiers(fetchText, signal, { bypassCache = true } = {}) {
+export async function probeSourceTiers(fetchText, signal, { bypassCache = true, writeCache = !bypassCache } = {}) {
   const usable = [];
   await Promise.all(Object.keys(SITES).map(async source => {
     if (signal?.aborted) return;
     const started = performance.now();
     try {
-      if ((await querySource(source, { wd: '庆余年' }, fetchText, signal, { bypassCache })).length) {
+      if ((await querySource(source, { wd: '庆余年' }, fetchText, signal, { bypassCache, writeCache })).length) {
         usable.push({ source, ms: performance.now() - started });
       }
     } catch { /* 连不上就不用 */ }
@@ -270,6 +285,23 @@ export async function probeSourceTiers(fetchText, signal, { bypassCache = true }
     }
   }
   return { first, then };
+}
+
+export function getCachedItem(id) {
+  const parsed = parseId(id);
+  if (!parsed) return null;
+  const { source, vodId } = parsed;
+  const url = `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ids: vodId })}`;
+  const direct = cache.get(url);
+  if (direct) {
+    const hit = direct.find(item => String(item.vod_id) === vodId);
+    if (hit) return hit;
+  }
+  const prefix = `${SITES[source].api}?`;
+  return cache.find((list, key) => {
+    if (!key.startsWith(prefix) || !Array.isArray(list)) return null;
+    return list.find(item => item?.source === source && String(item.vod_id) === vodId) || null;
+  });
 }
 
 export async function getItem(id, fetchText, signal) {

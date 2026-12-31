@@ -25,6 +25,9 @@ export const DROPPED_PROXY_HEADER_LIST = Object.freeze([
   // 跨域与缓存控制（由代理按站点策略重算）
   'access-control-allow-origin',
   'access-control-allow-credentials',
+  'access-control-allow-methods',
+  'access-control-allow-headers',
+  'access-control-expose-headers',
   'cache-control',
   'pragma',
   'expires',
@@ -192,4 +195,48 @@ export function getTargetReferer(targetUrl) {
     return 'https://movie.douban.com/';
   }
   return `${target.origin}/`;
+}
+
+function setBaselineHeader(target, name, value) {
+  if (typeof target.set === 'function') {
+    target.set(name, value);
+    return;
+  }
+  if (typeof target.setHeader === 'function') {
+    target.setHeader(name, value);
+    return;
+  }
+  const lower = name.toLowerCase();
+  for (const existingKey of Object.keys(target)) {
+    if (existingKey.toLowerCase() === lower && existingKey !== name) {
+      delete target[existingKey];
+    }
+  }
+  target[name] = value;
+}
+
+/**
+ * 零依赖跨运行时基线安全头辅助函数：兼容 Web Headers、Node ServerResponse 及普通键值对象。
+ * 默认附带 X-Content-Type-Options / X-Frame-Options: DENY / Referrer-Policy / Permissions-Policy，
+ * 按需在 HTTPS 下注入 HSTS、在错误响应上注入 Cache-Control: no-store。
+ */
+export function applyBaselineSecurityHeaders(headers = {}, {
+  isHttps = false,
+  includeNoStore = false,
+  frameOptions = 'DENY'
+} = {}) {
+  const target = headers && typeof headers === 'object' ? headers : {};
+  setBaselineHeader(target, 'X-Content-Type-Options', 'nosniff');
+  if (frameOptions) {
+    setBaselineHeader(target, 'X-Frame-Options', frameOptions);
+  }
+  setBaselineHeader(target, 'Referrer-Policy', 'no-referrer');
+  setBaselineHeader(target, 'Permissions-Policy', PERMISSIONS_POLICY);
+  if (isHttps) {
+    setBaselineHeader(target, 'Strict-Transport-Security', HSTS_HEADER);
+  }
+  if (includeNoStore) {
+    setBaselineHeader(target, 'Cache-Control', 'no-store');
+  }
+  return target;
 }

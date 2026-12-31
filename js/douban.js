@@ -184,6 +184,7 @@ function toggleDoubanFilter() {
 function loadDoubanFilterResults(reset = true) {
     const container = document.getElementById('douban-results');
     if (!container || !doubanFilterState) return;
+    clearDoubanAutoLoadTimer();
     const requestId = ++doubanRenderSeq;
     const isCurrentRequest = () => requestId === doubanRenderSeq;
     const kind = doubanMovieTvCurrentSwitch;
@@ -226,6 +227,7 @@ function loadDoubanFilterResults(reset = true) {
             }
         })
         .finally(() => {
+            if (!isCurrentRequest()) return;
             if (moreButton) {
                 moreButton.disabled = false;
                 moreButton.textContent = '加载更多';
@@ -252,6 +254,13 @@ let doubanAutoLoads = 0;
 let doubanAutoLoadTimer = null;
 const DOUBAN_MIN_VISIBLE = 12;
 
+function clearDoubanAutoLoadTimer() {
+    if (doubanAutoLoadTimer !== null) {
+        clearTimeout(doubanAutoLoadTimer);
+        doubanAutoLoadTimer = null;
+    }
+}
+
 function updateDoubanHiddenNote() {
     const note = document.getElementById('douban-hidden-note');
     if (!note) return;
@@ -275,8 +284,10 @@ function visibleDoubanCards(container) {
 
 function maybeAutoLoadMoreDouban(container) {
     if (!isDoubanFilterMode() || doubanAutoLoads >= 3) return;
-    clearTimeout(doubanAutoLoadTimer);
+    clearDoubanAutoLoadTimer();
     doubanAutoLoadTimer = setTimeout(() => {
+        doubanAutoLoadTimer = null;
+        if (!isDoubanFilterMode() || container?.isConnected === false) return;
         const moreButton = document.getElementById('douban-more');
         const canLoadMore = moreButton && moreButton.style.display !== 'none' && !moreButton.disabled;
         if (canLoadMore && visibleDoubanCards(container) < DOUBAN_MIN_VISIBLE) {
@@ -431,6 +442,7 @@ function renderDoubanMovieTvSwitch() {
             tvToggle.classList.remove('bg-pink-600', 'text-white');
             tvToggle.classList.add('text-gray-300');
             
+            clearDoubanAutoLoadTimer();
             doubanMovieTvCurrentSwitch = 'movie';
             doubanCurrentTag = '热门';
             doubanPageStart = 0;
@@ -459,6 +471,7 @@ function renderDoubanMovieTvSwitch() {
             movieToggle.classList.remove('bg-pink-600', 'text-white');
             movieToggle.classList.add('text-gray-300');
             
+            clearDoubanAutoLoadTimer();
             doubanMovieTvCurrentSwitch = 'tv';
             doubanCurrentTag = '热门';
             doubanPageStart = 0;
@@ -574,6 +587,8 @@ function renderRecommend(tag, pageLimit, pageStart) {
     const container = document.getElementById("douban-results");
     if (!container) return;
 
+    clearDoubanAutoLoadTimer();
+
     if (isDoubanFilterMode()) {
         return loadDoubanFilterResults(true);
     }
@@ -665,7 +680,7 @@ function renderAdultCards(items, container) {
     } else {
         items.forEach(item => {
             const card = document.createElement("div");
-            card.className = "bg-[#111] hover:bg-[#222] transition-all duration-300 rounded-lg overflow-hidden flex flex-col transform hover:scale-105 shadow-md hover:shadow-lg";
+            card.className = "douban-card bg-[#111] hover:bg-[#222] transition-all duration-300 rounded-lg overflow-hidden flex flex-col transform hover:scale-105 shadow-md hover:shadow-lg";
 
             const rawTitle = item.vod_name || '未知视频';
             const safeTitle = escapeHtmlAttr(rawTitle);
@@ -770,7 +785,7 @@ function renderDoubanCards(data, container, options = {}) {
         // 循环创建每个影视卡片
         subjects.forEach(item => {
             const card = document.createElement("div");
-            card.className = "bg-[#111] hover:bg-[#222] transition-all duration-300 rounded-lg overflow-hidden flex flex-col transform hover:scale-105 shadow-md hover:shadow-lg";
+            card.className = "douban-card bg-[#111] hover:bg-[#222] transition-all duration-300 rounded-lg overflow-hidden flex flex-col transform hover:scale-105 shadow-md hover:shadow-lg";
             
             // 生成卡片内容，确保安全显示（防止XSS）
             const safeTitle = escapeHtmlAttr(item.title || '');
@@ -842,6 +857,7 @@ function renderDoubanCards(data, container, options = {}) {
 // 重置到首页
 function resetToHome() {
     window.cancelActiveSearch?.();
+    clearDoubanAutoLoadTimer();
     resetSearchArea();
     window.renderHomeGuide?.();
     updateDoubanVisibility();
@@ -878,6 +894,65 @@ document.addEventListener('passwordVerified', function() {
 window.ADULT_RECOMMEND_TAG = ADULT_RECOMMEND_TAG;
 window.refreshDoubanAdultTagState = refreshDoubanAdultTagState;
 
+// 局部重绘标签管理列表，避免销毁整个弹窗抢焦
+function renderTagManageGrid(tagsGrid) {
+    if (!tagsGrid) return;
+    if (typeof tagsGrid.replaceChildren === 'function') {
+        tagsGrid.replaceChildren();
+    } else {
+        tagsGrid.innerHTML = '';
+        if (Array.isArray(tagsGrid.children)) tagsGrid.children.length = 0;
+    }
+
+    const isMovie = doubanMovieTvCurrentSwitch === 'movie';
+    const currentTags = isMovie ? movieTags : tvTags;
+
+    if (currentTags.length) {
+        currentTags.forEach(tag => {
+            const row = document.createElement('div');
+            row.className = 'bg-[#1a1a1a] text-gray-300 py-1.5 px-3 rounded text-sm font-medium flex justify-between items-center group';
+
+            const label = document.createElement('span');
+            label.textContent = tag;
+            row.appendChild(label);
+
+            if (tag !== '热门') {
+                const deleteBtn = document.createElement('button');
+                deleteBtn.type = 'button';
+                deleteBtn.className = 'delete-tag-btn touch-visible-action text-gray-500 hover:text-red-500';
+                deleteBtn.dataset.tag = tag;
+                deleteBtn.title = `删除标签 ${tag}`;
+                deleteBtn.setAttribute?.('aria-label', `删除标签 ${tag}`);
+                deleteBtn.textContent = '✕';
+                deleteBtn.addEventListener('click', function() {
+                    const tagToDelete = this.dataset.tag;
+                    deleteTag(tagToDelete);
+                    renderTagManageGrid(tagsGrid);
+                    const modal = document.getElementById('tagManageModal');
+                    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+                    if (!activeEl || activeEl === this || (modal && !modal.contains?.(activeEl))) {
+                        const nextFocus = tagsGrid.querySelector?.('.delete-tag-btn') || document.getElementById('newTagInput');
+                        nextFocus?.focus?.();
+                    }
+                });
+                row.appendChild(deleteBtn);
+            } else {
+                const requiredLabel = document.createElement('span');
+                requiredLabel.className = 'touch-visible-action text-gray-500 text-xs italic';
+                requiredLabel.textContent = '必需';
+                row.appendChild(requiredLabel);
+            }
+
+            tagsGrid.appendChild(row);
+        });
+    } else {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'col-span-full text-center py-4 text-gray-500';
+        emptyEl.textContent = '无标签，请添加或恢复默认';
+        tagsGrid.appendChild(emptyEl);
+    }
+}
+
 // 显示标签管理模态框
 function showTagManageModal() {
     // 确保模态框在页面上只有一个实例
@@ -891,10 +966,8 @@ function showTagManageModal() {
     modal.id = 'tagManageModal';
     modal.className = 'fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-40';
     
-    // 当前使用的标签类型和默认标签
+    // 当前使用的标签类型
     const isMovie = doubanMovieTvCurrentSwitch === 'movie';
-    const currentTags = isMovie ? movieTags : tvTags;
-    const defaultTags = isMovie ? defaultMovieTags : defaultTvTags;
     
     // 模态框内容
     modal.innerHTML = `
@@ -928,44 +1001,7 @@ function showTagManageModal() {
 
     // 使用 DOM API 渲染标签，杜绝自定义标签的存储/导入型 XSS
     const tagsGrid = modal.querySelector('#tagsGrid');
-    if (currentTags.length) {
-        currentTags.forEach(tag => {
-            const row = document.createElement('div');
-            row.className = 'bg-[#1a1a1a] text-gray-300 py-1.5 px-3 rounded text-sm font-medium flex justify-between items-center group';
-
-            const label = document.createElement('span');
-            label.textContent = tag;
-            row.appendChild(label);
-
-            if (tag !== '热门') {
-                const deleteBtn = document.createElement('button');
-                deleteBtn.type = 'button';
-                deleteBtn.className = 'delete-tag-btn touch-visible-action text-gray-500 hover:text-red-500';
-                deleteBtn.dataset.tag = tag;
-                deleteBtn.title = `删除标签 ${tag}`;
-                deleteBtn.setAttribute?.('aria-label', `删除标签 ${tag}`);
-                deleteBtn.textContent = '✕';
-                deleteBtn.addEventListener('click', function() {
-                    const tagToDelete = this.dataset.tag;
-                    deleteTag(tagToDelete);
-                    showTagManageModal();
-                });
-                row.appendChild(deleteBtn);
-            } else {
-                const requiredLabel = document.createElement('span');
-                requiredLabel.className = 'touch-visible-action text-gray-500 text-xs italic';
-                requiredLabel.textContent = '必需';
-                row.appendChild(requiredLabel);
-            }
-
-            tagsGrid.appendChild(row);
-        });
-    } else {
-        const emptyEl = document.createElement('div');
-        emptyEl.className = 'col-span-full text-center py-4 text-gray-500';
-        emptyEl.textContent = '无标签，请添加或恢复默认';
-        tagsGrid.appendChild(emptyEl);
-    }
+    renderTagManageGrid(tagsGrid);
     
     // 添加模态框到页面
     document.body.appendChild(modal);
@@ -974,23 +1010,25 @@ function showTagManageModal() {
     setTimeout(() => {
         document.getElementById('newTagInput')?.focus();
     }, 100);
+
+    const removeModal = () => {
+        if (modal.parentNode) modal.parentNode.removeChild(modal);
+    };
     
     // 添加事件监听器 - 关闭按钮
-    document.getElementById('closeTagModal').addEventListener('click', function() {
-        document.body.removeChild(modal);
-    });
+    document.getElementById('closeTagModal').addEventListener('click', removeModal);
     
     // 添加事件监听器 - 点击模态框外部关闭
     modal.addEventListener('click', function(e) {
         if (e.target === modal) {
-            document.body.removeChild(modal);
+            removeModal();
         }
     });
     
     // 添加事件监听器 - 恢复默认标签按钮
     document.getElementById('resetTagsBtn').addEventListener('click', function() {
         resetTagsToDefault();
-        showTagManageModal(); // 重新加载模态框
+        renderTagManageGrid(tagsGrid);
     });
     
     // 添加事件监听器 - 表单提交
@@ -999,10 +1037,9 @@ function showTagManageModal() {
         const input = document.getElementById('newTagInput');
         const newTag = input.value.trim();
         
-        if (newTag) {
-            addTag(newTag);
+        if (addTag(newTag)) {
             input.value = '';
-            showTagManageModal(); // 重新加载模态框
+            renderTagManageGrid(tagsGrid);
         }
     });
 }
@@ -1012,21 +1049,21 @@ function addTag(tag) {
     const cleanTag = String(tag ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
     if (!cleanTag) {
         showToast('标签名称不能为空', 'warning');
-        return;
+        return false;
     }
     if (cleanTag.length > MAX_DOUBAN_TAG_LENGTH) {
         showToast(`标签名称不能超过 ${MAX_DOUBAN_TAG_LENGTH} 个字符`, 'warning');
-        return;
+        return false;
     }
     if (FORBIDDEN_TAG_CHARS_RE.test(cleanTag)) {
         showToast('标签名称不能包含 < > \' " ` \\ 等特殊字符', 'warning');
-        return;
+        return false;
     }
     const safeTag = cleanTag;
 
     if (safeTag === ADULT_RECOMMEND_TAG) {
         showToast('成人视频为系统标签，无需手动添加', 'info');
-        return;
+        return false;
     }
     
     // 确定当前使用的是电影还是电视剧标签
@@ -1040,7 +1077,7 @@ function addTag(tag) {
     
     if (exists) {
         showToast('标签已存在', 'warning');
-        return;
+        return false;
     }
     
     // 添加到对应的标签数组
@@ -1057,6 +1094,7 @@ function addTag(tag) {
     renderDoubanTags();
     
     showToast('标签添加成功', 'success');
+    return true;
 }
 
 // 删除标签

@@ -226,24 +226,37 @@ async function play(params, { fetchText, signal }) {
   }
   const excluded = new Set((params.exclude || '').split(',').map(value => value.trim()).filter(Boolean));
 
+  const runFallbackByTitle = async () => {
+    const fallbackEpisode = params.episode || (params.index ? String(params.index) : null);
+    const fallbackLines = (await resolveLinesByTitle({
+      title: params.fallback_title,
+      year: params.fallback_year,
+      kind: params.fallback_kind,
+      episode: fallbackEpisode,
+      excluded
+    }, fetchText, signal)).filter(line => !excluded.has(catalog.idOf(line.item)));
+    if (!fallbackLines.length) throw new ApiError(404, 'no_more_lines', '没有其他线路了', '去掉 exclude 可以从第一条线路重新开始');
+    return playback(await firstPlayable(fallbackLines, params, fetchText, signal), params, excluded);
+  };
+
   if (params.id) {
     let own;
-    try {
-      own = await fetchItem(params.id, fetchText, signal);
-    } catch (error) {
-      if (params.fallback_title && !signal?.aborted && (error?.status === 404 || error?.status === 502)) {
-        const fallbackEpisode = params.episode || (params.index ? String(params.index) : null);
-        const fallbackLines = (await resolveLinesByTitle({
-          title: params.fallback_title,
-          year: params.fallback_year,
-          kind: params.fallback_kind,
-          episode: fallbackEpisode,
-          excluded
-        }, fetchText, signal)).filter(line => !excluded.has(catalog.idOf(line.item)));
-        if (!fallbackLines.length) throw new ApiError(404, 'no_more_lines', '没有其他线路了', '去掉 exclude 可以从第一条线路重新开始');
-        return playback(await firstPlayable(fallbackLines, params, fetchText, signal), params, excluded);
+    if (excluded.has(params.id) && params.fallback_title) {
+      // switch_line_path 换线：优先命中本地缓存，未命中直接切入 fallback_title 换线，
+      // 避免无状态/冷缓存实例先死等已排除慢源 SOURCE_TIMEOUT (6000ms)
+      own = catalog.getCachedItem(params.id);
+      if (!own) {
+        return runFallbackByTitle();
       }
-      throw error;
+    } else {
+      try {
+        own = await fetchItem(params.id, fetchText, signal);
+      } catch (error) {
+        if (params.fallback_title && !signal?.aborted && (error?.status === 404 || error?.status === 502)) {
+          return runFallbackByTitle();
+        }
+        throw error;
+      }
     }
 
     const episodes = catalog.episodesOf(own);

@@ -562,21 +562,16 @@ test('v1.9.4 Node server.mjs /proxy/ rewrites M3U8 against redirected finalUrl, 
   assert.equal(status404.status, 404);
   assert.equal(status404.body, '#EXTM3U\nseg.ts\n');
 
-  // 2g) Oversized (> 2 MiB) M3U8 streams through safely without OOM or rewriting (declared, chunked, gzipped)
+  // 2g) Oversized (> 2 MiB) M3U8 returns 413 aligned with CF proxy (no unrewritten #EXTM3U 200 leak)
   for (const kind of ['declared', 'chunked', 'gzip']) {
     const bigRes = await rawHttpRequest({
       port,
       path: `/proxy/${encodeURIComponent(`http://cdn.upstream.test/big/${kind}.m3u8`)}`,
       headers: { Cookie: cookie }
     });
-    assert.equal(bigRes.status, 200, `oversize ${kind} M3U8 must return 200`);
-    assert.equal(bigRes.headers['content-encoding'], undefined);
-    assert.equal(bigRes.buffer.length, oversizedBuf.length, `oversize ${kind} byte length intact`);
-    assert.ok(bigRes.body.includes('\nseg-000000-padding-segment-name.ts\n'), `oversize ${kind} must not rewrite`);
-    assert.ok(!bigRes.body.includes('/proxy/'), `oversize ${kind} must pass through raw`);
-    if (kind === 'declared') {
-      assert.equal(bigRes.headers['content-length'], String(oversizedBuf.length));
-    }
+    assert.equal(bigRes.status, 413, `oversize ${kind} M3U8 must return 413 aligned with CF`);
+    assert.equal(bigRes.headers['cache-control'], 'no-store');
+    assert.ok(!bigRes.body.includes('#EXTM3U'), `oversize ${kind} M3U8 must not leak raw #EXTM3U`);
   }
 });
 

@@ -2,6 +2,8 @@
     let castHls = null;
     let castRetryTimer = null;
     let castMetadataCleanup = null;
+    let castSourceCleanup = null;
+    let castSourceGeneration = 0;
 
     function getCastParam(name) {
         return new URLSearchParams(window.location.search).get(name) || '';
@@ -22,7 +24,8 @@
         return Math.min(numericPosition, Math.max(0, numericDuration - 2));
     }
 
-    function destroyCastHls() {
+    function cleanupCastSource() {
+        castSourceGeneration += 1;
         if (castRetryTimer !== null) {
             clearTimeout(castRetryTimer);
             castRetryTimer = null;
@@ -31,6 +34,10 @@
             castMetadataCleanup();
             castMetadataCleanup = null;
         }
+        if (castSourceCleanup) {
+            castSourceCleanup();
+            castSourceCleanup = null;
+        }
         if (castHls && castHls.destroy) {
             try {
                 castHls.destroy();
@@ -38,6 +45,10 @@
             }
         }
         castHls = null;
+    }
+
+    function destroyCastHls() {
+        cleanupCastSource();
     }
 
     function createCastRecovery() {
@@ -94,22 +105,32 @@
         }
     }
 
-    function tryStartCastPlayback(video) {
+    function tryStartCastPlayback(video, generation) {
+        const isCurrent = () => generation === undefined || castSourceGeneration === generation;
         const promise = video.play();
         if (!promise || typeof promise.catch !== 'function') return;
 
         promise
-            .then(() => setCastStatus('正在投屏播放'))
+            .then(() => {
+                if (isCurrent()) setCastStatus('正在投屏播放');
+            })
             .catch(() => {
+                if (!isCurrent()) return;
                 video.muted = true;
                 video.play()
-                    .then(() => setCastStatus('已静音投屏播放，可在电视端或浏览器恢复声音'))
-                    .catch(() => setCastStatus('投屏页面已打开，请在播放设备上点击播放'));
+                    .then(() => {
+                        if (isCurrent()) setCastStatus('已静音投屏播放，可在电视端或浏览器恢复声音');
+                    })
+                    .catch(() => {
+                        if (isCurrent()) setCastStatus('投屏页面已打开，请在播放设备上点击播放');
+                    });
             });
     }
 
     function attachCastSource(video, url, requestedPosition) {
-        destroyCastHls();
+        cleanupCastSource();
+        const generation = castSourceGeneration;
+        const isCurrent = () => castSourceGeneration === generation;
 
         if (isM3u8Url(url) && typeof Hls !== 'undefined' && Hls.isSupported()) {
             const hls = new Hls({
@@ -124,7 +145,7 @@
             let positionRestored = false;
 
             const applyInitialSeek = () => {
-                if (positionRestored || castHls !== hls) return;
+                if (positionRestored || !isCurrent() || castHls !== hls) return;
                 positionRestored = true;
                 if (castMetadataCleanup) {
                     castMetadataCleanup();
@@ -134,7 +155,7 @@
             };
 
             const ensureSeekAfterMetadata = () => {
-                if (positionRestored || castHls !== hls) return;
+                if (positionRestored || !isCurrent() || castHls !== hls) return;
                 if (Number(video.readyState || 0) >= 1) {
                     applyInitialSeek();
                     return;
@@ -152,15 +173,16 @@
             hls.attachMedia(video);
             if (Hls.Events?.FRAG_LOADED) {
                 hls.on(Hls.Events.FRAG_LOADED, () => {
-                    if (castHls === hls) recovery.progress();
+                    if (isCurrent() && castHls === hls) recovery.progress();
                 });
             }
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                if (!isCurrent() || castHls !== hls) return;
                 ensureSeekAfterMetadata();
-                tryStartCastPlayback(video);
+                tryStartCastPlayback(video, generation);
             });
             hls.on(Hls.Events.ERROR, (event, data) => {
-                if (castHls !== hls) return;
+                if (!isCurrent() || castHls !== hls) return;
                 const statusCode = data?.response?.code;
                 if (statusCode === 401) {
                     setCastStatus('投屏访问需要登录验证，请先在主页面重新登录后重试');
@@ -183,7 +205,7 @@
                     if (castRetryTimer !== null) clearTimeout(castRetryTimer);
                     castRetryTimer = setTimeout(() => {
                         castRetryTimer = null;
-                        if (castHls === hls) hls.startLoad?.();
+                        if (isCurrent() && castHls === hls) hls.startLoad?.();
                     }, step.delay);
                 } else if (step.action === 'recoverMedia') {
                     setCastStatus('解码异常，正在尝试恢复投屏...');
@@ -199,26 +221,66 @@
             return;
         }
 
-        video.src = url;
-        video.addEventListener('error', () => {
+        const recovery = createCastRecovery();
+        let positionRestored = false;
+
+        const retryNonHls = () => {
+            if (!isCurrent()) return;
+            const step = recovery.next('networkError');
+            if (step.action === 'startLoad') {
+                setCastStatus('网络波动，正在尝试恢复投屏...');
+                if (castRetryTimer !== null) clearTimeout(castRetryTimer);
+                castRetryTimer = setTimeout(() => {
+                    castRetryTimer = null;
+                    if (!isCurrent()) return;
+                    video.src = url;
+                    video.load();
+                }, step.delay);
+                return;
+            }
+            setCastStatus('投屏播放失败，请返回原页面更换资源');
+        };
+
+        const onError = () => {
+            if (!isCurrent()) return;
             if (parseProxyPath(url)) {
                 fetch(url, { method: 'HEAD', credentials: 'same-origin' })
                     .then(response => {
+                        if (!isCurrent()) return;
                         if (response.status === 401) {
                             setCastStatus('投屏访问需要登录验证，请先在主页面重新登录后重试');
-                        } else {
+                        } else if (response.status === 403 || response.status === 404) {
                             setCastStatus('投屏播放失败，请返回原页面更换资源');
+                        } else {
+                            retryNonHls();
                         }
                     })
-                    .catch(() => setCastStatus('投屏播放失败，请返回原页面更换资源'));
+                    .catch(() => {
+                        if (!isCurrent()) return;
+                        retryNonHls();
+                    });
             } else {
-                setCastStatus('投屏播放失败，请返回原页面更换资源');
+                retryNonHls();
             }
-        }, { once: true });
-        video.addEventListener('loadedmetadata', () => {
-            restoreCastPosition(video, requestedPosition);
-            tryStartCastPlayback(video);
-        }, { once: true });
+        };
+
+        const onLoadedMetadata = () => {
+            if (!isCurrent()) return;
+            if (!positionRestored) {
+                positionRestored = true;
+                restoreCastPosition(video, requestedPosition);
+            }
+            recovery.progress();
+            tryStartCastPlayback(video, generation);
+        };
+
+        video.addEventListener('error', onError);
+        video.addEventListener('loadedmetadata', onLoadedMetadata);
+        castSourceCleanup = () => {
+            video.removeEventListener?.('error', onError);
+            video.removeEventListener?.('loadedmetadata', onLoadedMetadata);
+        };
+        video.src = url;
         video.load();
     }
 

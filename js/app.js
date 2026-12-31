@@ -55,7 +55,10 @@ function isYellowContentFilterEnabled() {
 function isAdultSourceId(apiId) {
     if (!apiId) return false;
     if (apiId.startsWith('custom_')) {
-        const customApi = getCustomApiInfo(apiId.replace('custom_', ''));
+        const idx = apiId.replace('custom_', '');
+        const customApi = typeof getCustomApiInfo === 'function'
+            ? getCustomApiInfo(idx)
+            : customAPIs[parseInt(idx, 10)] || null;
         return Boolean(customApi?.isAdult);
     }
     return Boolean(API_SITES[apiId]?.adult);
@@ -330,7 +333,9 @@ function checkAdultAPIsSelected() {
     // 查找所有自定义成人API复选框
     const customApiCheckboxes = document.querySelectorAll('#customApisList .api-adult:checked');
 
-    const hasAdultSelected = adultBuiltinCheckboxes.length > 0 || customApiCheckboxes.length > 0;
+    const hasAdultSelected = adultBuiltinCheckboxes.length > 0
+        || customApiCheckboxes.length > 0
+        || getSelectedAdultApiIds(selectedAPIs).length > 0;
 
     const yellowFilterToggle = document.getElementById('yellowFilterToggle');
     if (!yellowFilterToggle) return;
@@ -510,19 +515,31 @@ function restoreAddCustomApiButtons() {
 }
 
 // 更新选中的API列表
-function updateSelectedAPIs() {
-    // 获取所有内置API复选框
-    const builtInApiCheckboxes = document.querySelectorAll('#apiCheckboxes input:checked');
+function updateSelectedAPIs({ preserveHiddenAdult = true } = {}) {
+    // 获取当前已渲染的内置API复选框
+    const allBuiltInCheckboxes = Array.from(document.querySelectorAll('#apiCheckboxes input'));
+    const renderedBuiltInIds = new Set(allBuiltInCheckboxes.map(input => input.dataset.api).filter(Boolean));
+    const builtInApis = allBuiltInCheckboxes
+        .filter(input => input.checked)
+        .map(input => input.dataset.api)
+        .filter(Boolean);
 
-    // 获取选中的内置API
-    const builtInApis = Array.from(builtInApiCheckboxes).map(input => input.dataset.api);
+    // 黄色过滤开启时 #adultdiv 可能尚未渲染；默认显式保留未渲染的内置成人源 ID，
+    // 但在「全不选」或「全选普通资源」等明确批量重置时一并清除以保持前后行为一致
+    const hiddenAdultBuiltInApis = preserveHiddenAdult
+        ? Array.from(selectedAPIs || []).filter(apiId =>
+            !apiId.startsWith('custom_') &&
+            isAdultSourceId(apiId) &&
+            !renderedBuiltInIds.has(apiId)
+        )
+        : [];
 
     // 获取选中的自定义API
     const customApiCheckboxes = document.querySelectorAll('#customApisList input:checked');
     const customApiIndices = Array.from(customApiCheckboxes).map(input => 'custom_' + input.dataset.customIndex);
 
-    // 合并内置和自定义API
-    selectedAPIs = [...builtInApis, ...customApiIndices];
+    // 合并内置和自定义API（去重）
+    selectedAPIs = [...new Set([...builtInApis, ...hiddenAdultBuiltInApis, ...customApiIndices])];
 
     // 保存到localStorage
     localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
@@ -538,9 +555,17 @@ function updateSelectedAPIs() {
 // 更新选中的API数量显示
 function updateSelectedApiCount() {
     const countEl = document.getElementById('selectedApiCount');
-    if (countEl) {
-        countEl.textContent = selectedAPIs.length;
+    if (!countEl) return;
+    const totalCount = selectedAPIs.length;
+    if (isYellowContentFilterEnabled()) {
+        const activeCount = getSearchableApiIds(selectedAPIs).length;
+        const hiddenCount = totalCount - activeCount;
+        if (hiddenCount > 0) {
+            countEl.textContent = `${activeCount}（已过滤 ${hiddenCount} 个黄色源）`;
+            return;
+        }
     }
+    countEl.textContent = totalCount;
 }
 
 // 全选或取消全选API
@@ -556,7 +581,7 @@ function selectAllAPIs(selectAll = true, excludeAdult = false) {
         checkbox.checked = selectAll;
     });
 
-    updateSelectedAPIs();
+    updateSelectedAPIs({ preserveHiddenAdult: Boolean(selectAll && !excludeAdult) });
     checkAdultAPIsSelected();
 }
 
@@ -800,6 +825,7 @@ function setupEventListeners() {
                 addAdultAPI();
             }
 
+            updateSelectedApiCount();
             checkAdultAPIsSelected();
             if (typeof window.refreshDoubanAdultTagState === 'function') {
                 window.refreshDoubanAdultTagState();
@@ -2009,12 +2035,83 @@ function toggleEpisodeOrder(sourceCode, vodId) {
     }
 }
 
+const CONFIG_IMPORT_TIMEOUT_MS = 15000;
+const CONFIG_IMPORT_MAX_BYTES = 10 * 1024 * 1024;
+
+function getUtf8ByteLength(text) {
+    if (typeof TextEncoder === 'function') {
+        return new TextEncoder().encode(text).byteLength;
+    }
+    if (typeof Blob === 'function') {
+        return new Blob([text]).size;
+    }
+    let bytes = 0;
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code <= 0x7f) bytes += 1;
+        else if (code <= 0x7ff) bytes += 2;
+        else if (code >= 0xd800 && code <= 0xdbff) { bytes += 4; i++; }
+        else bytes += 3;
+    }
+    return bytes;
+}
+
+async function readResponseTextWithLimit(response, maxBytes = CONFIG_IMPORT_MAX_BYTES) {
+    const contentLengthHeader = response.headers?.get?.('content-length');
+    if (contentLengthHeader) {
+        const declared = Number(contentLengthHeader);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+            throw new Error('配置文件大小超过 10MB');
+        }
+    }
+    const reader = response.body?.getReader?.();
+    if (reader) {
+        const chunks = [];
+        let total = 0;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+                total += chunk.byteLength;
+                if (total > maxBytes) {
+                    try { await reader.cancel(); } catch { /* ignore */ }
+                    throw new Error('配置文件大小超过 10MB');
+                }
+                chunks.push(chunk);
+            }
+        } finally {
+            try { reader.releaseLock?.(); } catch { /* ignore */ }
+        }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+        if (typeof TextDecoder === 'function') {
+            return new TextDecoder('utf-8').decode(merged);
+        }
+        let out = '';
+        for (let i = 0; i < merged.length; i += 0x8000) {
+            out += String.fromCharCode(...merged.subarray(i, i + 0x8000));
+        }
+        return decodeURIComponent(escape(out));
+    }
+    const text = await response.text();
+    if (getUtf8ByteLength(text) > maxBytes) {
+        throw new Error('配置文件大小超过 10MB');
+    }
+    return text;
+}
+
 // 从URL导入配置
 async function importConfigFromUrl() {
     // 创建模态框元素
     let modal = document.getElementById('importUrlModal');
     if (modal) {
-        document.body.removeChild(modal);
+        modal._cancelImport?.();
+        if (modal.parentNode) modal.parentNode.removeChild(modal);
     }
 
     modal = document.createElement('div');
@@ -2023,7 +2120,7 @@ async function importConfigFromUrl() {
 
     modal.innerHTML = `
         <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
-            <button id="closeUrlModal" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl">&times;</button>
+            <button id="closeUrlModal" type="button" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl" aria-label="关闭导入弹窗">&times;</button>
             
             <h3 class="text-xl font-bold mb-4">从URL导入配置</h3>
             
@@ -2031,17 +2128,54 @@ async function importConfigFromUrl() {
                 <input type="text" id="configUrl" placeholder="输入配置文件URL" 
                        class="w-full px-3 py-2 bg-[#222] border border-[#333] rounded-lg text-white focus:outline-none focus:ring-1 focus:ring-blue-500">
             </div>
+            <p id="urlImportStatus" class="text-xs text-gray-400 mb-3 hidden" aria-live="polite"></p>
             
             <div class="flex justify-end space-x-2">
-                <button id="confirmUrlImport" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded">导入</button>
-                <button id="cancelUrlImport" class="bg-[#444] hover:bg-[#555] text-white px-4 py-2 rounded">取消</button>
+                <button id="confirmUrlImport" type="button" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded">导入</button>
+                <button id="cancelUrlImport" type="button" class="bg-[#444] hover:bg-[#555] text-white px-4 py-2 rounded">取消</button>
             </div>
         </div>`;
 
     document.body.appendChild(modal);
 
+    let activeController = null;
+    let activeTimeoutId = null;
+    let modalClosed = false;
+
+    const abortActiveRequest = () => {
+        if (activeTimeoutId !== null) {
+            clearTimeout(activeTimeoutId);
+            activeTimeoutId = null;
+        }
+        if (activeController) {
+            const controller = activeController;
+            activeController = null;
+            controller.abort();
+        }
+    };
+
     const removeModal = () => {
+        modalClosed = true;
+        abortActiveRequest();
         if (modal.parentNode) modal.parentNode.removeChild(modal);
+    };
+
+    modal._cancelImport = () => {
+        modalClosed = true;
+        abortActiveRequest();
+    };
+
+    const confirmBtn = document.getElementById('confirmUrlImport');
+    const statusEl = document.getElementById('urlImportStatus');
+    const setBusyState = (busy) => {
+        if (confirmBtn) {
+            confirmBtn.disabled = busy;
+            confirmBtn.textContent = busy ? '导入中…' : '导入';
+        }
+        if (statusEl) {
+            statusEl.textContent = busy ? '正在从URL导入配置...' : '';
+            statusEl.classList?.toggle?.('hidden', !busy);
+        }
     };
 
     // 关闭按钮事件
@@ -2051,7 +2185,8 @@ async function importConfigFromUrl() {
     document.getElementById('cancelUrlImport').addEventListener('click', removeModal);
 
     // 确认导入按钮事件
-    document.getElementById('confirmUrlImport').addEventListener('click', async () => {
+    confirmBtn.addEventListener('click', async () => {
+        if (activeController) return;
         const url = document.getElementById('configUrl').value.trim();
         if (!url) {
             showToast('请输入配置文件URL', 'warning');
@@ -2070,33 +2205,68 @@ async function importConfigFromUrl() {
             return;
         }
 
-        showLoading('正在从URL导入配置...');
+        const controller = new AbortController();
+        let timedOut = false;
+        activeController = controller;
+        const isRequestCancelled = () => modalClosed || controller.signal.aborted || modal.isConnected === false || !modal.parentNode;
+        activeTimeoutId = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+        }, CONFIG_IMPORT_TIMEOUT_MS);
+
+        setBusyState(true);
 
         try {
-            // 获取配置文件 - 直接请求URL
+            // 获取配置文件 - 直接请求URL（带超时、取消与 10 MiB 上限保护）
             const response = await fetch(url, {
                 mode: 'cors',
                 headers: {
                     'Accept': 'application/json'
-                }
+                },
+                signal: controller.signal
             });
+            if (isRequestCancelled()) return;
             if (!response.ok) throw '获取配置文件失败';
+
+            const rawText = await readResponseTextWithLimit(response, CONFIG_IMPORT_MAX_BYTES);
+            if (isRequestCancelled()) return;
 
             // GitHub raw 等地址把 .json 当作 text/plain 返回，所以按内容解析，不看 Content-Type
             let config;
             try {
-                config = JSON.parse(await response.text());
+                config = JSON.parse(rawText);
             } catch (parseError) {
                 throw '响应不是有效的JSON格式';
             }
-            await importConfigPayload(config);
-            removeModal();
-            document.getElementById('showImportBoxModal')?.remove?.();
+            if (isRequestCancelled()) return;
+            await importConfigPayload(config, {
+                isCancelled: isRequestCancelled,
+                beforeReloadPrompt: () => {
+                    removeModal();
+                    document.getElementById('showImportBoxModal')?.remove?.();
+                }
+            });
         } catch (error) {
+            if (timedOut) {
+                showToast('从URL导入配置出错 (请求超时)', 'error');
+                return;
+            }
+            if (isRequestCancelled() || error?.name === 'AbortError') {
+                return;
+            }
             const message = typeof error === 'string' ? error : (error?.message || '导入配置失败');
             showToast(`从URL导入配置出错 (${message})`, 'error');
         } finally {
-            hideLoading();
+            if (activeTimeoutId !== null && activeController === controller) {
+                clearTimeout(activeTimeoutId);
+                activeTimeoutId = null;
+            }
+            if (activeController === controller) {
+                activeController = null;
+            }
+            if (!modalClosed && modal.parentNode) {
+                setBusyState(false);
+            }
         }
     });
 
@@ -2108,16 +2278,24 @@ async function importConfigFromUrl() {
     });
 }
 
-async function importConfigPayload(config) {
+async function importConfigPayload(config, options = {}) {
     const result = await validateAndMigrateConfig(config);
+    if (options.isCancelled?.()) return false;
     applyConfigData(result.data);
+    options.beforeReloadPrompt?.();
     const migrationText = result.migrationMessages.length > 0
         ? `（${result.migrationMessages.join('；')}）`
         : '';
-    showToast(`配置文件导入成功${migrationText}，3 秒后自动刷新本页面。`, 'success');
-    setTimeout(() => {
-        window.location.reload();
-    }, 3000);
+    const message = `配置文件导入成功${migrationText}`;
+    if (typeof window.showImportReloadCountdown === 'function') {
+        window.showImportReloadCountdown(message, () => window.location.reload());
+    } else {
+        showToast(`${message}，3 秒后自动刷新本页面。`, 'success');
+        setTimeout(() => {
+            window.location.reload();
+        }, 3000);
+    }
+    return true;
 }
 
 // 配置文件导入功能
@@ -2141,7 +2319,11 @@ async function importConfig() {
             });
 
             const config = JSON.parse(content);
-            await importConfigPayload(config);
+            await importConfigPayload(config, {
+                beforeReloadPrompt: () => {
+                    document.getElementById('showImportBoxModal')?.remove?.();
+                }
+            });
             return true;
         } catch (error) {
             const message = typeof error === 'string' ? error : (error?.message || '配置文件格式错误');

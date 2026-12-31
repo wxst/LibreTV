@@ -2,6 +2,15 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.8 - 2026-12-31
+
+### 修复与优化
+
+- **Node 代理语义对齐与独立 API 加固（V19–V20）**：`server-api/proxy-headers.mjs` 补齐 `access-control-allow-methods`/`headers`/`expose-headers` 剥离并新增兼容 Web `Headers` / Node `ServerResponse` 的 `applyBaselineSecurityHeaders()` 接入 `server-api/standalone.mjs` 全路由与错误页；`server.mjs` 仅在压缩/M3U8/`?probe=1` 时剥离校验/Range 响应头，超 2 MiB M3U8 统一返 `413`、伪 M3U8 统一返 `502` 并统一销毁流与解码器防泄漏；`server-api/api.mjs` `play()` 换线冷缓存命中直走 `runFallbackByTitle()`，`server-api/catalog.mjs` `probeSourceTiers` 默认 `writeCache: false` 不污染用户 LRU（新增 `test/v198-backend.test.mjs`）。
+- **播放器重连、下载、历史、弹幕、换源排序与加载体验（V06–V10）**：设置 `Artplayer.RECONNECT_TIME_MAX = 0` 禁用内置重连并清除死守卫 `window.isSwitchingVideo`；`js/player-download.js` 修复相对 `/proxy/` base 解析、非 `http(s)://` 与跨源 `//` 拦截、取消前等待写入完成及脚本失败节点清理；`saveToHistory()` 透传 `year`/`kind`/`episodeName`，`clearPlaybackTimers()` 统一清理进度定时；`js/danmaku-panel.js` 暴露 `window.closeDanmakuPanel()` 归还焦点（修复 `player.js` 顶层提升覆盖）；换源列表温和重排保焦点与滚动位置，画质菜单区分同高不同码率；`setPlayerLoading` 空安全化并优化 10s 慢加载切换按钮与错误主按钮自动聚焦（新增 `test/v198-player.test.mjs`）。
+- **Web 表单、豆瓣定时器、无障碍开关、TV 焦点与清理文案（V09①, V27–V31）**：`js/tv-mode.js` 返回键优先调用 `window.closeDanmakuPanel()` 并带隐藏回退；`js/douban.js` 保护 `.finally()` 请求时序并统一清理自动加载定时器；`importConfigFromUrl()` 增加 15s 超时、10 MiB 上限与关闭中止，`showImportBox` 增加可聚焦选择按钮与可取消倒计时并隔离弹窗内查询 ID；`updateSelectedAPIs()` 在保留隐藏内置成人源时正确显示数量且在全不选/全选普通资源时一并清空；`js/ui.js` `storage` 监听补齐 `event.key === null`；补全开关 `label[for]`、焦点框（含 TV 模式）、移除自定义源表单裁切、完善清理文案与标签管理局部重绘，并将 `version-check.js` 徽章改为原生 `<a>`（新增 `test/v198-web.test.mjs`）。
+- **PWA、Service Worker 与投屏接收端韧性（V38–V40）**：`service-worker.js` `cacheFirst` 增加 `!response.redirected` 保护；`js/cast-receiver.js` 维护 `castSourceGeneration` 与 `cleanupCastSource()` 清理非 HLS 监听并接入有界网络重试（代理 `401`/`403`/`404` 立即终止）；`js/pwa-register.js` 在 `controllerchange` 中绝不自动强刷，仅在已受控页面更新时弹出单例可关闭提示条，仅点击「立即刷新」按钮触发 `window.location.reload()`（新增 `test/v198-pwa-cast.test.mjs`）。
+
 ## 1.9.7 - 2026-12-31
 
 ### 修复

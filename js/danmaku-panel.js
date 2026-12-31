@@ -28,6 +28,7 @@
     };
     const DEFAULTS = { rows: 5, opacity: 7, speed: 2, size: 2, colorful: true };
     const DENSITIES = [['light', '稀疏'], ['normal', '适中'], ['dense', '密集'], ['full', '完整']];
+    const instances = new Set();
 
     function clampIndex(key, value) {
         const max = SLIDERS[key].options.length - 1;
@@ -227,15 +228,31 @@
             host.focus?.({ preventScroll: true });
         }
 
-        return {
+        const api = {
             open,
             close,
             render,
             get isOpen() { return !panel.hidden; },
             get style() { return style; },
-            destroy() { panel.remove(); }
+            destroy() {
+                instances.delete(api);
+                panel.remove();
+            }
         };
+        instances.add(api);
+        return api;
     }
 
-    window.DanmakuPanel = { create, readStyle, pluginOptions, logic: { normalizeStyle, pluginOptions, sliderRatio, SLIDERS, DEFAULTS } };
+    function closeOpenPanel() {
+        for (const instance of instances) {
+            if (instance.isOpen) {
+                instance.close();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    window.closeDanmakuPanel = closeOpenPanel;
+    window.DanmakuPanel = { create, readStyle, pluginOptions, close: closeOpenPanel, logic: { normalizeStyle, pluginOptions, sliderRatio, SLIDERS, DEFAULTS } };
 })();
