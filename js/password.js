@@ -6,6 +6,7 @@ let passwordModalMode = 'site';
 let pendingSettingsCallback = null;
 let settingsPasswordFormMode = 'add';
 let settingsPasswordSubmitting = false;
+let passwordSubmitting = false;
 let authExpiredHandling = false;
 const SETTINGS_PASSWORD_STORAGE_KEY = 'settingsPasswordV1';
 const SETTINGS_PASSWORD_SALT_RE = /^[a-f0-9]{16,64}$/i;
@@ -84,6 +85,20 @@ function handleAuthExpired() {
         window.cancelPlayFromHistory?.();
         clearSessionVerified();
         settingsPasswordUnlocked = false;
+        if (typeof window.closeSettingsPanel === 'function') {
+            window.closeSettingsPanel();
+        } else {
+            const settingsPanel = document.getElementById('settingsPanel');
+            settingsPanel?.classList?.remove('show');
+            settingsPanel?.setAttribute?.('aria-hidden', 'true');
+        }
+        if (typeof window.closeHistoryPanel === 'function') {
+            window.closeHistoryPanel();
+        } else {
+            const historyPanel = document.getElementById('historyPanel');
+            historyPanel?.classList?.remove('show');
+            historyPanel?.setAttribute?.('aria-hidden', 'true');
+        }
         closeSettingsPasswordForm();
         showPasswordModal();
     } finally {
@@ -918,14 +933,30 @@ function hidePasswordError() {
  * 处理密码提交事件（异步）
  */
 async function handlePasswordSubmit() {
-    const passwordInput = document.getElementById('passwordInput');
-    const password = passwordInput ? passwordInput.value : '';
-    if (passwordModalMode === 'settings') {
-        const valid = await verifySettingsPassword(password);
-        if (valid) {
-            const callback = pendingSettingsCallback;
+    if (passwordSubmitting) return;
+    passwordSubmitting = true;
+    try {
+        const passwordInput = document.getElementById('passwordInput');
+        const password = passwordInput ? passwordInput.value : '';
+        if (passwordModalMode === 'settings') {
+            const valid = await verifySettingsPassword(password);
+            if (valid) {
+                const callback = pendingSettingsCallback;
+                hidePasswordModal();
+                callback?.();
+            } else {
+                showPasswordError();
+                if (passwordInput) {
+                    passwordInput.value = '';
+                    passwordInput.focus();
+                }
+            }
+            return;
+        }
+        if (await verifyPassword(password, { emitEvent: false })) {
             hidePasswordModal();
-            callback?.();
+            emitAuthReady();
+            document.dispatchEvent(new CustomEvent('passwordVerified'));
         } else {
             showPasswordError();
             if (passwordInput) {
@@ -933,18 +964,8 @@ async function handlePasswordSubmit() {
                 passwordInput.focus();
             }
         }
-        return;
-    }
-    if (await verifyPassword(password, { emitEvent: false })) {
-        hidePasswordModal();
-        emitAuthReady();
-        document.dispatchEvent(new CustomEvent('passwordVerified'));
-    } else {
-        showPasswordError();
-        if (passwordInput) {
-            passwordInput.value = '';
-            passwordInput.focus();
-        }
+    } finally {
+        passwordSubmitting = false;
     }
 }
 

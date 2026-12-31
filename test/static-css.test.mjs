@@ -8,7 +8,7 @@ import path from 'node:path';
 
 const root = new URL('..', import.meta.url).pathname;
 const read = file => readFile(path.join(root, file), 'utf8');
-const PAGES = ['index.html', 'player.html', 'about.html', 'diagnostics.html', 'offline.html'];
+const PAGES = ['index.html', 'player.html', 'about.html', 'diagnostics.html'];
 
 test('pages use the prebuilt Tailwind stylesheet instead of the in-browser compiler', async () => {
   for (const page of PAGES) {
@@ -20,6 +20,11 @@ test('pages use the prebuilt Tailwind stylesheet instead of the in-browser compi
     assert.equal(sheets.at(-1), 'css/tailwind.css', page);
     assert.ok(sheets.includes('css/theme.css'), page);
   }
+  const offlineHtml = await read('offline.html');
+  assert.doesNotMatch(offlineHtml, /tailwindcss\.min\.js/);
+  assert.doesNotMatch(offlineHtml, /<link[^>]+rel="stylesheet"/);
+  assert.doesNotMatch(offlineHtml, /<script[^>]+src="/);
+  assert.match(offlineHtml, /<style>[\s\S]*#07070d[\s\S]*<\/style>/);
   assert.equal(existsSync(path.join(root, 'libs/tailwindcss.min.js')), false);
   const worker = await read('service-worker.js');
   assert.match(worker, /'\/css\/tailwind\.css'/);

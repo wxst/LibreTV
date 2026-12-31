@@ -263,7 +263,7 @@ test('service worker provides an offline app shell without caching APIs or media
 });
 
 test('pages expose PWA metadata and register the service worker', async () => {
-  const pages = ['index.html', 'player.html', 'watch.html', 'about.html', 'offline.html', 'diagnostics.html'];
+  const pages = ['index.html', 'player.html', 'watch.html', 'about.html', 'diagnostics.html'];
 
   for (const pagePath of pages) {
     const html = await readProjectFile(pagePath);
@@ -273,6 +273,14 @@ test('pages expose PWA metadata and register the service worker', async () => {
     assert.match(html, /<meta name="apple-mobile-web-app-capable" content="yes">/);
     assert.match(html, /<script src="js\/pwa-register\.js"(?:\s+defer)?><\/script>/);
   }
+
+  const offlineHtml = await readProjectFile('offline.html');
+  assert.match(offlineHtml, /<link rel="manifest" href="manifest\.json">/);
+  assert.match(offlineHtml, /<meta name="theme-color" content="#07070d">/);
+  assert.match(offlineHtml, /<meta name="mobile-web-app-capable" content="yes">/);
+  assert.match(offlineHtml, /<meta name="apple-mobile-web-app-capable" content="yes">/);
+  assert.doesNotMatch(offlineHtml, /<script[^>]+src="[^"]*js\//);
+  assert.doesNotMatch(offlineHtml, /<link[^>]+href="[^"]*css\//);
 });
 
 test('PWA registration handles failures and app updates safely', async () => {

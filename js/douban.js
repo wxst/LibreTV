@@ -713,10 +713,19 @@ function renderAdultCards(items, container) {
             `;
 
             card.dataset.doubanCard = 'true';
-            card.querySelectorAll('[data-quick-entry]').forEach(entry => entry.addEventListener('click', event => {
-                if (event.target.closest('a')) return;
+            const openAdultQuickPlay = () => {
                 QuickPlay.open({ ...QuickPlay.logic.identity(item), id: item.vod_id, source: item.source_code });
+            };
+            card.querySelectorAll('[data-quick-entry]').forEach(entry => entry.addEventListener('click', event => {
+                if (event?.target?.closest?.('a')) return;
+                event?.stopPropagation?.();
+                openAdultQuickPlay();
             }));
+            card.addEventListener('click', event => {
+                const target = event?.target;
+                if (target && target !== card && typeof target.closest === 'function' && target.closest('a, button, [data-watch-later], [data-quick-entry]')) return;
+                openAdultQuickPlay();
+            });
             fragment.appendChild(card);
         });
     }
@@ -824,13 +833,23 @@ function renderDoubanCards(data, container, options = {}) {
                 </div>
             `;
             
-            card.querySelectorAll('[data-quick-entry]').forEach(entry => entry.addEventListener('click', event => {
-                if (event.target.closest('a')) return;
+            const openDoubanQuickPlay = () => {
                 QuickPlay.open({ title: item.title, year: item.year || '', kind: resolveDoubanItemKind(item) });
+            };
+            card.querySelectorAll('[data-quick-entry]').forEach(entry => entry.addEventListener('click', event => {
+                if (event?.target?.closest?.('a')) return;
+                event?.stopPropagation?.();
+                openDoubanQuickPlay();
             }));
-            card.querySelector('[data-watch-later]')?.addEventListener('click', () => {
+            card.querySelector('[data-watch-later]')?.addEventListener('click', event => {
+                event?.stopPropagation?.();
                 LibreExperience.addWatchLater({title:item.title,year:item.year || '',kind:resolveDoubanItemKind(item)});
                 showToast('已加入稍后看', 'success');
+            });
+            card.addEventListener('click', event => {
+                const target = event?.target;
+                if (target && target !== card && typeof target.closest === 'function' && target.closest('a, button, [data-watch-later], [data-quick-entry]')) return;
+                openDoubanQuickPlay();
             });
             card.dataset.doubanCard = 'true';
             fragment.appendChild(card);
