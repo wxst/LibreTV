@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Zero-dependency safe daily updater for LibreTV VPS deployments.
-# Checks origin/main, runs syntax preflight, restarts systemd service,
-# verifies /api/auth/status, and rolls back automatically on failure.
+# Checks origin/<branch> (current branch or UPDATE_BRANCH), runs syntax preflight,
+# restarts systemd service, verifies /api/auth/status, and rolls back automatically on failure.
 set -euo pipefail
 
 APP_DIR="${APP_DIR:-/opt/LibreTV}"
@@ -117,21 +117,31 @@ if [ -n "$(git_cmd status --porcelain)" ]; then
   exit 0
 fi
 
-git_cmd fetch --quiet origin
+BRANCH="${UPDATE_BRANCH:-$(git_cmd branch --show-current || true)}"
+if [ -z "$BRANCH" ]; then
+  log "Detached HEAD (or no current branch) and UPDATE_BRANCH is unset; skipping update."
+  exit 0
+fi
+if [[ "$BRANCH" == -* ]] || [[ "$BRANCH" =~ [[:space:]] ]] || ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
+  log "ERROR: invalid branch name: $BRANCH" >&2
+  exit 1
+fi
+
+git_cmd fetch --quiet origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
 
 LOCAL_HEAD="$(git_cmd rev-parse HEAD)"
-REMOTE_HEAD="$(git_cmd rev-parse origin/main)"
+REMOTE_HEAD="$(git_cmd rev-parse "refs/remotes/origin/${BRANCH}")"
 
 if [ "$LOCAL_HEAD" = "$REMOTE_HEAD" ]; then
-  log "Already up to date (${LOCAL_HEAD:0:7})."
+  log "Already up to date on ${BRANCH} (${LOCAL_HEAD:0:7})."
   exit 0
 fi
 
 PREV_HEAD="$LOCAL_HEAD"
-log "Updating $APP_DIR: ${PREV_HEAD:0:7} -> ${REMOTE_HEAD:0:7}"
+log "Updating $APP_DIR (${BRANCH}): ${PREV_HEAD:0:7} -> ${REMOTE_HEAD:0:7}"
 
-if ! git_cmd pull --ff-only origin main; then
-  log "ERROR: git pull --ff-only origin main failed; leaving running service untouched." >&2
+if ! git_cmd pull --ff-only origin "$BRANCH"; then
+  log "ERROR: git pull --ff-only origin ${BRANCH} failed; leaving running service untouched." >&2
   exit 1
 fi
 
