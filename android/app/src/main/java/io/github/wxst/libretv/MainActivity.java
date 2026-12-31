@@ -3,6 +3,7 @@ package io.github.wxst.libretv;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -15,6 +16,7 @@ import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -43,12 +45,18 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
@@ -67,7 +75,19 @@ public class MainActivity extends Activity {
     private static final String PREFS = "libretv";
     private static final String KEY_SITE = "site_url";
     private static final int FILE_CHOOSER_REQUEST = 41;
+    private static final int SAVE_DOCUMENT_REQUEST = 42;
     private static final long BACK_EVAL_TIMEOUT_MS = 1000L;
+    static final int MAX_SAVE_FILE_BYTES = 2 * 1024 * 1024;
+    static final String DEFAULT_SAVE_FILE_NAME = "LibreTV-Settings.json";
+    static final String DEFAULT_SAVE_MIME_TYPE = "application/json";
+    private static final String ACTION_GO_BACK = "返回上一页";
+    private static final String MSG_DOWNLOAD_UNSUPPORTED = "App 内暂不支持直接保存该下载，请在浏览器中打开";
+    private static final String MSG_DOWNLOAD_NO_BROWSER = "未找到可打开该下载链接的应用";
+    private static final String MSG_DOWNLOAD_OPEN_FAILED = "无法打开该下载链接";
+    private static final String MSG_SAVE_BUSY = "已有文件保存操作正在进行，请先完成";
+    private static final String MSG_SAVE_SUCCESS_PREFIX = "已保存：";
+    private static final String MSG_SAVE_FALLBACK_PREFIX = "已保存到：";
+    private static final String MSG_SAVE_FAILED_PREFIX = "保存失败：";
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService discoverExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-discover"));
@@ -89,6 +109,9 @@ public class MainActivity extends Activity {
     private View fullscreenView;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private ValueCallback<Uri[]> fileCallback;
+    private final Object pendingSaveLock = new Object();
+    private String pendingSaveContent;
+    private String pendingSaveFileName;
     private String siteUrl;
     private volatile String currentUrl;
 
@@ -194,6 +217,11 @@ public class MainActivity extends Activity {
         };
         open.setOnClickListener(v -> submit.run());
         input.setOnEditorActionListener((v, actionId, event) -> {
+            if (!shouldSubmitEditorAction(event != null,
+                    event != null ? event.getAction() : -1,
+                    event != null ? event.getRepeatCount() : 0)) {
+                return true;
+            }
             submit.run();
             return true;
         });
@@ -247,6 +275,197 @@ public class MainActivity extends Activity {
                 if (dialog.isShowing()) dialog.dismiss();
             } catch (IllegalArgumentException ignored) {
             }
+        }
+    }
+
+    static boolean shouldSubmitEditorAction(boolean hasEvent, int eventAction, int repeatCount) {
+        if (hasEvent && eventAction != KeyEvent.ACTION_DOWN) return false;
+        return !hasEvent || repeatCount == 0;
+    }
+
+    static boolean isHttpScheme(String scheme) {
+        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    static String classifyDownloadUrl(String rawUrl) {
+        if (rawUrl == null) return "ignore";
+        String url = rawUrl.trim();
+        if (url.isEmpty()) return "ignore";
+        int colon = url.indexOf(':');
+        if (colon <= 0) return "ignore";
+        String prefix = url.substring(0, colon).toLowerCase(Locale.ROOT);
+        if ("blob".equals(prefix) || "data".equals(prefix)) return "unsupported_local";
+        if (!isHttpScheme(prefix)) return "ignore";
+        for (int i = 0; i < url.length(); i++) {
+            char ch = url.charAt(i);
+            if (ch <= 0x20 || ch == 0x7f || Character.isISOControl(ch)) return "ignore";
+        }
+        try {
+            URI uri = new URI(url);
+            if (!isHttpScheme(uri.getScheme())) return "ignore";
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) return "ignore";
+            int port = uri.getPort();
+            if (port != -1 && (port < 1 || port > 65535)) return "ignore";
+            return "http";
+        } catch (URISyntaxException e) {
+            return "ignore";
+        }
+    }
+
+    static boolean isValidSaveContent(String content) {
+        if (content == null || content.isEmpty()) return false;
+        if (content.length() > MAX_SAVE_FILE_BYTES) return false;
+        return content.getBytes(StandardCharsets.UTF_8).length <= MAX_SAVE_FILE_BYTES;
+    }
+
+    static String normalizeSaveMimeType(String rawMimeType) {
+        if (rawMimeType == null) return DEFAULT_SAVE_MIME_TYPE;
+        String base = rawMimeType.trim().toLowerCase(Locale.ROOT);
+        int semi = base.indexOf(';');
+        if (semi >= 0) base = base.substring(0, semi).trim();
+        if ("application/json".equals(base) || "text/plain".equals(base)) {
+            return base;
+        }
+        return DEFAULT_SAVE_MIME_TYPE;
+    }
+
+    static String sanitizeSaveFileName(String raw) {
+        if (raw == null) return DEFAULT_SAVE_FILE_NAME;
+        String name = raw.replace('\\', '/');
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) name = name.substring(slash + 1);
+        StringBuilder cleaned = new StringBuilder(name.length());
+        for (int i = 0; i < name.length(); i++) {
+            char ch = name.charAt(i);
+            if (Character.isISOControl(ch) || ch == ':' || ch == '*' || ch == '?'
+                    || ch == '"' || ch == '<' || ch == '>' || ch == '|') {
+                continue;
+            }
+            cleaned.append(ch);
+        }
+        name = cleaned.toString().trim();
+        while (name.startsWith(".") || name.startsWith(" ")) {
+            name = name.substring(1);
+        }
+        while (name.endsWith(".") || name.endsWith(" ")) {
+            name = name.substring(0, name.length() - 1);
+        }
+        if (name.isEmpty()) return DEFAULT_SAVE_FILE_NAME;
+        if (name.length() > 120) {
+            int dot = name.lastIndexOf('.');
+            if (dot > 0 && name.length() - dot <= 16) {
+                String ext = name.substring(dot);
+                name = name.substring(0, 120 - ext.length()) + ext;
+            } else {
+                name = name.substring(0, 120);
+            }
+        }
+        return name;
+    }
+
+    static boolean isPathInsideDirectory(File baseDir, File target) {
+        if (baseDir == null || target == null) return false;
+        try {
+            String basePath = baseDir.getCanonicalPath();
+            String targetPath = target.getCanonicalPath();
+            if (!basePath.endsWith(File.separator)) {
+                basePath = basePath + File.separator;
+            }
+            return targetPath.startsWith(basePath);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static String formatExceptionMessage(Throwable error) {
+        if (error == null) return "";
+        String message = error.getMessage();
+        return message == null ? error.toString() : message;
+    }
+
+    private void showToast(String message) {
+        if (message == null || message.isEmpty()) return;
+        Runnable show = () -> {
+            if (!isFinishing() && !isDestroyed()) {
+                Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) show.run();
+        else main.post(show);
+    }
+
+    private void clearPendingSave() {
+        synchronized (pendingSaveLock) {
+            pendingSaveContent = null;
+            pendingSaveFileName = null;
+        }
+    }
+
+    private void writeSaveContentToUri(Uri targetUri, String fileName, String content) {
+        new Thread(() -> {
+            try {
+                OutputStream stream;
+                try {
+                    stream = getContentResolver().openOutputStream(targetUri, "wt");
+                } catch (IllegalArgumentException ignored) {
+                    stream = getContentResolver().openOutputStream(targetUri);
+                }
+                if (stream == null) throw new IOException("无法打开目标文件");
+                try (OutputStream out = stream) {
+                    out.write(content.getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                }
+                showToast(MSG_SAVE_SUCCESS_PREFIX + fileName);
+            } catch (Exception e) {
+                showToast(MSG_SAVE_FAILED_PREFIX + formatExceptionMessage(e));
+            }
+        }, "libretv-save-file").start();
+    }
+
+    private void saveFileFallbackToDownloads(String fileName, String content) {
+        final String safeName = sanitizeSaveFileName(fileName);
+        new Thread(() -> {
+            try {
+                File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (dir == null) throw new IOException("存储目录不可用");
+                if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建下载目录");
+                File baseDir = dir.getCanonicalFile();
+                File target = new File(baseDir, safeName).getCanonicalFile();
+                if (!isPathInsideDirectory(baseDir, target)) {
+                    throw new IOException("文件名无效");
+                }
+                try (FileOutputStream out = new FileOutputStream(target, false)) {
+                    out.write(content.getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                }
+                showToast(MSG_SAVE_FALLBACK_PREFIX + target.getAbsolutePath());
+            } catch (Exception e) {
+                showToast(MSG_SAVE_FAILED_PREFIX + formatExceptionMessage(e));
+            }
+        }, "libretv-save-file-fallback").start();
+    }
+
+    private void handleDownload(String url) {
+        String kind = classifyDownloadUrl(url);
+        if ("unsupported_local".equals(kind)) {
+            showToast(MSG_DOWNLOAD_UNSUPPORTED);
+            return;
+        }
+        if (!"http".equals(kind)) return;
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url.trim()));
+            intent.addCategory(Intent.CATEGORY_BROWSABLE);
+            if (intent.resolveActivity(getPackageManager()) != null) {
+                startActivity(intent);
+            } else {
+                // Android 11+ 未声明 <queries> 时 resolveActivity 可能返回 null，仍尝试打开并捕获异常
+                startActivity(intent);
+            }
+        } catch (ActivityNotFoundException e) {
+            showToast(MSG_DOWNLOAD_NO_BROWSER);
+        } catch (Exception e) {
+            showToast(MSG_DOWNLOAD_OPEN_FAILED);
         }
     }
 
@@ -378,6 +597,7 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(new Bridge(), "LibreTVApp");
         webView.setWebViewClient(new SiteClient());
         webView.setWebChromeClient(new Chrome());
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> handleDownload(url));
         root.addView(webView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         currentUrl = siteUrl;
         webView.loadUrl(siteUrl);
@@ -462,7 +682,7 @@ public class MainActivity extends Activity {
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
             String scheme = uri.getScheme() == null ? "" : uri.getScheme();
-            if ((scheme.equals("http") || scheme.equals("https")) && isSameSite(uri)) return false;
+            if (isHttpScheme(scheme) && isSameSite(uri)) return false;
             // 豆瓣、GitHub 等外站链接交给系统浏览器
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, uri));
@@ -496,7 +716,8 @@ public class MainActivity extends Activity {
 
     private void showSiteErrorDialog(WebView view, String failedUrl, CharSequence description) {
         dismissErrorDialog();
-        errorDialog = new AlertDialog.Builder(MainActivity.this)
+        boolean canGoBack = view.canGoBack();
+        AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this)
                 .setTitle(R.string.error_open_site_title)
                 .setMessage(getString(R.string.error_open_site_message, failedUrl, description))
                 .setPositiveButton(R.string.action_retry, (d, w) -> {
@@ -505,8 +726,16 @@ public class MainActivity extends Activity {
                 .setNegativeButton(R.string.action_change_site, (d, w) -> {
                     if (!isFinishing() && !isDestroyed()) showSetup(null);
                 })
-                .setCancelable(false)
-                .create();
+                .setCancelable(canGoBack);
+        if (canGoBack) {
+            builder.setNeutralButton(ACTION_GO_BACK, (d, w) -> {
+                if (isWebViewActive() && view == webView && view.canGoBack()) view.goBack();
+            });
+            builder.setOnCancelListener(d -> {
+                if (isWebViewActive() && view == webView && view.canGoBack()) view.goBack();
+            });
+        }
+        errorDialog = builder.create();
         errorDialog.setOnDismissListener(d -> {
             if (errorDialog == d) errorDialog = null;
         });
@@ -602,6 +831,21 @@ public class MainActivity extends Activity {
             fileCallback = null;
             return;
         }
+        if (requestCode == SAVE_DOCUMENT_REQUEST) {
+            String content;
+            String fileName;
+            synchronized (pendingSaveLock) {
+                content = pendingSaveContent;
+                fileName = pendingSaveFileName;
+                pendingSaveContent = null;
+                pendingSaveFileName = null;
+            }
+            if (content == null || resultCode != RESULT_OK || data == null || data.getData() == null) {
+                return;
+            }
+            writeSaveContentToUri(data.getData(), sanitizeSaveFileName(fileName), content);
+            return;
+        }
         super.onActivityResult(requestCode, resultCode, data);
     }
 
@@ -677,6 +921,7 @@ public class MainActivity extends Activity {
         flushCookies();
         dismissErrorDialog();
         clearPendingBack();
+        clearPendingSave();
         if (fileCallback != null) {
             fileCallback.onReceiveValue(null);
             fileCallback = null;
@@ -743,6 +988,55 @@ public class MainActivity extends Activity {
             });
         }
 
+        @JavascriptInterface
+        public boolean saveFile(String fileName, String mimeType, String content) {
+            if (!isBridgeOriginAllowed() || isFinishing() || isDestroyed()) return false;
+            if (!isValidSaveContent(content)) return false;
+            final String safeName = sanitizeSaveFileName(fileName);
+            final String safeMime = normalizeSaveMimeType(mimeType);
+            synchronized (pendingSaveLock) {
+                if (pendingSaveContent != null) {
+                    showToast(MSG_SAVE_BUSY);
+                    return true;
+                }
+                pendingSaveContent = content;
+                pendingSaveFileName = safeName;
+            }
+            boolean posted = main.post(() -> {
+                if (isFinishing() || isDestroyed() || !isBridgeOriginAllowedOnMain()) {
+                    clearPendingSave();
+                    return;
+                }
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType(safeMime);
+                intent.putExtra(Intent.EXTRA_TITLE, safeName);
+                try {
+                    startActivityForResult(intent, SAVE_DOCUMENT_REQUEST);
+                } catch (ActivityNotFoundException e) {
+                    String fallbackContent;
+                    String fallbackName;
+                    synchronized (pendingSaveLock) {
+                        fallbackContent = pendingSaveContent;
+                        fallbackName = pendingSaveFileName != null ? pendingSaveFileName : safeName;
+                        pendingSaveContent = null;
+                        pendingSaveFileName = null;
+                    }
+                    if (fallbackContent != null) {
+                        saveFileFallbackToDownloads(fallbackName, fallbackContent);
+                    }
+                } catch (Exception e) {
+                    clearPendingSave();
+                    showToast(MSG_SAVE_FAILED_PREFIX + formatExceptionMessage(e));
+                }
+            });
+            if (!posted) {
+                clearPendingSave();
+                return false;
+            }
+            return true;
+        }
+
         /** 在局域网里查找电视，结果回调 LibreTVCast.onDevices({ devices, error }) */
         @JavascriptInterface
         public void discover() {
@@ -784,7 +1078,7 @@ public class MainActivity extends Activity {
                         } catch (Exception e) {
                             if (generation != discoverGeneration.get() || Thread.currentThread().isInterrupted()) return;
                             try {
-                                result.put("devices", new JSONArray()).put("error", getString(R.string.error_dlna_discover_failed, e.getMessage()));
+                                result.put("devices", new JSONArray()).put("error", getString(R.string.error_dlna_discover_failed, formatExceptionMessage(e)));
                             } catch (Exception ignored) {
                             }
                         } finally {
@@ -861,7 +1155,7 @@ public class MainActivity extends Activity {
                         result.put("ok", true);
                     } catch (Exception e) {
                         try {
-                            result.put("ok", false).put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                            result.put("ok", false).put("error", formatExceptionMessage(e));
                         } catch (Exception ignored) {
                         }
                     }
