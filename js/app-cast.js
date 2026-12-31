@@ -187,11 +187,35 @@
         }
     }
 
+    function stopPreviousDevice(device, source) {
+        if (!device?.id) return;
+        commandSeq++;
+        const stopSeq = commandSeq;
+        try {
+            invokeNativeControl(
+                device.id,
+                'stop',
+                source?.url || '',
+                source?.title || '',
+                0,
+                stopSeq
+            );
+        } catch {
+            // Best-effort stop for the previous device; never block switching to the new device.
+        }
+    }
+
     function castTo(device, source = state.source) {
         if (!device || !source?.url) return;
         clearStopTimer();
-        if (state.device && state.device.id !== device.id) {
+        const prevDevice = state.device;
+        const prevSource = state.source;
+        const isSwitchingDevice = Boolean(prevDevice && prevDevice.id !== device.id);
+        const shouldStopPrev = isSwitchingDevice
+            && !(inFlightAction === 'stop' && inFlightDeviceId === prevDevice.id);
+        if (isSwitchingDevice) {
             pendingFollow = null;
+            resetInFlight();
         }
         state.device = device;
         state.source = source;
@@ -200,6 +224,9 @@
         castWarning = isProtectedSameOriginProxyUrl(source.url) ? PROTECTED_PROXY_WARNING : '';
         if (castWarning) {
             window.showToast?.(castWarning, 'warning');
+        }
+        if (shouldStopPrev) {
+            stopPreviousDevice(prevDevice, prevSource);
         }
         send('play', { url: absoluteUrl(source.url), title: source.title, seconds: source.position || 0 });
         closePanel();

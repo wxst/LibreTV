@@ -5,6 +5,8 @@
     const CONCURRENCY = 4;
     const RETRIES = 3;
     const AHEAD = 24; // segments downloaded ahead of the writer at most, to bound memory
+    const SEGMENT_TIMEOUT_MS = 15000;
+    const REMUX_PROBE_SEGMENTS = 3;
     const MUX_SCRIPT = 'libs/mux-mp4.min.js';
     const mapKeys = new WeakMap();
 
@@ -140,8 +142,9 @@
         let map = null;
         let duration = 0;
         let discontinuity = false;
-        let byterange = null;
+        let byterangeSpec = null;
         let rangeEnd = 0;
+        let lastRangeUrl = '';
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
             if (line.startsWith('#EXT-X-STREAM-INF:')) {
@@ -168,16 +171,27 @@
             } else if (line.startsWith('#EXTINF:')) {
                 duration = Number.parseFloat(line.slice(8)) || 0;
             } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
-                byterange = parseByteRange(line.slice(17), rangeEnd);
+                byterangeSpec = line.slice(17);
             } else if (line === '#EXT-X-DISCONTINUITY') {
                 discontinuity = true;
+                rangeEnd = 0;
+                lastRangeUrl = '';
             } else if (!line.startsWith('#')) {
                 if (variants.length) continue;
-                segments.push({ url: resolveUrl(line, baseUrl), duration, key, map, discontinuity, byterange, sequence: mediaSequence + segments.length });
-                if (byterange) rangeEnd = byterange.end + 1;
+                const url = resolveUrl(line, baseUrl);
+                if (url !== lastRangeUrl) rangeEnd = 0;
+                const byterange = byterangeSpec !== null ? parseByteRange(byterangeSpec, rangeEnd) : null;
+                segments.push({ url, duration, key, map, discontinuity, byterange, sequence: mediaSequence + segments.length });
+                if (byterange) {
+                    rangeEnd = byterange.end + 1;
+                    lastRangeUrl = url;
+                } else {
+                    rangeEnd = 0;
+                    lastRangeUrl = '';
+                }
                 duration = 0;
                 discontinuity = false;
-                byterange = null;
+                byterangeSpec = null;
             }
         }
         return { variants, segments };
@@ -248,11 +262,64 @@
         signal?.addEventListener('abort', onAbort, { once: true });
     });
 
+    function createRequestSignal(externalSignal, timeoutMs) {
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.linkSignals === 'function') {
+            const linked = window.SourceUtils.linkSignals(externalSignal ? [externalSignal] : [], timeoutMs);
+            if (linked && (linked.signal || typeof linked.cleanup === 'function' || typeof linked.dispose === 'function')) {
+                return {
+                    signal: linked.signal,
+                    timedOut: () => Boolean(linked.timedOut?.()),
+                    cleanup: () => (linked.cleanup || linked.dispose)?.()
+                };
+            }
+        }
+        // Standalone fallback when loaded without js/config.js.
+        if (typeof AbortController !== 'function') {
+            return { signal: externalSignal, timedOut: () => false, cleanup: () => {} };
+        }
+        const controller = new AbortController();
+        let timedOut = false;
+        let timer = null;
+        const cleanup = () => {
+            if (timer !== null && typeof clearTimeout === 'function') {
+                clearTimeout(timer);
+                timer = null;
+            }
+            externalSignal?.removeEventListener?.('abort', onAbort);
+        };
+        const onAbort = () => {
+            cleanup();
+            controller.abort(externalSignal?.reason);
+        };
+        if (externalSignal?.aborted) {
+            onAbort();
+        } else {
+            externalSignal?.addEventListener?.('abort', onAbort, { once: true });
+            if (Number.isFinite(timeoutMs) && timeoutMs > 0 && typeof setTimeout === 'function') {
+                timer = setTimeout(() => {
+                    timer = null;
+                    if (controller.signal.aborted) return;
+                    timedOut = true;
+                    cleanup();
+                    const err = typeof DOMException === 'function'
+                        ? new DOMException('请求超时', 'TimeoutError')
+                        : Object.assign(new Error('请求超时'), { name: 'TimeoutError' });
+                    controller.abort(err);
+                }, timeoutMs);
+            }
+        }
+        return { signal: controller.signal, timedOut: () => timedOut, cleanup };
+    }
+
     async function fetchBytes(url, signal, range = null) {
         let lastError;
         for (let attempt = 0; attempt <= RETRIES; attempt++) {
+            const requestSignal = createRequestSignal(signal, SEGMENT_TIMEOUT_MS);
             try {
-                const response = await fetch(url, { signal, headers: range ? { Range: `bytes=${range.start}-${range.end}` } : undefined });
+                const response = await fetch(url, {
+                    signal: requestSignal.signal,
+                    headers: range ? { Range: `bytes=${range.start}-${range.end}` } : undefined
+                });
                 if (!response.ok) {
                     await response.body?.cancel?.().catch(() => {});
                     if (response.status === 401 && isSameOriginAuthUrl(response.url || url)) window.handleAuthExpired?.();
@@ -283,8 +350,12 @@
                 return new Uint8Array(await response.arrayBuffer());
             } catch (error) {
                 if (signal?.aborted || error?.noRetry) throw error;
-                lastError = error;
+                lastError = requestSignal.timedOut()
+                    ? new Error(`请求超时 (${Math.round(SEGMENT_TIMEOUT_MS / 1000)}s)`)
+                    : error;
                 if (attempt < RETRIES) await sleep(800 * 2 ** attempt, signal);
+            } finally {
+                requestSignal.cleanup();
             }
         }
         throw lastError;
@@ -379,8 +450,14 @@
             if (!segment.key) return bytes;
             if (segment.key.method !== 'AES-128') throw new Error(`不支持的加密方式：${segment.key.method}`);
             if (!keys.has(segment.key.uri)) {
-                keys.set(segment.key.uri, fetchBytes(segment.key.uri, signal)
-                    .then(raw => crypto.subtle.importKey('raw', raw, 'AES-CBC', false, ['decrypt'])));
+                const keyUri = segment.key.uri;
+                const promise = fetchBytes(keyUri, signal)
+                    .then(raw => crypto.subtle.importKey('raw', raw, 'AES-CBC', false, ['decrypt']))
+                    .catch(error => {
+                        if (keys.get(keyUri) === promise) keys.delete(keyUri);
+                        throw error;
+                    });
+                keys.set(keyUri, promise);
             }
             const key = await keys.get(segment.key.uri);
             return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivFor(segment.key, segment.sequence) }, key, bytes));
@@ -395,7 +472,8 @@
                 const link = document.createElement('a');
                 link.href = url;
                 link.download = name;
-                link.rel = 'noopener';
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
                 document.body.appendChild(link);
                 link.click();
                 link.remove();
@@ -494,8 +572,9 @@
                         if (remuxer) {
                             const restartAt = nextWrite === 0 || segment.discontinuity ? startTimes[nextWrite] : null;
                             const chunks = remuxer.convert(data, { restartAt });
-                            // Nothing came out of the first segment: mux.js cannot read this stream (e.g. H.265).
-                            if (nextWrite === 0 && !remuxer.started) throw Object.assign(new Error('这个视频的编码无法转成 MP4'), { canSaveAsTs: true });
+                            // Wait through the first few segments (or end of playlist) before concluding mux.js cannot read this stream (e.g. H.265).
+                            const isProbeEnd = nextWrite >= REMUX_PROBE_SEGMENTS - 1 || nextWrite >= segments.length - 1;
+                            if (!remuxer.started && isProbeEnd) throw Object.assign(new Error('这个视频的编码无法转成 MP4'), { canSaveAsTs: true });
                             for (const chunk of chunks) {
                                 if (signal.aborted) break;
                                 await writer.write(chunk);
