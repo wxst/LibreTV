@@ -100,24 +100,13 @@ function goBack(event) {
         return;
     }
     
-    // 4. 如果是在iframe中打开的，尝试关闭iframe
-    if (window.self !== window.top) {
-        try {
-            // 尝试调用父窗口的关闭播放器函数
-            window.parent.closeVideoPlayer && window.parent.closeVideoPlayer();
-            return;
-        } catch (e) {
-            console.error('调用父窗口closeVideoPlayer失败:', e);
-        }
-    }
-    
-    // 5. 无法确定上一页，则返回首页
+    // 4. 无法确定上一页，则返回首页
     if (!referrer || referrer === '') {
         window.location.href = '/';
         return;
     }
     
-    // 6. 以上都不满足，使用默认行为：返回上一页
+    // 5. 以上都不满足，使用默认行为：返回上一页
     window.history.back();
 }
 
@@ -358,10 +347,14 @@ function destroyCurrentHls() {
 }
 
 function isDirectPlayableVideoUrl(url) {
-    return window.SourceUtils.isPlayableMediaUrl(url);
+    return window.SourceUtils.isDirectPlayableUrl(url);
 }
 
 function isSameOriginAuthUrl(rawUrl) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.isSameOriginAuthUrl === 'function') {
+        return window.SourceUtils.isSameOriginAuthUrl(rawUrl);
+    }
+    // Standalone VM slice fallback for isolated player tests without js/config.js.
     const value = String(rawUrl || '').trim();
     if (!value) return false;
     const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
@@ -2466,7 +2459,7 @@ async function initializePageContent() {
             // Shared links/new tabs have no session cache: verify episodes against the source detail.
             try {
                 const params = getDetailApiParamsForSource(sourceCode);
-                const detailGuard = window.SourceSpeed.linkSignals(null, 6500);
+                const detailGuard = window.SourceUtils.linkSignals(null, 6500);
                 try {
                     const detailUrl = `/api/detail?id=${encodeURIComponent(videoId)}${params}`;
                     const response = await fetch(detailUrl, { signal: detailGuard.signal });
@@ -3148,10 +3141,18 @@ function initPlayer(videoUrl) {
     art.video.addEventListener('webkitbeginfullscreen', () => maybeLockLandscapeOrientation());
     art.video.addEventListener('webkitendfullscreen', () => unlockLandscapeOrientation());
 
-    setTimeout(() => {
+    const currentArtInstance = art;
+    let playerChromeReady = false;
+    const initPlayerChrome = () => {
+        if (playerChromeReady || art !== currentArtInstance) return;
+        playerChromeReady = true;
         setupPlayerTopActions();
         setupPlayerSurfaceToggle();
         setupPlayerControlDensity();
+    };
+
+    setTimeout(() => {
+        initPlayerChrome();
         updateHlsQualityControl();
     }, 0);
 
@@ -3211,9 +3212,7 @@ function initPlayer(videoUrl) {
     // 播放器加载完成后初始隐藏工具栏
     art.on('ready', () => {
         hideControls();
-        setupPlayerTopActions();
-        setupPlayerSurfaceToggle();
-        setupPlayerControlDensity();
+        initPlayerChrome();
         updateHlsQualityControl();
         setupProgressPreview();
     });
@@ -3242,10 +3241,7 @@ function initPlayer(videoUrl) {
         videoHasEnded = false; // 视频加载时重置结束标志
         restorePlaybackPosition();
 
-        // 设置进度条点击监听
-        setupPlayerTopActions();
-        setupPlayerSurfaceToggle();
-        setupPlayerControlDensity();
+        // 设置进度条预览监听（顶部按钮/画面点击/控制栏密度仅在播放器实例初始化时绑定一次）
         setupProgressPreview();
         if (!initialAutoplayAttempted && !userPaused) {
             initialAutoplayAttempted = true;
@@ -4311,7 +4307,7 @@ async function testVideoSourceSpeed(sourceKey, vodId, signal) {
         const cacheBuster = `&_t=${timestamp}`;
         
         // 获取视频详情
-        const detailGuard = window.SourceSpeed.linkSignals(signal, 8000);
+        const detailGuard = window.SourceUtils.linkSignals(signal, 8000);
         let data;
         try {
             const detailUrl = `/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`;
@@ -4595,10 +4591,7 @@ async function switchToResource(sourceKey, vodId) {
         hideLoading();
         const targetIndex = await QuickPlay.resolveSwitchIndex(data, { source_code: sourceKey, vod_id: vodId });
         if (targetIndex < 0) return;
-        const normalizeEpisodeName = label => {
-            if (window.QuickPlay?.logic?.episodeKey) return window.QuickPlay.logic.episodeKey(label);
-            return String(label || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '').replace(/第0*(\d+)[集话期]/g, '$1').replace(/^0+(?=\d)/, '');
-        };
+        const normalizeEpisodeName = label => QuickPlay.logic.episodeKey(label);
         const targetEpisodeName = data.episodeNames?.[targetIndex] || '';
         const currentEpisodeName = QuickPlay.historyInfo().episodeName || '';
         const sameEpisode = Boolean(targetEpisodeName && currentEpisodeName &&

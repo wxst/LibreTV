@@ -303,7 +303,8 @@ test('v1.9.3 player.js load filters lastPageUrl and switchToResource preserves r
     isSameOriginAuthUrl: () => true,
     QuickPlay: {
       resolveSwitchIndex: async () => 0,
-      historyInfo: () => ({ episodeName: '第1集' })
+      historyInfo: () => ({ episodeName: '第1集' }),
+      logic: { episodeKey: label => String(label || '').trim() }
     },
     currentVideoTitle: '三体',
     EpisodeContext: { write() {} }

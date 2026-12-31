@@ -27,18 +27,33 @@
         if (typeof window !== 'undefined' && typeof window.SourceUtils?.linkSignals === 'function') {
             return window.SourceUtils.linkSignals(signal, timeoutMs);
         }
+        // Standalone VM fallback when loaded without js/config.js.
         const controller = new AbortController();
-        const abort = () => controller.abort();
-        if (signal?.aborted) controller.abort();
+        let aborted = false;
+        let timedOut = false;
+        const abort = () => {
+            if (aborted) return;
+            aborted = true;
+            controller.abort();
+        };
+        if (signal?.aborted) abort();
         else signal?.addEventListener('abort', abort, { once: true });
-        const timer = setTimeout(abort, timeoutMs);
+        const timer = timeoutMs > 0 ? setTimeout(() => {
+            if (aborted) return;
+            timedOut = true;
+            aborted = true;
+            controller.abort();
+        }, timeoutMs) : null;
+        const cleanup = () => {
+            if (timer !== null) clearTimeout(timer);
+            signal?.removeEventListener('abort', abort);
+        };
         return {
             signal: controller.signal,
-            timedOut: () => controller.signal.aborted && !signal?.aborted,
-            dispose() {
-                clearTimeout(timer);
-                signal?.removeEventListener('abort', abort);
-            }
+            get aborted() { return aborted || controller.signal.aborted; },
+            timedOut: () => timedOut,
+            cleanup,
+            dispose: cleanup
         };
     }
 
@@ -46,25 +61,26 @@
         if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
             return window.SourceUtils.parseProxyUrl(targetUrl);
         }
+        // Standalone VM fallback when loaded without js/config.js.
         const raw = String(targetUrl || '').trim();
         if (!raw) return null;
-        const base = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
+        const origin = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
             ? window.location.origin
-            : 'https://libretv.local';
+            : '';
         let parsed;
         try {
-            parsed = new URL(raw, base);
+            parsed = new URL(raw, origin || 'http://libretv.local');
         } catch {
             return null;
         }
         if (!parsed.pathname.startsWith('/proxy/')) return null;
-        if (/^https?:\/\//i.test(raw) && parsed.origin !== base) return null;
+        if (origin ? parsed.origin !== origin : /^(?:https?:)?\/\//i.test(raw)) return null;
         const encoded = parsed.pathname.slice('/proxy/'.length);
         if (!encoded) return null;
         try {
             const decoded = decodeURIComponent(encoded);
-            if (!decoded) return null;
-            return { proxyUrl: parsed.href, targetUrl: decoded, search: parsed.search, hash: parsed.hash };
+            if (!decoded || !/^https?:\/\//i.test(decoded)) return null;
+            return { proxyUrl: origin ? parsed.href : (parsed.pathname + parsed.search + parsed.hash), targetUrl: decoded, search: parsed.search, hash: parsed.hash };
         } catch {
             return null;
         }

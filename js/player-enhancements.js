@@ -35,32 +35,34 @@
         if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
             return window.SourceUtils.parseProxyUrl(url);
         }
+        // Standalone fallback for cast.html and isolated VM tests without js/config.js.
         const raw = String(url || '').trim();
         if (!raw) return null;
-        const base = getBaseOrigin();
+        const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
+            ? location.origin
+            : '';
         let parsed;
         try {
-            parsed = new URL(raw, base);
+            parsed = new URL(raw, origin || 'http://libretv.local');
         } catch {
             return null;
         }
         if (!parsed.pathname.startsWith('/proxy/')) return null;
-        if (/^https?:\/\//i.test(raw) && parsed.origin !== base) return null;
+        if (origin ? parsed.origin !== origin : /^(?:https?:)?\/\//i.test(raw)) return null;
         const encoded = parsed.pathname.slice('/proxy/'.length);
         if (!encoded) return null;
-        let targetUrl = '';
         try {
-            targetUrl = decodeURIComponent(encoded);
+            const targetUrl = decodeURIComponent(encoded);
+            if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return null;
+            return {
+                proxyUrl: origin ? parsed.href : (parsed.pathname + parsed.search + parsed.hash),
+                targetUrl,
+                search: parsed.search,
+                hash: parsed.hash
+            };
         } catch {
             return null;
         }
-        if (!targetUrl) return null;
-        return {
-            proxyUrl: parsed.href,
-            targetUrl,
-            search: parsed.search,
-            hash: parsed.hash
-        };
     }
 
     function isM3u8Url(url) {
@@ -87,14 +89,12 @@
         return 'omit';
     }
 
-    function escapeHtml(value) {
-        return String(value ?? '')
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-    }
+    const escapeHtml = value => {
+        const shared = typeof window !== 'undefined' && (window.SourceUtils?.escapeHtml || window.escapeHtml || window.escapeHtmlAttr);
+        if (typeof shared === 'function') return shared(value);
+        // Standalone fallback for cast.html and isolated VM tests without js/config.js.
+        return String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+    };
 
     // Names such as "第01集", "EP1" or "1" add nothing to the number; anything
     // else (dated variety episodes, "上/下", versions) is worth showing.

@@ -617,7 +617,7 @@ test('v1.9.5 app.js handles popstate without duplicate pushState, accepts .JSON,
 test('v1.9.5 api.js merges special detail handlers and preserves intercepted API paths', async () => {
   const apiSource = await read('js/api.js');
   assert.match(apiSource, /fetchSpecialSourceDetail/);
-  assert.match(apiSource, /new Set\(\['\/api\/search', '\/api\/detail', '\/api\/special'\]\)/);
+  assert.match(apiSource, /new Set\(\['\/api\/search', '\/api\/detail'\]\)/);
 
   const requestedUrls = [];
   const sandbox = {

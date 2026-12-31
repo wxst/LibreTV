@@ -297,17 +297,6 @@
                     event.preventDefault();
                     event.stopPropagation();
 
-                    // 如果是在iframe中打开的，尝试关闭iframe
-                    if (window.self !== window.top) {
-                        try {
-                            // 尝试调用父窗口的关闭播放器函数
-                            window.parent.closeVideoPlayer && window.parent.closeVideoPlayer(true);
-                            return;
-                        } catch (e) {
-                            console.error('调用父窗口closeVideoPlayer失败:', e);
-                        }
-                    }
-
                     // 多重兜底跳转
                     try {
                             window.location.href = '/';

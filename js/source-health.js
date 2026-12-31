@@ -68,55 +68,6 @@
         return 'http://localhost';
     }
 
-    function parseProxyUrl(url) {
-        const raw = String(url || '').trim();
-        if (!raw) return null;
-        const base = getBaseOrigin();
-        let parsed;
-        try {
-            parsed = new URL(raw, base);
-        } catch {
-            return null;
-        }
-        if (!parsed.pathname.startsWith('/proxy/')) return null;
-        if (/^https?:\/\//i.test(raw) && parsed.origin !== base) return null;
-        const encoded = parsed.pathname.slice('/proxy/'.length);
-        if (!encoded) return null;
-        let targetUrl = '';
-        try {
-            targetUrl = decodeURIComponent(encoded);
-        } catch {
-            return null;
-        }
-        if (!targetUrl) return null;
-        return {
-            proxyUrl: parsed.href,
-            targetUrl,
-            search: parsed.search,
-            hash: parsed.hash
-        };
-    }
-
-    function linkSignals(signal, timeoutMs) {
-        const controller = new AbortController();
-        const abort = () => controller.abort();
-        if (signal?.aborted) controller.abort();
-        else signal?.addEventListener('abort', abort, { once: true });
-        const timer = setTimeout(abort, timeoutMs);
-        return {
-            signal: controller.signal,
-            timedOut: () => controller.signal.aborted && !signal?.aborted,
-            dispose() {
-                clearTimeout(timer);
-                signal?.removeEventListener('abort', abort);
-            }
-        };
-    }
-
-    const sharedSourceUtils = window.SourceUtils || (window.SourceUtils = {});
-    if (typeof sharedSourceUtils.parseProxyUrl !== 'function') sharedSourceUtils.parseProxyUrl = parseProxyUrl;
-    if (typeof sharedSourceUtils.linkSignals !== 'function') sharedSourceUtils.linkSignals = linkSignals;
-
     function isYellowFilterOn() {
         if (typeof window.isYellowFilterEnabled === 'function') {
             return window.isYellowFilterEnabled();
@@ -892,7 +843,7 @@
     }
 
     function linkBenchmarkSignal(outerSignal, timeoutMs) {
-        return linkSignals(outerSignal, timeoutMs);
+        return utils().linkSignals(outerSignal, timeoutMs);
     }
 
     async function probeBenchmarkSource(id, { signal, light }) {

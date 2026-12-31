@@ -212,6 +212,142 @@ async function mapWithConcurrency(items, limit, mapper, onResult) {
     return results;
 }
 
+const isDirectPlayableUrl = url => PLAYABLE_MEDIA_URL_PATTERN.test(String(url || '').trim());
+
+function getRuntimeBaseOrigin() {
+    if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+        return window.location.origin;
+    }
+    if (typeof location !== 'undefined' && location?.origin && location.origin !== 'null') {
+        return location.origin;
+    }
+    return '';
+}
+
+function normalizeBaseOrigin(baseOrigin) {
+    const raw = baseOrigin !== undefined ? String(baseOrigin || '').trim() : getRuntimeBaseOrigin();
+    if (!raw || raw === 'null') return '';
+    try {
+        const origin = new URL(raw).origin;
+        return origin && origin !== 'null' ? origin : '';
+    } catch {
+        return '';
+    }
+}
+
+function parseProxyUrl(url, baseOrigin) {
+    const raw = String(url || '').trim();
+    if (!raw) return null;
+    const origin = normalizeBaseOrigin(baseOrigin);
+    const parseBase = origin || 'http://libretv.local';
+    let parsed;
+    try {
+        parsed = new URL(raw, parseBase);
+    } catch {
+        return null;
+    }
+    if (!parsed.pathname.startsWith('/proxy/')) return null;
+    // Reject cross-origin and protocol-relative bypasses (e.g. //other.host/proxy/...).
+    if (origin ? parsed.origin !== origin : /^(?:https?:)?\/\//i.test(raw)) return null;
+    const encoded = parsed.pathname.slice('/proxy/'.length);
+    if (!encoded) return null;
+    let targetUrl = '';
+    try {
+        targetUrl = decodeURIComponent(encoded);
+    } catch {
+        return null;
+    }
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return null;
+    return {
+        proxyUrl: origin ? parsed.href : (parsed.pathname + parsed.search + parsed.hash),
+        targetUrl,
+        search: parsed.search,
+        hash: parsed.hash
+    };
+}
+
+function isSameOriginAuthUrl(rawUrl, baseOrigin) {
+    const value = String(rawUrl || '').trim();
+    if (!value) return false;
+    const origin = normalizeBaseOrigin(baseOrigin);
+    if (!origin) return false;
+    try {
+        const parsed = new URL(value, origin);
+        if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+            return false;
+        }
+        return parsed.pathname.startsWith('/proxy/') || parsed.pathname === '/proxy'
+            || parsed.pathname.startsWith('/api/') || parsed.pathname === '/api';
+    } catch {
+        return false;
+    }
+}
+
+function linkSignals(...args) {
+    let signals;
+    let timeoutMs = 0;
+    if (args.length > 0 && Array.isArray(args[0])) {
+        signals = args[0];
+        if (typeof args[1] === 'number') timeoutMs = args[1];
+    } else if (args.length >= 2 && typeof args[args.length - 1] === 'number') {
+        signals = args.slice(0, -1);
+        timeoutMs = args[args.length - 1];
+    } else {
+        signals = args;
+    }
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const listeners = [];
+    let aborted = false;
+    let timedOut = false;
+    let timer = null;
+
+    const onExternalAbort = () => {
+        if (aborted) return;
+        aborted = true;
+        controller?.abort();
+    };
+    for (const sig of signals) {
+        if (!sig) continue;
+        if (sig.aborted) {
+            onExternalAbort();
+            break;
+        }
+        if (typeof sig.addEventListener === 'function') {
+            sig.addEventListener('abort', onExternalAbort, { once: true });
+            listeners.push([sig, onExternalAbort]);
+        }
+    }
+    if (timeoutMs > 0 && !aborted && typeof setTimeout === 'function') {
+        timer = setTimeout(() => {
+            timer = null;
+            if (aborted) return;
+            timedOut = true;
+            aborted = true;
+            controller?.abort();
+        }, timeoutMs);
+    }
+
+    const cleanup = () => {
+        if (timer !== null && typeof clearTimeout === 'function') {
+            clearTimeout(timer);
+            timer = null;
+        }
+        for (const [sig, fn] of listeners) {
+            sig.removeEventListener?.('abort', fn);
+        }
+        listeners.length = 0;
+    };
+
+    return {
+        signal: controller?.signal,
+        get aborted() { return aborted || Boolean(controller?.signal?.aborted); },
+        timedOut: () => timedOut,
+        cleanup,
+        dispose: cleanup
+    };
+}
+
 const SourceUtils = {
     PLAYABLE_URL_PATTERN: PLAYABLE_MEDIA_URL_PATTERN,
     PLAYABLE_IN_TEXT_PATTERN,
@@ -220,8 +356,13 @@ const SourceUtils = {
     getSelectedSourceIds,
     setSelectedSourceIds,
     mapWithConcurrency,
-    isPlayableMediaUrl: url => PLAYABLE_MEDIA_URL_PATTERN.test(String(url || '').trim()),
-    hasPlayableMediaUrl: text => PLAYABLE_IN_TEXT_PATTERN.test(String(text || ''))
+    parseProxyUrl,
+    linkSignals,
+    isSameOriginAuthUrl,
+    isDirectPlayableUrl,
+    isPlayableMediaUrl: isDirectPlayableUrl,
+    hasPlayableMediaUrl: text => PLAYABLE_IN_TEXT_PATTERN.test(String(text || '')),
+    escapeHtml: escapeHtmlAttr
 };
 
 // 暴露到全局
@@ -233,6 +374,7 @@ window.DEFAULT_SELECTED_APIS = DEFAULT_SELECTED_APIS;
 window.DEFAULT_API_MIGRATION_KEY = DEFAULT_API_MIGRATION_KEY;
 window.DEFAULT_API_MIGRATION_VERSION = DEFAULT_API_MIGRATION_VERSION;
 window.escapeHtmlAttr = escapeHtmlAttr;
+window.escapeHtml = escapeHtmlAttr;
 window.inlineJsArg = inlineJsArg;
 window.normalizeImageUrl = normalizeImageUrl;
 window.setImageProxyFallback = setImageProxyFallback;

@@ -149,47 +149,8 @@
         return request?.signal || request?.controller?.signal || options?.signal || options?.controller?.signal || null;
     }
 
-    function linkSignals(signals, timeoutMs = 0) {
-        const controller = makeController();
-        const listeners = [];
-        let aborted = false;
-        let timer = null;
-        const onAbort = () => {
-            aborted = true;
-            controller?.abort();
-        };
-        for (const sig of signals) {
-            if (!sig) continue;
-            if (sig.aborted) {
-                onAbort();
-                break;
-            }
-            if (typeof sig.addEventListener === 'function') {
-                sig.addEventListener('abort', onAbort, { once: true });
-                listeners.push([sig, onAbort]);
-            }
-        }
-        if (timeoutMs > 0 && !aborted && typeof setTimeout === 'function') {
-            timer = setTimeout(onAbort, timeoutMs);
-        }
-        return {
-            signal: controller?.signal,
-            get aborted() { return aborted || Boolean(controller?.signal?.aborted); },
-            dispose() {
-                if (timer !== null && typeof clearTimeout === 'function') {
-                    clearTimeout(timer);
-                    timer = null;
-                }
-                for (const [sig, fn] of listeners) {
-                    sig.removeEventListener?.('abort', fn);
-                }
-                listeners.length = 0;
-            }
-        };
-    }
-
     function fetchWithSignalAndTimeout(url, jobSignal) {
-        const linked = linkSignals([jobSignal], SOURCE_TIMEOUT_MS);
+        const linked = window.SourceUtils.linkSignals([jobSignal], SOURCE_TIMEOUT_MS);
         const requestPromise = Promise.resolve().then(() => (
             window.fetchVodApiJson(url, undefined, linked.signal)
         ));
@@ -277,7 +238,7 @@
         if (known !== undefined) return Promise.resolve(known);
         if (!pending.has(key)) {
             const batchSignal = queueController?.signal;
-            const jobLink = linkSignals([batchSignal, externalSignal]);
+            const jobLink = window.SourceUtils.linkSignals([batchSignal, externalSignal]);
             let resolveEntry;
             const entryPromise = new Promise(resolve => { resolveEntry = resolve; });
             let settled = false;

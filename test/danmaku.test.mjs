@@ -91,7 +91,7 @@ test('the player offers 弹幕 in its settings, toggles with D and loads per epi
   assert.match(await read('libs/artplayer-plugin-danmuku.js'), /artplayer-plugin-danmuku\.js v5\.3\.0[\s\S]*MIT License/);
   // Other sites' /api/ paths (iQiyi's id decoder) and backend /api/auth/* or /api/v1/* are not taken for client-side API routes.
   const apiJs = await read('js/api.js');
-  assert.match(apiJs, /INTERCEPTED_API_PATHS\s*=\s*new Set\(\['\/api\/search',\s*'\/api\/detail',\s*'\/api\/special'\]\)/);
+  assert.match(apiJs, /INTERCEPTED_API_PATHS\s*=\s*new Set\(\['\/api\/search',\s*'\/api\/detail'\]\)/);
   assert.match(apiJs, /requestUrl\.origin === window\.location\.origin && INTERCEPTED_API_PATHS\.has\(requestUrl\.pathname\)/);
 });
 

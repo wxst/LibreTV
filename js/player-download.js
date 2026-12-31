@@ -25,7 +25,7 @@
         if (!raw) return null;
         const origin = getBaseOrigin();
         if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
-            const result = window.SourceUtils.parseProxyUrl(raw);
+            const result = window.SourceUtils.parseProxyUrl(raw, origin);
             if (!result || !/^https?:\/\//i.test(String(result.targetUrl || ''))) return null;
             if (origin && result.proxyUrl) {
                 try {
@@ -36,10 +36,10 @@
             }
             return result;
         }
-        const parseBase = origin || 'http://libretv.local';
+        // Standalone VM fallback when loaded without js/config.js.
         let parsed;
         try {
-            parsed = new URL(raw, parseBase);
+            parsed = new URL(raw, origin || 'http://libretv.local');
         } catch {
             return null;
         }
@@ -57,15 +57,16 @@
     }
 
     function isSameOriginAuthUrl(rawUrl) {
-        const value = String(rawUrl || '').trim();
-        if (!value) return false;
         const origin = getBaseOrigin();
-        if (!origin) return false;
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.isSameOriginAuthUrl === 'function') {
+            return window.SourceUtils.isSameOriginAuthUrl(rawUrl, origin);
+        }
+        // Standalone VM fallback when loaded without js/config.js.
+        const value = String(rawUrl || '').trim();
+        if (!value || !origin) return false;
         try {
             const parsed = new URL(value, origin);
-            if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
-                return false;
-            }
+            if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return false;
             return parsed.pathname.startsWith('/proxy/') || parsed.pathname === '/proxy'
                 || parsed.pathname.startsWith('/api/') || parsed.pathname === '/api';
         } catch {
