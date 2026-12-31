@@ -24,7 +24,7 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
   exit 1
 fi
 
-if [ -z "$repo_url" ] || [[ "$repo_url" =~ [[:space:]] ]]; then
+if [ -z "$repo_url" ] || [[ "$repo_url" =~ [[:space:]] ]] || [[ "$repo_url" == -* ]]; then
   echo "ERROR: invalid REPO_URL: $repo_url" >&2
   exit 1
 fi
@@ -217,12 +217,17 @@ if ! git config --system --get-all safe.directory 2>/dev/null | grep -Fxq "$APP_
 fi
 
 if [ -d "$APP_DIR/.git" ]; then
-  git -c safe.directory="$APP_DIR" -C "$APP_DIR" fetch --quiet origin "$BRANCH"
-  git -c safe.directory="$APP_DIR" -C "$APP_DIR" checkout -q "$BRANCH"
-  git -c safe.directory="$APP_DIR" -C "$APP_DIR" pull --ff-only origin "$BRANCH"
+  git -c safe.directory="$APP_DIR" -C "$APP_DIR" remote set-url origin -- "$REPO_URL"
+  git -c safe.directory="$APP_DIR" -C "$APP_DIR" fetch --quiet origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+  if git -c safe.directory="$APP_DIR" -C "$APP_DIR" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    git -c safe.directory="$APP_DIR" -C "$APP_DIR" checkout -q "$BRANCH"
+    git -c safe.directory="$APP_DIR" -C "$APP_DIR" merge --ff-only "refs/remotes/origin/$BRANCH"
+  else
+    git -c safe.directory="$APP_DIR" -C "$APP_DIR" checkout -q -b "$BRANCH" "refs/remotes/origin/$BRANCH"
+  fi
 else
   mkdir -p "$(dirname "$APP_DIR")"
-  git clone --branch "$BRANCH" --single-branch "$REPO_URL" "$APP_DIR"
+  git clone --branch "$BRANCH" --single-branch -- "$REPO_URL" "$APP_DIR"
 fi
 
 # Zero-dependency server.mjs: remove obsolete node_modules if present.

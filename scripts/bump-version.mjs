@@ -29,6 +29,36 @@ function formatUtcDate(now = new Date()) {
   return `${now.getUTCFullYear()}-${pad(now.getUTCMonth() + 1)}-${pad(now.getUTCDate())}`;
 }
 
+function isValidUtcBuild(value) {
+  if (!BUILD_RE.test(value)) return false;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(4, 6));
+  const day = Number(value.slice(6, 8));
+  const hour = Number(value.slice(8, 10));
+  const minute = Number(value.slice(10, 12));
+  const d = new Date(Date.UTC(year, month - 1, day, hour, minute));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day &&
+    d.getUTCHours() === hour &&
+    d.getUTCMinutes() === minute
+  );
+}
+
+function isValidCalendarDate(value) {
+  if (!DATE_RE.test(value)) return false;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
+}
+
 function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -143,8 +173,8 @@ function checkVersionMetadata(root) {
   }
 
   const versionTxt = readText(root, 'VERSION.txt').trim();
-  if (!BUILD_RE.test(versionTxt)) {
-    errors.push(`VERSION.txt: invalid build "${versionTxt}" (expected 12-digit UTC timestamp YYYYMMDDHHmm)`);
+  if (!isValidUtcBuild(versionTxt)) {
+    errors.push(`VERSION.txt: invalid build "${versionTxt}" (expected valid 12-digit UTC timestamp YYYYMMDDHHmm)`);
   }
 
   const sw = readText(root, 'service-worker.js');
@@ -164,8 +194,8 @@ function checkVersionMetadata(root) {
     if (clVersion !== pkgVersion) {
       errors.push(`CHANGELOG.md: top heading version "${clVersion}" !== package.json "${pkgVersion}"`);
     }
-    if (!DATE_RE.test(clDate)) {
-      errors.push(`CHANGELOG.md: top heading date "${clDate}" is not valid YYYY-MM-DD`);
+    if (!isValidCalendarDate(clDate)) {
+      errors.push(`CHANGELOG.md: top heading date "${clDate}" is not a valid calendar date YYYY-MM-DD`);
     }
   }
 
@@ -214,13 +244,13 @@ function bumpVersion(opts) {
   }
 
   const targetBuild = rawBuild ?? formatUtcBuild();
-  if (!BUILD_RE.test(targetBuild)) {
-    throw new Error(`Invalid build timestamp "${targetBuild}" (expected 12 digits YYYYMMDDHHmm)`);
+  if (!isValidUtcBuild(targetBuild)) {
+    throw new Error(`Invalid build timestamp "${targetBuild}" (expected valid 12-digit UTC timestamp YYYYMMDDHHmm)`);
   }
 
   const targetDate = opts.date ?? formatUtcDate();
-  if (!DATE_RE.test(targetDate)) {
-    throw new Error(`Invalid --date "${targetDate}" (expected YYYY-MM-DD)`);
+  if (!isValidCalendarDate(targetDate)) {
+    throw new Error(`Invalid --date "${targetDate}" (expected valid calendar date YYYY-MM-DD)`);
   }
 
   const root = opts.root;
