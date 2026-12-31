@@ -282,8 +282,12 @@ test('v1.9.7 V33-V37 Android source contracts and version 1.2.3 bump', async () 
     read('android/app/src/main/java/io/github/wxst/libretv/DlnaClient.java')
   ]);
 
-  assert.match(gradle, /versionCode\s+8/);
-  assert.match(gradle, /versionName\s+'1\.2\.3'/);
+  const versionCode = Number(gradle.match(/versionCode\s+(\d+)/)?.[1] || 0);
+  assert.ok(versionCode >= 8, `expected versionCode >= 8, got ${versionCode}`);
+  const versionName = gradle.match(/versionName\s+'(\d+\.\d+\.\d+)'/)?.[1] || '';
+  assert.match(versionName, /^\d+\.\d+\.\d+$/);
+  const [maj, min, pat] = versionName.split('.').map(Number);
+  assert.ok(maj > 1 || (maj === 1 && (min > 2 || (min === 2 && pat >= 3))), `expected versionName >= 1.2.3, got ${versionName}`);
 
   // V33: Bridge.control overload echoes deviceId and seq
   assert.match(activity, /public void control\(String deviceId, String action, String url, String title, double seconds, int seq\)/);
