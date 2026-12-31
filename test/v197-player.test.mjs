@@ -811,3 +811,231 @@ test('V05: Artplayer disables built-in gesture and long-press drops async preven
   assert.match(css, /\.art-video-player\s*\{[^}]*-webkit-touch-callout:\s*none;[^}]*user-select:\s*none;/s);
   assert.match(css, /\.art-video-player #modal,\s*\.art-video-player input,\s*\.art-video-player textarea\s*\{[^}]*user-select:\s*text;/s);
 });
+
+test('V02+V04: switching a playing HLS episode pauses before destroyCurrentHls so detachMedia pause never blocks autoplay', async () => {
+  const playerSrc = await read('js/player.js');
+  const initSrc = extractFunction(playerSrc, 'initPlayer');
+  const runPauseSrc = extractFunction(playerSrc, 'runProgrammaticPause');
+  const armTimerSrc = extractFunction(playerSrc, 'armLoadingHintTimer');
+  const destroyHlsSrc = extractFunction(playerSrc, 'destroyCurrentHls');
+  const loadM3u8Src = extractFunction(playerSrc, 'loadM3u8IntoVideo');
+  const switchEpisodeSrc = extractFunction(playerSrc, 'switchEpisodeSource');
+  const playEpisodeSrc = extractFunction(playerSrc, 'playEpisode');
+
+  const events = [];
+  const videoEvents = new Map();
+  const artEvents = new Map();
+  const createdHls = [];
+  let startPlayCalls = 0;
+
+  const fakeVideo = {
+    src: 'blob:https://tv.example/ep1',
+    currentSrc: 'blob:https://tv.example/ep1',
+    currentTime: 45,
+    duration: 120,
+    readyState: 4,
+    volume: 0.8,
+    muted: false,
+    paused: false,
+    play() { startPlayCalls += 1; fakeVideo.paused = false; return Promise.resolve(); },
+    pause() { events.push('video.pause'); fakeVideo.paused = true; },
+    removeAttribute(name) { if (name === 'src') fakeVideo.src = ''; },
+    load() { events.push('video.load'); },
+    querySelector() { return null; },
+    addEventListener(ev, fn) {
+      if (!videoEvents.has(ev)) videoEvents.set(ev, []);
+      videoEvents.get(ev).push(fn);
+    },
+    removeEventListener(ev, fn) {
+      const list = videoEvents.get(ev);
+      if (list) videoEvents.set(ev, list.filter(x => x !== fn));
+    }
+  };
+  const emitVideoPause = () => {
+    for (const fn of videoEvents.get('pause') || []) fn();
+  };
+
+  class FakeHls {
+    static isSupported() { return true; }
+    static Events = {
+      MANIFEST_PARSED: 'manifestParsed',
+      ERROR: 'error',
+      FRAG_LOADED: 'fragLoaded',
+      LEVEL_LOADED: 'levelLoaded',
+      LEVEL_SWITCHED: 'levelSwitched',
+      BUFFER_CODECS: 'bufferCodecs'
+    };
+    static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' };
+    constructor() {
+      this.handlers = new Map();
+      this.destroyed = false;
+      createdHls.push(this);
+    }
+    on(ev, fn) {
+      if (!this.handlers.has(ev)) this.handlers.set(ev, []);
+      this.handlers.get(ev).push(fn);
+    }
+    emit(ev, data) {
+      for (const fn of this.handlers.get(ev) || []) fn(ev, data);
+    }
+    loadSource(url) { this.url = url; }
+    attachMedia(v) { this.media = v; }
+    destroy() {
+      events.push('hls.destroy');
+      this.destroyed = true;
+      // Simulate hls.js detachMedia() setting paused=true and firing pause during destroy
+      fakeVideo.paused = true;
+      fakeVideo.src = '';
+      fakeVideo.load();
+      emitVideoPause();
+    }
+  }
+
+  function FakeArtplayer(opts) {
+    this.video = fakeVideo;
+    this.type = opts.type;
+    this.option = { url: opts.url };
+    this.notice = { show: '' };
+    this.loading = { show: false };
+    this.template = { $player: createFakeElement('div', { classes: ['art-video-player'] }) };
+    this.controls = { show: false };
+    this.setting = { show: false, update() {} };
+    this.contextmenu = { update() {} };
+    this.pause = () => { events.push('art.pause'); fakeVideo.paused = true; };
+    this.on = (ev, fn) => {
+      if (!artEvents.has(ev)) artEvents.set(ev, []);
+      artEvents.get(ev).push(fn);
+    };
+    opts.customType?.m3u8?.(fakeVideo, opts.url);
+  }
+  FakeArtplayer.CONTROL_HIDE_TIME = 3000;
+
+  const loadingEl = { style: { display: 'none' }, innerHTML: '' };
+  const errorEl = { style: { display: 'none' } };
+  const sandbox = {
+    console,
+    URL: class MockURL extends URL {
+      static revokeObjectURL() {}
+    },
+    navigator: { language: 'zh-CN', userAgent: 'Chrome/130' },
+    document: {
+      getElementById: id => (id === 'player-loading' ? loadingEl : id === 'error' ? errorEl : null),
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    window: {
+      location: { href: 'https://tv.example/player.html?url=https%3A%2F%2Fcdn.example%2Fep1.m3u8&index=0' },
+      history: { replaceState() {} },
+      QuickPlay: { attach() {}, stop() {} },
+      LibreTVCast: { active: false },
+      createMobileFullscreenControls: () => ({ sync() {}, destroy() {} }),
+      PlayerStats: { createTracker: () => null, fragmentStats: () => ({}) },
+      PlayerEnhancements: {
+        readStoredRate: () => 1,
+        storeRate() {},
+        createPlaybackRecovery: () => ({ next: () => ({ action: 'giveUp' }), progress() {}, reset() {} })
+      }
+    },
+    Artplayer: FakeArtplayer,
+    Hls: FakeHls,
+    art: null,
+    isWebkit: false,
+    currentHls: null,
+    statsTracker: null,
+    hlsVideoListenersCleanup: null,
+    hlsNetworkRetryTimer: null,
+    playbackRecoveryTimer: null,
+    playbackRecovery: null,
+    episodeSwitchToken: 0,
+    initialAutoplayAttempted: false,
+    userPaused: false,
+    programmaticPauseDepth: 0,
+    ignoreNextPauseEvent: false,
+    videoHasEnded: false,
+    playbackRestoreApplied: false,
+    autoplayMutedNoticeCleanup: null,
+    autoplayMutedNoticeShown: false,
+    preferredRateApplied: false,
+    progressSaveInterval: null,
+    loadingHintTimer: null,
+    saveHistoryTimer: null,
+    playNextTimer: null,
+    nextEpisodeCard: { reset() {} },
+    playbackNotice: { hide() {} },
+    danmakuState: { result: null },
+    skipState: { ready: false },
+    currentVideoTitle: 'Test',
+    currentEpisodes: ['https://cdn.example/ep1.m3u8', 'https://cdn.example/ep2.m3u8'],
+    currentEpisodeNames: ['第1集', '第2集'],
+    currentEpisodeIndex: 0,
+    currentVideoUrl: 'https://cdn.example/ep1.m3u8',
+    buildHlsConfig: () => ({}),
+    isM3u8StreamUrl: u => u.endsWith('.m3u8'),
+    buildVideoControls: () => [],
+    isMobilePlaybackDevice: () => false,
+    destroyProgressPreview() {},
+    resetDanmakuState() {},
+    resetEpisodePlaybackState() {},
+    clearPlaybackTimers() {},
+    prepareVideoForNativeCast() {},
+    setupNativeFullscreenHandoff() {},
+    setupAppScreenWake() {},
+    setupWebFullscreenSetting() {},
+    setupWebFullscreenRotation() {},
+    setupPlayerOverlays() {},
+    handlePlaybackProgress() {},
+    saveCurrentProgress() {},
+    updateRateControl() {},
+    setupPlayerTopActions() {},
+    setupPlayerSurfaceToggle() {},
+    setupPlayerControlDensity() {},
+    updateHlsQualityControl() {},
+    setupProgressPreview() {},
+    maybeLockLandscapeOrientation() {},
+    unlockLandscapeOrientation() {},
+    restoreModalHome() {},
+    loadDanmakuForCurrentEpisode() {},
+    applyPreferredPlaybackRate() {},
+    isPlayerFullscreenActive: () => false,
+    restorePlaybackPosition() {},
+    tryStartPlayback() { startPlayCalls += 1; return Promise.resolve(true); },
+    updateEpisodeInfo() {},
+    updateButtonStates() {},
+    renderEpisodes() {},
+    saveToHistory() {},
+    startProgressSaveInterval() {},
+    setupLongPressSpeedControl() {},
+    toggleEpisodeDrawer() {},
+    enterNativeVideoFullscreen() {},
+    showError() {},
+    classifyPlaybackError: e => e,
+    isSameOriginAuthUrl: () => false,
+    showDanmaku() {},
+    setTimeout: () => 1,
+    clearTimeout() {}
+  };
+  vm.createContext(sandbox);
+  vm.runInContext([runPauseSrc, armTimerSrc, destroyHlsSrc, loadM3u8Src, switchEpisodeSrc, initSrc, playEpisodeSrc].join('\n\n'), sandbox);
+
+  sandbox.initPlayer('https://cdn.example/ep1.m3u8');
+  assert.equal(createdHls.length, 1);
+  createdHls[0].emit(FakeHls.Events.MANIFEST_PARSED);
+  assert.equal(startPlayCalls, 1);
+  fakeVideo.paused = false;
+
+  // Switch while ep1 HLS is playing; detachMedia/destroy sets paused=true and fires pause
+  events.length = 0;
+  sandbox.playEpisode(1);
+  assert.equal(events.indexOf('art.pause'), 0, 'art.pause must run before destroyCurrentHls');
+  assert.ok(events.indexOf('hls.destroy') > events.indexOf('art.pause'));
+  assert.equal(sandbox.userPaused, false, 'pause emitted by hls.destroy/detachMedia must not mark userPaused');
+
+  // Even if an async queued pause event arrives right after switchEpisodeSource returns, userPaused stays false
+  emitVideoPause();
+  assert.equal(sandbox.userPaused, false, 'queued async pause after switch must not mark userPaused');
+
+  // Next HLS episode MANIFEST_PARSED must autoplay normally
+  assert.equal(createdHls.length, 2);
+  createdHls[1].emit(FakeHls.Events.MANIFEST_PARSED);
+  assert.equal(startPlayCalls, 2, 'new episode must still autoplay after switching from playing HLS');
+});

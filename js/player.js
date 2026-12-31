@@ -2892,13 +2892,13 @@ function switchEpisodeSource(url) {
     const nextType = isM3u8StreamUrl(url) ? 'm3u8' : 'auto';
     const previousSrc = video.currentSrc || video.src || '';
 
-    destroyCurrentHls();
     runProgrammaticPause(() => {
         try {
             if (typeof art.pause === 'function') art.pause();
             else video.pause?.();
         } catch (e) {}
-    });
+        destroyCurrentHls();
+    }, video);
     if (/^blob:/i.test(previousSrc)) {
         try { URL.revokeObjectURL(previousSrc); } catch (e) {}
     }
@@ -3073,7 +3073,8 @@ function initPlayer(videoUrl) {
     });
     art.video.addEventListener('pause', () => {
         if (!art) return;
-        if (programmaticPauseDepth > 0 || ignoreNextPauseEvent) {
+        if (programmaticPauseDepth > 0) return;
+        if (ignoreNextPauseEvent) {
             ignoreNextPauseEvent = false;
             return;
         }
