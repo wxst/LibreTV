@@ -9,7 +9,7 @@
     const SOURCE_HEALTH_CONCURRENCY = 10;
     const PROBE_QUERY = '阿凡达';
 
-    const HISTORY_KEY = 'sourceHealthHistoryV1';
+    const HISTORY_KEY = window.SourceRanking?.HISTORY_KEY || 'sourceHealthHistoryV1';
     const AUTOPILOT_STATE_KEY = 'sourceAutopilotV1';
     const AUTOPILOT_INTERVAL_MS = 20 * 60 * 60 * 1000;
     const AUTOPILOT_CONCURRENCY = 3;
@@ -23,7 +23,7 @@
     const UNREACHABLE = '无法访问';
     const OUTAGE_SHARE = 0.6;
 
-    const BENCHMARK_STORE_KEY = 'sourceBenchmarkV1';
+    const BENCHMARK_STORE_KEY = window.SourceRanking?.BENCHMARK_STORE_KEY || 'sourceBenchmarkV1';
     const BENCHMARK_PICK = 6;
     const BENCHMARK_ADULT_PICK = 4;
     const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -470,6 +470,9 @@
     }
 
     function healthScore(history, id) {
+        if (typeof window.SourceRanking?.healthScore === 'function') {
+            return window.SourceRanking.healthScore(history, id);
+        }
         const recent = (history[id] || []).slice(-5);
         if (!recent.length) return 0;
         const ok = recent.filter(item => item.status === 'ok');
@@ -524,12 +527,18 @@
     }
 
     function speedOf(id, benchmarkResults) {
+        if (typeof window.SourceRanking?.speedOf === 'function') {
+            return window.SourceRanking.speedOf(id, benchmarkResults);
+        }
         const results = benchmarkResults ?? readJson(BENCHMARK_STORE_KEY, {})?.results;
         const result = results?.[id];
         return result?.ok ? Number(result.kbps) || 0 : 0;
     }
 
     function autopilotScore(id, caches) {
+        if (typeof window.SourceRanking?.score === 'function') {
+            return window.SourceRanking.score(id, caches);
+        }
         const quality = window.LibreExperience?.qualityScore?.(id) || 0;
         const kbps = speedOf(id, caches?.benchmarkResults);
         const speed = kbps > 0 ? Math.min(5, Math.log2(1 + kbps / 128)) : 0;
@@ -538,6 +547,9 @@
     }
 
     function rank(ids) {
+        if (typeof window.SourceRanking?.rank === 'function') {
+            return window.SourceRanking.rank(ids);
+        }
         const caches = {
             history: readJson(HISTORY_KEY, {}),
             benchmarkResults: readJson(BENCHMARK_STORE_KEY, {})?.results || {}

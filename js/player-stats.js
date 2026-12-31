@@ -137,6 +137,7 @@
         panel.dataset.videoInteractive = 'true';
         panel.setAttribute('role', 'dialog');
         panel.setAttribute('aria-label', '统计信息');
+        panel.setAttribute('tabindex', '-1');
         panel.innerHTML = `
             <div class="player-stats-head"><strong>统计信息</strong>
                 <button type="button" class="player-stats-close" aria-label="关闭统计信息">✕</button></div>
@@ -145,6 +146,7 @@
         const rows = panel.querySelector('.player-stats-rows');
         const graphs = { speed: [], network: [], buffer: [] };
         let timer = null;
+        let previousFocus = null;
 
         const graphRow = (key, label, value, note) => `<dt>${label}</dt><dd><span class="player-stats-graph-value">${escapeHtml(value)}</span>
             <canvas class="player-stats-graph" data-graph="${key}" aria-hidden="true"></canvas>${note ? `<small>${escapeHtml(note)}</small>` : ''}</dd>`;
@@ -214,15 +216,30 @@
             render();
             timer = setTimeout(loop, 1000);
         }
+        function focusElement(element) {
+            if (!element || typeof element.focus !== 'function') return;
+            try { element.focus({ preventScroll: true }); } catch {
+                try { element.focus(); } catch { /* ignore focus errors */ }
+            }
+        }
         function show() {
             if (!panel.hidden) return;
+            const active = typeof document !== 'undefined' ? document.activeElement : null;
+            previousFocus = active && active !== panel && typeof active.focus === 'function' ? active : null;
             panel.hidden = false;
             loop();
+            focusElement(panel);
         }
-        function hide() {
+        function hide({ restoreFocus = true } = {}) {
+            const wasOpen = !panel.hidden;
             panel.hidden = true;
             clearTimeout(timer);
             timer = null;
+            const target = previousFocus;
+            previousFocus = null;
+            if (restoreFocus && wasOpen && target && target.isConnected !== false && !target.hidden && !target.closest?.('[hidden]')) {
+                focusElement(target);
+            }
         }
         // Keep clicks and taps inside the panel away from the player (pause, gestures, controls toggling).
         const stop = event => event.stopPropagation();
@@ -230,7 +247,7 @@
             stop(event);
             if (event.target.closest('.player-stats-close')) hide();
         };
-        const onKey = event => { if (event.key === 'Escape' && !panel.hidden) { event.stopPropagation(); hide(); } };
+        const onKey = event => { if (event.key === 'Escape' && !panel.hidden) { event.stopPropagation(); event.preventDefault?.(); hide(); } };
         panel.addEventListener('click', onClick);
         panel.addEventListener('dblclick', stop);
         panel.addEventListener('keydown', onKey);
@@ -238,7 +255,7 @@
             show, hide,
             toggle() { if (panel.hidden) show(); else hide(); },
             get isOpen() { return !panel.hidden; },
-            destroy() { hide(); panel.removeEventListener('click', onClick); panel.removeEventListener('dblclick', stop); panel.removeEventListener('keydown', onKey); panel.remove(); }
+            destroy() { hide({ restoreFocus: false }); panel.removeEventListener('click', onClick); panel.removeEventListener('dblclick', stop); panel.removeEventListener('keydown', onKey); panel.remove(); }
         };
     }
 

@@ -182,6 +182,28 @@
         });
     }
 
+    function unsubscribe(entry, sub, value = null) {
+        if (sub.settled) return;
+        sub.settled = true;
+        if (sub.signal && sub.onAbort) {
+            sub.signal.removeEventListener?.('abort', sub.onAbort);
+        }
+        entry.subscribers.delete(sub);
+        sub.resolve(value);
+        if (!entry.settled && entry.subscribers.size === 0) {
+            entry.cancel?.();
+        }
+    }
+
+    function pruneUnwanted(entry) {
+        for (const sub of [...entry.subscribers]) {
+            if (sub.isWanted && !sub.isWanted()) {
+                unsubscribe(entry, sub, null);
+            }
+        }
+        return entry.subscribers.size > 0;
+    }
+
     function clearQueue() {
         const prev = queueController;
         queueController = makeController();
@@ -190,15 +212,18 @@
         for (const item of dropped) {
             item.cancel?.();
         }
+        for (const entry of [...pending.values()]) {
+            entry.cancel?.();
+        }
         pending.clear();
     }
 
     // { ok: true|false|null, cover }: the cover of the playable copy stands in when Douban has no poster yet.
-    async function searchSources(request, jobSignal) {
+    async function searchSources(request, jobSignal, hasWanted) {
         let reached = 0;
         const targets = rankedSources().slice(0, MAX_SOURCES_PER_CHECK);
         for (const id of targets) {
-            if (jobSignal?.aborted || (request.isWanted && !request.isWanted())) return { ok: null, cover: '' };
+            if (jobSignal?.aborted || (hasWanted && !hasWanted())) return { ok: null, cover: '' };
             const context = window.getApiSearchContext(id);
             if (!context) continue;
             try {
@@ -236,42 +261,78 @@
         const key = cacheKey(request);
         const known = cached(key);
         if (known !== undefined) return Promise.resolve(known);
-        if (!pending.has(key)) {
+        let entry = pending.get(key);
+        if (!entry) {
             const batchSignal = queueController?.signal;
-            const jobLink = window.SourceUtils.linkSignals([batchSignal, externalSignal]);
-            let resolveEntry;
-            const entryPromise = new Promise(resolve => { resolveEntry = resolve; });
-            let settled = false;
-            const finish = value => {
-                if (settled) return;
-                settled = true;
-                jobLink.dispose();
-                if (pending.get(key) === entryPromise) pending.delete(key);
-                resolveEntry(value);
+            const entryController = makeController();
+            const jobLink = window.SourceUtils.linkSignals([batchSignal, entryController?.signal]);
+            entry = {
+                key,
+                controller: entryController,
+                jobLink,
+                subscribers: new Set(),
+                settled: false,
+                job: null,
+                cancel: null
             };
-            const job = {
-                cancel: () => finish(null),
+            const finishAll = value => {
+                if (entry.settled) return;
+                entry.settled = true;
+                entry.jobLink.dispose();
+                if (pending.get(key) === entry) pending.delete(key);
+                const idx = queue.indexOf(entry.job);
+                if (idx >= 0) queue.splice(idx, 1);
+                for (const sub of [...entry.subscribers]) {
+                    sub.settled = true;
+                    if (sub.signal && sub.onAbort) {
+                        sub.signal.removeEventListener?.('abort', sub.onAbort);
+                    }
+                    entry.subscribers.delete(sub);
+                    sub.resolve(value);
+                }
+            };
+            entry.cancel = () => {
+                if (entry.settled) return;
+                entry.controller?.abort();
+                finishAll(null);
+            };
+            entry.job = {
+                cancel: entry.cancel,
                 run: async () => {
-                    // The card asking may be gone already (tag switched / aborted): skip without searching.
-                    if (jobLink.aborted || (request.isWanted && !request.isWanted())) {
-                        finish(null);
+                    // All cards asking may be gone already (tag switched / aborted): skip without searching.
+                    if (entry.settled || entry.jobLink.aborted || !pruneUnwanted(entry)) {
+                        entry.cancel();
                         return;
                     }
-                    const { ok, cover } = await searchSources(request, jobLink.signal).catch(() => ({ ok: null, cover: '' }));
-                    if (jobLink.aborted) {
-                        finish(null);
+                    const { ok, cover } = await searchSources(request, entry.jobLink.signal, () => pruneUnwanted(entry))
+                        .catch(() => ({ ok: null, cover: '' }));
+                    if (entry.settled || entry.jobLink.aborted) {
+                        finishAll(null);
                         return;
                     }
                     if (ok !== null) remember(key, ok, cover);
-                    finish(ok);
+                    finishAll(ok);
                 }
             };
-            pending.set(key, entryPromise);
-            queue.push(job);
+            pending.set(key, entry);
+            queue.push(entry.job);
             // Start on the next tick: callers often ask before attaching the card to the page.
             setTimeout(pump, 0);
         }
-        return pending.get(key);
+        return new Promise(resolve => {
+            const sub = {
+                isWanted: typeof request.isWanted === 'function' ? request.isWanted : null,
+                signal: externalSignal,
+                settled: false,
+                onAbort: null,
+                resolve
+            };
+            entry.subscribers.add(sub);
+            if (externalSignal && typeof externalSignal.addEventListener === 'function') {
+                sub.onAbort = () => unsubscribe(entry, sub, null);
+                externalSignal.addEventListener('abort', sub.onAbort, { once: true });
+            }
+        });
     }
 
     // Cover of the playable copy found by check(), if any.
