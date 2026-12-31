@@ -5,7 +5,7 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
-import { combineSignal } from './http-utils.mjs';
+import { combineSignal, parseCsvList } from './http-utils.mjs';
 import {
   isPrivateAddress,
   isValidPublicUrl,
@@ -28,13 +28,6 @@ const DECODERS = Object.assign(Object.create(null), {
   deflate: zlib.createInflate,
   br: zlib.createBrotliDecompress
 });
-
-function parseCsvList(raw, fallback = '') {
-  return String(raw ?? fallback)
-    .split(',')
-    .map(item => item.trim().toLowerCase())
-    .filter(Boolean);
-}
 
 function getAbortError(signal) {
   if (signal?.reason instanceof Error) return signal.reason;

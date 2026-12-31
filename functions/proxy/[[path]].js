@@ -7,16 +7,14 @@ import {
     verifySessionToken
 } from '../../server-api/auth.mjs';
 import {
-    appendVaryValue,
-    buildProxyCorsHeaders,
+    applyProxyCorsHeaders,
     isHttpsWebRequest,
     readResponseTextWithLimit
 } from '../../server-api/http-utils.mjs';
 import {
     DROPPED_PROXY_HEADERS,
-    HSTS_HEADER,
-    PERMISSIONS_POLICY,
     PROXY_CONTENT_SECURITY_POLICY,
+    applyBaselineSecurityHeaders,
     buildProxyCacheControl,
     getTargetReferer,
     isActiveContentMediaType,
@@ -24,21 +22,16 @@ import {
     isNoStoreContentType,
     isNullBodyStatus,
     isUpstreamAuthStatus,
-    parseMaxAgeSeconds,
     resolveKvCacheTtl
 } from '../../server-api/proxy-headers.mjs';
 import {
     M3U8_CONTENT_TYPE,
+    M3U8_MAX_BYTES,
     M3U8_MAX_CACHE_TTL,
     M3U8_SNIFF_LIMIT,
-    findFallbackPlaylistUrl,
-    hasExtXMedia,
     inspectM3u8Prefix,
     isM3u8ContentType,
     isM3u8Payload,
-    isMasterPlaylist,
-    parseMasterVariants,
-    pickHighestBandwidthVariant,
     rewriteM3u8Playlist,
     toProxyUrl
 } from '../../server-api/hls-rewrite.mjs';
@@ -51,7 +44,6 @@ import {
 
 // --- 配置 (从 Cloudflare 环境变量读取) ---
 // CACHE_TTL (例如 86400，最小值 60)
-// MAX_RECURSION (例如 5)
 // USER_AGENTS_JSON (例如 ["UA1", "UA2"]) - JSON 字符串数组
 // DEBUG (例如 false 或 true)
 // PASSWORD / PASSWORD_HASH - 鉴权凭据（通过 HttpOnly 会话 Cookie 验证）
@@ -61,31 +53,18 @@ import {
 // 流式字节前缀嗅探替代扩展名猜测：无后缀分片及 '.m4s' / '.key' 等二进制资源直接透传不经 UTF-8 解码，无后缀 M3U8 仍触发改写。
 const FETCH_TIMEOUT_MS = 15000;
 const PROBE_MAX_BYTES = 2 * 1024 * 1024;
-const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_KV_BYTES = 2 * 1024 * 1024;
 const MIN_CACHE_TTL = 60;
 const DEFAULT_CACHE_TTL = 86400;
 const ENCODER = new TextEncoder();
 
-function applyProxySecurityHeaders(headers, request) {
-    headers.set('X-Content-Type-Options', 'nosniff');
-    headers.set('Referrer-Policy', 'no-referrer');
-    headers.set('Permissions-Policy', PERMISSIONS_POLICY);
-    headers.set('Content-Security-Policy', PROXY_CONTENT_SECURITY_POLICY);
-    if (isHttpsWebRequest(request)) {
-        headers.set('Strict-Transport-Security', HSTS_HEADER);
-    }
-}
-
-function applyProxyCorsHeaders(headers, corsOrigin, { preflight = false } = {}) {
-    const cors = buildProxyCorsHeaders(corsOrigin, { preflight });
-    for (const [key, value] of Object.entries(cors)) {
-        if (key.toLowerCase() === 'vary') {
-            headers.set('Vary', appendVaryValue(headers.get('Vary'), value));
-        } else {
-            headers.set(key, value);
-        }
-    }
+function applyProxySecurityHeaders(headers, request, { includeNoStore = false, includeCsp = true } = {}) {
+    return applyBaselineSecurityHeaders(headers, {
+        isHttps: isHttpsWebRequest(request),
+        includeNoStore,
+        frameOptions: null,
+        contentSecurityPolicy: includeCsp ? PROXY_CONTENT_SECURITY_POLICY : ''
+    });
 }
 
 function isWithinKvLimit(text) {
@@ -96,33 +75,6 @@ function isUncacheableInKv(upstreamHeaders, contentType, finalUrl = '') {
     if (isNoStoreContentType(contentType) || isLikelyApiUrl(finalUrl)) return true;
     const cacheControl = upstreamHeaders?.get?.('cache-control') || '';
     return resolveKvCacheTtl(cacheControl, { maxTtl: DEFAULT_CACHE_TTL, minTtl: MIN_CACHE_TTL }) < MIN_CACHE_TTL;
-}
-
-function pickStricterCacheControl(first, second) {
-    const a = String(first || '').trim();
-    const b = String(second || '').trim();
-    if (!a) return b;
-    if (!b) return a;
-    if (/\bno-store\b/i.test(a) || /\bno-store\b/i.test(b)) return 'no-store';
-    if (/\bno-cache\b/i.test(a) || /\bno-cache\b/i.test(b)) return 'no-cache';
-    const parts = [];
-    const maxA = parseMaxAgeSeconds(a);
-    const maxB = parseMaxAgeSeconds(b);
-    if (maxA !== null && maxB !== null) {
-        parts.push(`max-age=${Math.min(maxA, maxB)}`);
-    } else if (maxA !== null) {
-        parts.push(`max-age=${maxA}`);
-    } else if (maxB !== null) {
-        parts.push(`max-age=${maxB}`);
-    }
-    if (/\bmust-revalidate\b/i.test(a) || /\bmust-revalidate\b/i.test(b)) {
-        parts.push('must-revalidate');
-    }
-    return parts.length ? parts.join(', ') : a;
-}
-
-function isBlockedTargetUrl(urlStr) {
-    return !isValidPublicUrl(urlStr);
 }
 
 function once(fn) {
@@ -332,16 +284,11 @@ async function validateAuth(request, env) {
 
 export async function onRequestOptions(context) {
     const corsOrigin = typeof context?.env?.CORS_ORIGIN === 'string' ? context.env.CORS_ORIGIN.trim() : '';
-    const headers = new Headers({
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Permissions-Policy': PERMISSIONS_POLICY
+    const headers = applyProxySecurityHeaders(new Headers(), context?.request, {
+        includeNoStore: true,
+        includeCsp: false
     });
     applyProxyCorsHeaders(headers, corsOrigin, { preflight: true });
-    if (isHttpsWebRequest(context?.request)) {
-        headers.set('Strict-Transport-Security', HSTS_HEADER);
-    }
     return new Response(null, { status: 204, headers });
 }
 
@@ -359,25 +306,21 @@ export async function onRequest(context) {
         return onRequestOptions(context);
     }
     if (request.method !== 'GET' && !isHead) {
-        const headers = new Headers({
+        const headers = applyProxySecurityHeaders(new Headers({
             'Content-Type': 'text/plain; charset=utf-8',
-            'Cache-Control': 'no-store',
             'Allow': 'GET, HEAD, OPTIONS'
-        });
+        }), request, { includeNoStore: true });
         applyProxyCorsHeaders(headers, corsOrigin);
-        applyProxySecurityHeaders(headers, request);
         return new Response('Method Not Allowed', { status: 405, headers });
     }
 
     // 仅允许有效 HttpOnly 会话 Cookie 访问代理
     const isValidAuth = await validateAuth(request, env);
     if (!isValidAuth) {
-        const headers = new Headers({
-            'Content-Type': 'application/json',
-            'Cache-Control': 'no-store'
-        });
+        const headers = applyProxySecurityHeaders(new Headers({
+            'Content-Type': 'application/json'
+        }), request, { includeNoStore: true });
         applyProxyCorsHeaders(headers, corsOrigin);
-        applyProxySecurityHeaders(headers, request);
         return new Response(isHead ? null : JSON.stringify({
             success: false,
             error: '代理访问未授权：请先登录验证会话'
@@ -391,8 +334,6 @@ export async function onRequest(context) {
     const rawCacheTtl = parseInt(env.CACHE_TTL || String(DEFAULT_CACHE_TTL), 10);
     const CACHE_TTL = Number.isFinite(rawCacheTtl) && rawCacheTtl >= MIN_CACHE_TTL ? rawCacheTtl : DEFAULT_CACHE_TTL;
     const M3U8_CACHE_TTL = Math.min(CACHE_TTL, M3U8_MAX_CACHE_TTL);
-    const rawMaxRecursion = parseInt(env.MAX_RECURSION || '5', 10);
-    const MAX_RECURSION = Number.isFinite(rawMaxRecursion) && rawMaxRecursion >= 0 ? rawMaxRecursion : 5;
     let USER_AGENTS = [DEFAULT_WEB_USER_AGENT];
     try {
         const agentsJson = env.USER_AGENTS_JSON;
@@ -566,7 +507,7 @@ export async function onRequest(context) {
             if (isM3u8ContentType(contentType)) {
                 let content;
                 try {
-                    content = await readResponseTextWithLimit(response, MAX_TEXT_BYTES, {
+                    content = await readResponseTextWithLimit(response, M3U8_MAX_BYTES, {
                         message: '上游响应超过大小限制',
                         status: 413
                     });
@@ -626,14 +567,14 @@ export async function onRequest(context) {
                     const rawLength = response.headers.get('content-length');
                     if (rawLength !== null && String(rawLength).trim() !== '') {
                         const declaredLength = Number(rawLength);
-                        if (Number.isFinite(declaredLength) && declaredLength > MAX_TEXT_BYTES) {
+                        if (Number.isFinite(declaredLength) && declaredLength > M3U8_MAX_BYTES) {
                             if (!reachedEof) await reader.cancel('上游响应超过大小限制').catch(() => {});
                             const err = new Error('上游响应超过大小限制');
                             err.status = 413;
                             throw err;
                         }
                     }
-                    if (bufferedBytes > MAX_TEXT_BYTES) {
+                    if (bufferedBytes > M3U8_MAX_BYTES) {
                         if (!reachedEof) await reader.cancel('上游响应超过大小限制').catch(() => {});
                         const err = new Error('上游响应超过大小限制');
                         err.status = 413;
@@ -653,7 +594,7 @@ export async function onRequest(context) {
                         }
                         if (value && value.byteLength > 0) {
                             total += value.byteLength;
-                            if (total > MAX_TEXT_BYTES) {
+                            if (total > M3U8_MAX_BYTES) {
                                 await reader.cancel('上游响应超过大小限制').catch(() => {});
                                 const err = new Error('上游响应超过大小限制');
                                 err.status = 413;
@@ -685,7 +626,8 @@ export async function onRequest(context) {
         }
     }
 
-    function processMediaPlaylist(playlistUrl, content) {
+    // 与 Node server.mjs 一致：主列表与媒体列表统一走 rewriteM3u8Playlist，保留多码率 ABR 与独立音轨/字幕。
+    function rewriteProxyM3u8(playlistUrl, content) {
         return rewriteM3u8Playlist(content, playlistUrl, {
             rewriteUrl: toProxyUrl,
             onInvalidUrl: 'drop',
@@ -698,111 +640,6 @@ export async function onRequest(context) {
         });
     }
 
-    async function processM3u8Content(targetUrl, content, recursionDepth = 0, env, upstreamCacheControl = '') {
-        if (!isM3u8Payload(content)) {
-            const err = new Error('上游响应不是有效的 M3U8 播放列表');
-            err.status = 502;
-            throw err;
-        }
-        if (isMasterPlaylist(content)) {
-            logDebug(`检测到主播放列表: ${targetUrl}`);
-            return await processMasterPlaylist(targetUrl, content, recursionDepth, env, upstreamCacheControl);
-        }
-        logDebug(`检测到媒体播放列表: ${targetUrl}`);
-        return { content: processMediaPlaylist(targetUrl, content), cacheControl: upstreamCacheControl };
-    }
-
-    async function processMasterPlaylist(playlistUrl, content, recursionDepth, env, upstreamCacheControl = '') {
-        if (recursionDepth > MAX_RECURSION) {
-            const err = new Error(`处理主列表时递归层数过多 (${MAX_RECURSION})`);
-            err.status = 502;
-            throw err;
-        }
-
-        // 存在独立音轨/字幕轨道时保留主列表结构，逐行重写 URI= 与变体地址，避免丢音轨/字幕。
-        if (hasExtXMedia(content)) {
-            logDebug(`主列表含 #EXT-X-MEDIA 轨道，保留主列表并重写 URI: ${playlistUrl}`);
-            return { content: processMediaPlaylist(playlistUrl, content), cacheControl: upstreamCacheControl };
-        }
-
-        const variants = parseMasterVariants(content, playlistUrl);
-        const bestVariant = pickHighestBandwidthVariant(variants);
-        let bestVariantUrl = bestVariant?.url || '';
-        const highestBandwidth = bestVariant ? bestVariant.bandwidth : -1;
-
-        if (!bestVariantUrl) {
-            logDebug(`主列表中未找到 BANDWIDTH 或 STREAM-INF，尝试查找第一个子列表引用: ${playlistUrl}`);
-            bestVariantUrl = findFallbackPlaylistUrl(content, playlistUrl) || '';
-            if (bestVariantUrl) {
-                logDebug(`备选方案：找到第一个子列表引用: ${bestVariantUrl}`);
-            }
-        }
-
-        if (!bestVariantUrl) {
-            logDebug(`在主列表 ${playlistUrl} 中未找到任何有效的子播放列表 URL，按媒体列表处理原始内容。`);
-            return { content: processMediaPlaylist(playlistUrl, content), cacheControl: upstreamCacheControl };
-        }
-
-        const cacheKey = await kvCacheKey('m3u8_processed', bestVariantUrl);
-        const kvNamespace = !isLikelyApiUrl(bestVariantUrl) ? (env.LIBRETV_PROXY_KV || null) : null;
-
-        if (kvNamespace) {
-            try {
-                const cachedContent = await kvNamespace.get(cacheKey);
-                if (cachedContent) {
-                    logDebug(`[缓存命中] 主列表的子列表: ${bestVariantUrl}`);
-                    return { content: cachedContent, cacheControl: upstreamCacheControl };
-                }
-            } catch (kvError) {
-                logDebug(`从 KV 读取缓存失败 (${cacheKey}): ${kvError.message}`);
-            }
-        }
-
-        logDebug(`选择的子列表 (带宽: ${highestBandwidth}): ${bestVariantUrl}`);
-        const {
-            content: variantContent,
-            contentType: variantContentType,
-            responseHeaders: variantResponseHeaders,
-            isBinary: variantIsBinary,
-            streamDirectly: variantStreamed,
-            finalUrl: variantFinalUrl
-        } = await fetchContentWithType(bestVariantUrl);
-
-        if (variantIsBinary || variantStreamed || typeof variantContent !== 'string' || !isM3u8Payload(variantContent)) {
-            await variantContent?.cancel?.().catch(() => {});
-            logDebug(`获取到的子列表 ${variantFinalUrl} 不是有效的 M3U8 内容 (类型: ${variantContentType})。`);
-            const err = new Error('上游返回的子播放列表不是有效的 M3U8 内容');
-            err.status = 502;
-            throw err;
-        }
-
-        const variantCacheControl = variantResponseHeaders?.get?.('cache-control') || '';
-        const combinedCacheControl = pickStricterCacheControl(upstreamCacheControl, variantCacheControl);
-        const processedVariant = await processM3u8Content(
-            variantFinalUrl,
-            variantContent,
-            recursionDepth + 1,
-            env,
-            combinedCacheControl
-        );
-
-        const variantKvTtl = resolveKvCacheTtl(variantCacheControl, { maxTtl: M3U8_CACHE_TTL, minTtl: MIN_CACHE_TTL });
-        if (
-            kvNamespace &&
-            !isUncacheableInKv(variantResponseHeaders, variantContentType, variantFinalUrl) &&
-            variantKvTtl >= MIN_CACHE_TTL &&
-            isWithinKvLimit(processedVariant.content)
-        ) {
-            scheduleCacheWrite(
-                kvNamespace.put(cacheKey, processedVariant.content, { expirationTtl: variantKvTtl }),
-                cacheKey
-            );
-            logDebug(`已将处理后的子列表写入缓存: ${bestVariantUrl}`);
-        }
-
-        return processedVariant;
-    }
-
     try {
         const targetUrl = getTargetUrlFromPath(url.pathname);
 
@@ -811,7 +648,7 @@ export async function onRequest(context) {
             return createResponse('无效的代理请求。路径应为 /proxy/<经过编码的URL>', 400, { 'Cache-Control': 'no-store' });
         }
 
-        if (isBlockedTargetUrl(targetUrl)) {
+        if (!isValidPublicUrl(targetUrl)) {
             return createResponse('禁止访问私有或本地网络地址', 403, { 'Cache-Control': 'no-store' });
         }
 
@@ -890,8 +727,10 @@ export async function onRequest(context) {
 
                 if (!isLikelyApiUrl(cachedFinalUrl) && !isNoStoreContentType(contentType)) {
                     if (isM3u8Payload(content)) {
-                        const processedM3u8 = await processM3u8Content(cachedFinalUrl, content, 0, env, cachedCacheControl);
-                        return createM3u8Response(processedM3u8.content, processedM3u8.cacheControl, cachedFinalUrl);
+                        return createM3u8Response(rewriteProxyM3u8(cachedFinalUrl, content), cachedCacheControl, cachedFinalUrl);
+                    }
+                    if (isM3u8ContentType(contentType)) {
+                        return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
                     }
                     const cachedHeaders = new Headers(headers);
                     cachedHeaders.delete('content-encoding');
@@ -952,8 +791,7 @@ export async function onRequest(context) {
 
         if (payloadIsM3u8) {
             logDebug(`内容是 M3U8，开始处理: ${finalUrl}`);
-            const processedM3u8 = await processM3u8Content(finalUrl, content, 0, env, upstreamCacheControl);
-            return createM3u8Response(processedM3u8.content, processedM3u8.cacheControl, finalUrl);
+            return createM3u8Response(rewriteProxyM3u8(finalUrl, content), upstreamCacheControl, finalUrl);
         }
 
         logDebug(`内容不是 M3U8 (类型: ${contentType})，直接返回: ${finalUrl}`);

@@ -7,9 +7,10 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { stripUrlCredentialsAndHash } from './server-api/ssrf.mjs';
 import {
-  appendVaryValue,
+  applyProxyCorsHeaders,
   buildProxyCorsHeaders,
-  isAllowedLogoutOrigin
+  isAllowedLogoutOrigin,
+  parseCsvList
 } from './server-api/http-utils.mjs';
 import { createRateLimiter } from './server-api/rate-limit.mjs';
 import {
@@ -22,10 +23,9 @@ import {
 } from './server-api/node-fetch.mjs';
 import {
   DROPPED_PROXY_HEADERS,
-  HSTS_HEADER,
   HTML_CSP,
-  PERMISSIONS_POLICY,
   PROXY_CONTENT_SECURITY_POLICY,
+  applyBaselineSecurityHeaders,
   buildProxyCacheControl,
   getTargetReferer,
   isActiveContentMediaType,
@@ -228,13 +228,6 @@ function parseCacheMaxAgeSeconds(raw, fallbackSeconds = 86400) {
   return Math.max(0, Math.floor(amount * unitSeconds));
 }
 
-function parseCsvList(raw, fallback = '') {
-  return String(raw ?? fallback)
-    .split(',')
-    .map(item => item.trim().toLowerCase())
-    .filter(Boolean);
-}
-
 const config = {
   host: process.env.HOST || '0.0.0.0',
   port: parseNonNegativeInt(process.env.PORT, 8080),
@@ -252,9 +245,15 @@ const config = {
   trustProxy: parseTrustProxySetting(process.env.TRUST_PROXY),
   cookieSecure: parseCookieSecureSetting(process.env.COOKIE_SECURE),
   stealthMode: parseBooleanEnv(process.env.STEALTH_MODE),
+  filteredHeaders: parseCsvList(process.env.FILTERED_HEADERS, ''),
   userAgent: process.env.USER_AGENT || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
   debug: process.env.DEBUG === 'true'
 };
+
+const EFFECTIVE_DROPPED_PROXY_HEADERS = new Set([
+  ...DROPPED_PROXY_HEADERS,
+  ...config.filteredHeaders
+]);
 
 const CACHE_MAX_AGE_SECONDS = parseCacheMaxAgeSeconds(config.cacheMaxAge, 86400);
 const AUTH_BODY_LIMIT_BYTES = 4 * 1024;
@@ -286,23 +285,7 @@ const brotliCompressAsync = promisify(zlib.brotliCompress);
 const gzipAsync = promisify(zlib.gzip);
 const proxyCorsHeaders = buildProxyCorsHeaders(config.corsOrigin);
 const proxyPreflightCorsHeaders = buildProxyCorsHeaders(config.corsOrigin, { preflight: true });
-
-function withProxyCors(headers = {}) {
-  if (!config.corsOrigin) return headers;
-  const out = { ...headers };
-  for (const [key, value] of Object.entries(proxyCorsHeaders)) {
-    if (key.toLowerCase() === 'vary') {
-      const existingKey = Object.keys(out).find(k => k.toLowerCase() === 'vary');
-      const targetKey = existingKey || 'Vary';
-      out[targetKey] = appendVaryValue(out[targetKey], value);
-    } else {
-      const existingKey = Object.keys(out).find(k => k.toLowerCase() === key.toLowerCase());
-      if (existingKey && existingKey !== key) delete out[existingKey];
-      out[key] = value;
-    }
-  }
-  return out;
-}
+const proxyNoStoreHeaders = Object.freeze(applyProxyCorsHeaders({ 'Cache-Control': 'no-store' }, proxyCorsHeaders));
 
 function waitRetryBackoff(signal, minMs = RETRY_BACKOFF_MIN_MS, maxMs = RETRY_BACKOFF_MAX_MS) {
   if (signal?.aborted) {
@@ -555,13 +538,10 @@ async function hasValidSession(req) {
 }
 
 function applySecurityHeaders(req, res) {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', PERMISSIONS_POLICY);
-  if (isSecureRequest(req)) {
-    res.setHeader('Strict-Transport-Security', HSTS_HEADER);
-  }
+  applyBaselineSecurityHeaders(res, {
+    isHttps: isSecureRequest(req),
+    frameOptions: 'SAMEORIGIN'
+  });
 }
 
 function sendBody(req, res, statusCode, body, headers = {}) {
@@ -760,11 +740,10 @@ function proxyResponseHeaders(upstreamHeaders, {
   finalUrl = '',
   maxBytes = config.proxyMaxBytes
 } = {}) {
-  const extra = parseCsvList(process.env.FILTERED_HEADERS, '');
   const headers = {};
   for (const [key, value] of Object.entries(upstreamHeaders || {})) {
     const lowerKey = key.toLowerCase();
-    if (DROPPED_PROXY_HEADERS.has(lowerKey) || extra.includes(lowerKey) || value === undefined) continue;
+    if (EFFECTIVE_DROPPED_PROXY_HEADERS.has(lowerKey) || value === undefined) continue;
     headers[lowerKey] = value;
   }
 
@@ -804,9 +783,8 @@ function proxyResponseHeaders(upstreamHeaders, {
     fallback: isM3u8 ? m3u8Fallback : 'private, no-cache',
     maxAgeCap: isM3u8 ? m3u8CacheTtl : null
   });
-  headers['x-content-type-options'] = 'nosniff';
   headers['content-security-policy'] = PROXY_CONTENT_SECURITY_POLICY;
-  return withProxyCors(headers);
+  return applyProxyCorsHeaders(headers, proxyCorsHeaders);
 }
 
 function readSniffSample(chunks, limit = M3U8_SNIFF_LIMIT) {
@@ -898,7 +876,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     controller.abort();
     destroyAll();
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('上游资源鉴权失败', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 502, errorText('上游资源鉴权失败', 'Bad Gateway'), proxyNoStoreHeaders);
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -911,7 +889,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     controller.abort();
     destroyAll();
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('上游响应流中断', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 502, errorText('上游响应流中断', 'Bad Gateway'), proxyNoStoreHeaders);
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -931,7 +909,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     controller.abort();
     destroyAll();
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('不支持的内容编码', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 502, errorText('不支持的内容编码', 'Bad Gateway'), proxyNoStoreHeaders);
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -945,7 +923,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     controller.abort();
     destroyAll();
     if (!res.headersSent) {
-      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), proxyNoStoreHeaders);
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -968,7 +946,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     controller.abort();
     destroyAll();
     if (!res.headersSent) {
-      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), proxyNoStoreHeaders);
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -1041,7 +1019,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     destroyAll();
     // 首包即超限时尚未写头，确保完整返回 413 且后续上游 error 事件不会中途销毁连接
     if (!res.headersSent) {
-      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), proxyNoStoreHeaders);
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -1054,7 +1032,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     destroyAll();
     if (isDisconnected()) return;
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('上游响应不是有效的 M3U8 播放列表', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 502, errorText('上游响应不是有效的 M3U8 播放列表', 'Bad Gateway'), proxyNoStoreHeaders);
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -1067,7 +1045,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     destroyAll();
     if (isDisconnected()) return;
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('上游响应流中断', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 502, errorText('上游响应流中断', 'Bad Gateway'), proxyNoStoreHeaders);
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -1264,7 +1242,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
       }
       if (declaredM3u8ContentType) {
         if (!res.headersSent) {
-          sendText(req, res, 502, errorText('上游响应不是有效的 M3U8 播放列表', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
+          sendText(req, res, 502, errorText('上游响应不是有效的 M3U8 播放列表', 'Bad Gateway'), proxyNoStoreHeaders);
         } else if (!res.destroyed) {
           res.destroy();
         }
@@ -1344,17 +1322,42 @@ for (const dir of ALLOWED_STATIC_DIRS) {
   }
 }
 
-async function serveStaticFile(req, res, realFile, cacheControl) {
+async function resolveAllowlistedFile(candidate, validateRealPath) {
+  let realFile;
+  try {
+    realFile = await fs.promises.realpath(candidate);
+  } catch {
+    return null;
+  }
+  if (!validateRealPath(realFile)) {
+    return null;
+  }
   let stat;
   try {
-    stat = fs.statSync(realFile);
-    if (!stat.isFile()) {
+    stat = await fs.promises.stat(realFile);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) {
+    return null;
+  }
+  return { realFile, stat };
+}
+
+async function serveStaticFile(req, res, realFile, cacheControl, preloadedStat = null) {
+  if (res.writableEnded || res.destroyed) return;
+  let stat = preloadedStat;
+  if (!stat) {
+    try {
+      stat = await fs.promises.stat(realFile);
+      if (!stat.isFile()) {
+        sendNotFound(req, res);
+        return;
+      }
+    } catch {
       sendNotFound(req, res);
       return;
     }
-  } catch {
-    sendNotFound(req, res);
-    return;
   }
 
   const ext = path.extname(realFile).toLowerCase();
@@ -1498,23 +1501,15 @@ async function tryServeAllowlistedStatic(req, res, rawPathname) {
       sendNotFound(req, res);
       return true;
     }
-    let realFile;
-    try {
-      const stat = fs.statSync(candidate);
-      if (!stat.isFile()) {
-        sendNotFound(req, res);
-        return true;
-      }
-      realFile = fs.realpathSync(candidate);
-    } catch {
+    const resolved = await resolveAllowlistedFile(
+      candidate,
+      realFile => path.dirname(realFile) === ROOT_REALPATH && ALLOWED_ROOT_FILES.has(path.basename(realFile))
+    );
+    if (!resolved) {
       sendNotFound(req, res);
       return true;
     }
-    if (path.dirname(realFile) !== ROOT_REALPATH || !ALLOWED_ROOT_FILES.has(path.basename(realFile))) {
-      sendNotFound(req, res);
-      return true;
-    }
-    await serveStaticFile(req, res, realFile, stealthProtected ? 'private, no-store' : 'no-cache');
+    await serveStaticFile(req, res, resolved.realFile, stealthProtected ? 'private, no-store' : 'no-cache', resolved.stat);
     return true;
   }
 
@@ -1538,24 +1533,12 @@ async function tryServeAllowlistedStatic(req, res, rawPathname) {
       sendNotFound(req, res);
       return true;
     }
-    let realFile;
-    try {
-      const stat = fs.statSync(candidate);
-      if (!stat.isFile()) {
-        sendNotFound(req, res);
-        return true;
-      }
-      realFile = fs.realpathSync(candidate);
-    } catch {
-      sendNotFound(req, res);
-      return true;
-    }
-    if (!realFile.startsWith(realBase + path.sep)) {
-      sendNotFound(req, res);
-      return true;
-    }
-    const safeRelPath = path.relative(realBase, realFile).split(path.sep).join('/');
-    if (!safeRelPath || safeRelPath.startsWith('..') || safeRelPath.split('/').some(seg => seg.startsWith('.'))) {
+    const resolved = await resolveAllowlistedFile(candidate, realFile => {
+      if (!realFile.startsWith(realBase + path.sep)) return false;
+      const safeRelPath = path.relative(realBase, realFile).split(path.sep).join('/');
+      return Boolean(safeRelPath) && !safeRelPath.startsWith('..') && !safeRelPath.split('/').some(seg => seg.startsWith('.'));
+    });
+    if (!resolved) {
       sendNotFound(req, res);
       return true;
     }
@@ -1563,7 +1546,7 @@ async function tryServeAllowlistedStatic(req, res, rawPathname) {
     const cacheControl = stealthProtected
       ? 'private, no-store'
       : (LONG_CACHE_DIRS.has(topDir) ? `public, max-age=${CACHE_MAX_AGE_SECONDS}` : 'no-cache');
-    await serveStaticFile(req, res, realFile, cacheControl);
+    await serveStaticFile(req, res, resolved.realFile, cacheControl, resolved.stat);
     return true;
   }
 
@@ -1606,13 +1589,8 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
   }
 
   if (req.method === 'OPTIONS') {
-    const preflightHeaders = {
-      ...proxyPreflightCorsHeaders,
-      'Cache-Control': 'no-store'
-    };
-    for (const [key, value] of Object.entries(preflightHeaders)) {
-      res.setHeader(key, value);
-    }
+    res.setHeader('Cache-Control', 'no-store');
+    applyProxyCorsHeaders(res, proxyPreflightCorsHeaders);
     res.statusCode = 204;
     res.end();
     return;
@@ -1624,7 +1602,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       res,
       405,
       errorText('不支持的请求方法', 'Method Not Allowed'),
-      withProxyCors({ Allow: 'GET, HEAD, OPTIONS', 'Cache-Control': 'no-store' })
+      applyProxyCorsHeaders({ Allow: 'GET, HEAD, OPTIONS', 'Cache-Control': 'no-store' }, proxyCorsHeaders)
     );
     return;
   }
@@ -1667,7 +1645,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       sendJson(req, res, 401, {
         success: false,
         error: errorText('代理访问未授权：请先登录', 'Unauthorized')
-      }, withProxyCors({ 'Cache-Control': 'no-store' }));
+      }, proxyNoStoreHeaders);
       return;
     }
 
@@ -1678,16 +1656,16 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       sendJson(req, res, 429, {
         success: false,
         error: errorText('代理请求过于频繁，请稍后再试', 'Too Many Requests')
-      }, withProxyCors({
+      }, applyProxyCorsHeaders({
         'Cache-Control': 'no-store',
         'Retry-After': String(rateState.retryAfter)
-      }));
+      }, proxyCorsHeaders));
       return;
     }
 
     const encodedUrl = rawPathname.slice('/proxy/'.length);
     if (!encodedUrl || encodedUrl.includes('/')) {
-      sendNotFound(req, res, withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendNotFound(req, res, proxyNoStoreHeaders);
       return;
     }
 
@@ -1695,7 +1673,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
     try {
       targetUrl = decodeURIComponent(encodedUrl);
     } catch {
-      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), proxyNoStoreHeaders);
       return;
     }
 
@@ -1705,7 +1683,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
     if (probe) {
       const rangeEnd = /^bytes=0-(\d+)$/.exec(rawRange);
       if (!rangeEnd || Number(rangeEnd[1]) > PROBE_MAX_BYTES - 1) {
-        sendText(req, res, 400, errorText('无效的测速范围', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
+        sendText(req, res, 400, errorText('无效的测速范围', 'Bad Request'), proxyNoStoreHeaders);
         return;
       }
     }
@@ -1713,7 +1691,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
     const range = probe ? rawRange : clampProxyRangeHeader(rawRange, config.proxyMaxBytes);
 
     if (!isAllowedTargetUrl(targetUrl)) {
-      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), proxyNoStoreHeaders);
       return;
     }
 
@@ -1795,12 +1773,12 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       return;
     }
     if (isSsrfError(error)) {
-      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), proxyNoStoreHeaders);
       return;
     }
     console.error('代理请求错误:', error?.message || 'Unknown error');
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('代理请求失败', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
+      sendText(req, res, 502, errorText('代理请求失败', 'Bad Gateway'), proxyNoStoreHeaders);
     }
   }
 }

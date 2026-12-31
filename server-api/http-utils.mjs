@@ -89,6 +89,13 @@ export function combineSignal(timeoutOrSignal, outerSignal) {
   };
 }
 
+export function parseCsvList(raw, fallback = '') {
+  return String(raw ?? fallback)
+    .split(',')
+    .map(item => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 export function appendVaryValue(existing, token) {
   const value = String(token || '').trim();
   const raw = Array.isArray(existing) ? existing.join(', ') : String(existing || '');
@@ -127,6 +134,59 @@ export function buildProxyCorsHeaders(rawCorsOrigin = '', { preflight = false } 
     headers.Vary = 'Origin';
   }
   return headers;
+}
+
+/**
+ * 将 CORS 头合并到 Web Headers、Node ServerResponse 或普通键值对象，
+ * 自动使用 appendVaryValue 去重合并 Vary，并对普通对象返回浅拷贝避免原地污染。
+ */
+export function mergeCorsHeaders(target = {}, corsHeaders = {}) {
+  const entries = Object.entries(corsHeaders || {});
+  if (entries.length === 0) {
+    return target;
+  }
+  if (typeof target?.set === 'function' && typeof target?.get === 'function') {
+    for (const [key, value] of entries) {
+      if (key.toLowerCase() === 'vary') {
+        target.set('Vary', appendVaryValue(target.get('Vary'), value));
+      } else {
+        target.set(key, value);
+      }
+    }
+    return target;
+  }
+  if (typeof target?.setHeader === 'function') {
+    for (const [key, value] of entries) {
+      if (key.toLowerCase() === 'vary') {
+        target.setHeader('Vary', appendVaryValue(target.getHeader?.('Vary'), value));
+      } else {
+        target.setHeader(key, value);
+      }
+    }
+    return target;
+  }
+  const out = { ...(target && typeof target === 'object' ? target : {}) };
+  for (const [key, value] of entries) {
+    const lower = key.toLowerCase();
+    const existingKey = Object.keys(out).find(k => k.toLowerCase() === lower);
+    if (lower === 'vary') {
+      const targetKey = existingKey || 'Vary';
+      out[targetKey] = appendVaryValue(out[targetKey], value);
+    } else {
+      if (existingKey && existingKey !== key) {
+        delete out[existingKey];
+      }
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+export function applyProxyCorsHeaders(target = {}, rawCorsOrigin = '', { preflight = false } = {}) {
+  const cors = rawCorsOrigin && typeof rawCorsOrigin === 'object'
+    ? rawCorsOrigin
+    : buildProxyCorsHeaders(rawCorsOrigin, { preflight });
+  return mergeCorsHeaders(target, cors);
 }
 
 /**

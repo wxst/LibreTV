@@ -7,8 +7,8 @@ services:
     ports:
       - "8899:8080" # 浏览器访问 http://服务器IP:8899
     environment:
-      - PASSWORD=${PASSWORD:?Please set PASSWORD in .env} # 必填：访问密码，务必改成自己的
-      # - PASSWORD_HASH=   # 也可以只填密码的 SHA-256，不留明文；填了它可以不填 PASSWORD
+      - PASSWORD=${PASSWORD:-} # 访问密码（与 PASSWORD_HASH 二选一，务必改成自己的）
+      - PASSWORD_HASH=${PASSWORD_HASH:-} # 可选：密码的 SHA-256，不留明文；填了它可以不填 PASSWORD
       - API_KEY=${API_KEY:-}   # 可选：点播 API 的 key（至少 16 位），留空则 API 关闭
       - TRUST_PROXY=${TRUST_PROXY:-}   # 可选：反代信任范围（留空仅本机回环；宿主机 HTTPS 反代进 Docker 桥接建议设 private、172.16.0.0/12 或 1）
       - COOKIE_SECURE=${COOKIE_SECURE:-auto}   # 可选：会话 Cookie Secure 标志（auto / true / false）

@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import { handleApi } from '../server-api/api.mjs';
 import { SESSION_COOKIE_NAME, createSessionToken, resolvePasswordHash } from '../server-api/auth.mjs';
 import { searchTitles } from '../server-api/catalog.mjs';
+import { parseMasterVariants, pickHighestBandwidthVariant } from '../server-api/hls-rewrite.mjs';
 import { shouldBypassProxy } from '../server-api/node-fetch.mjs';
 import { pickVariant } from '../server-api/stream.mjs';
 import { onRequest as cfAuthOnRequest } from '../functions/api/auth/[[action]].js';
@@ -285,9 +286,9 @@ test('v1.9.0 stream.pickVariant prefers explicit resolution variants and respect
 });
 
 // ---------------------------------------------------------------------------
-// 6. functions/proxy/[[path]].js: [:,]BANDWIDTH= regex & non-M3U8 rejection (502, no KV poison)
+// 6. functions/proxy/[[path]].js: ABR master rewrite parity, [:,]BANDWIDTH= precision & non-M3U8 rejection (502, no KV poison)
 // ---------------------------------------------------------------------------
-test('v1.9.0 CF proxy matches [:,]BANDWIDTH= precisely and rejects non-M3U8 payloads without KV poisoning', async () => {
+test('v1.9.0 CF proxy preserves ABR master variants, matches [:,]BANDWIDTH= precisely, and rejects non-M3U8 payloads without KV poisoning', async () => {
   const password = 'v19-cf-proxy-password';
   const canonicalHash = await resolvePasswordHash({ password });
   const token = await createSessionToken(canonicalHash);
@@ -295,7 +296,8 @@ test('v1.9.0 CF proxy matches [:,]BANDWIDTH= precisely and rejects non-M3U8 payl
   const origFetch = globalThis.fetch;
 
   try {
-    // 6a) AVERAGE-BANDWIDTH must not fool BANDWIDTH= selection
+    // 6a) Master playlist preserves all ABR variants rewritten to /proxy/ (matching Node server.mjs),
+    //     and shared parseMasterVariants/pickHighestBandwidthVariant still ignores AVERAGE-BANDWIDTH
     const masterPlaylist = [
       '#EXTM3U',
       '#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9000000,BANDWIDTH=500000',
@@ -303,6 +305,9 @@ test('v1.9.0 CF proxy matches [:,]BANDWIDTH= precisely and rejects non-M3U8 payl
       '#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1000000,BANDWIDTH=2000000',
       'high.m3u8'
     ].join('\n');
+    const parsedVariants = parseMasterVariants(masterPlaylist, 'https://cdn.example/master.m3u8');
+    assert.equal(pickHighestBandwidthVariant(parsedVariants)?.url, 'https://cdn.example/high.m3u8');
+
     const fetchedUrls = [];
     globalThis.fetch = async url => {
       const target = String(url);
@@ -323,8 +328,18 @@ test('v1.9.0 CF proxy matches [:,]BANDWIDTH= precisely and rejects non-M3U8 payl
     });
     assert.equal(okRes.status, 200);
     const body = await okRes.text();
-    assert.match(body, /seg-high\.ts/);
-    assert.ok(fetchedUrls.includes('https://cdn.example/high.m3u8'));
+    assert.ok(body.includes('/proxy/https%3A%2F%2Fcdn.example%2Flow.m3u8'));
+    assert.ok(body.includes('/proxy/https%3A%2F%2Fcdn.example%2Fhigh.m3u8'));
+    assert.deepEqual(fetchedUrls, ['https://cdn.example/master.m3u8']);
+
+    const variantRes = await cfProxyOnRequest({
+      request: new Request(`https://tv.example/proxy/${encodeURIComponent('https://cdn.example/high.m3u8')}`, {
+        headers: { Cookie: cookieHeader }
+      }),
+      env: { PASSWORD: password }
+    });
+    assert.equal(variantRes.status, 200);
+    assert.match(await variantRes.text(), /seg-high\.ts/);
 
     // 6b) Upstream declaring M3U8 Content-Type but returning HTML returns 502 and does NOT write to KV
     const kvWrites = [];
@@ -345,7 +360,7 @@ test('v1.9.0 CF proxy matches [:,]BANDWIDTH= precisely and rejects non-M3U8 payl
     assert.equal(htmlAsM3u8.status, 502);
     assert.equal(kvWrites.length, 0, 'non-M3U8 error page must never poison KV');
 
-    // 6c) Master playlist pointing to HTML variant also returns 502 and does NOT write to KV
+    // 6c) Master playlist rewrites variant URL; fetching a fake-M3U8 HTML variant returns 502 without KV poisoning
     globalThis.fetch = async url => {
       if (String(url).endsWith('/m2.m3u8')) {
         return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nsub.m3u8\n', {
@@ -353,10 +368,21 @@ test('v1.9.0 CF proxy matches [:,]BANDWIDTH= precisely and rejects non-M3U8 payl
           headers: { 'Content-Type': 'application/vnd.apple.mpegurl' }
         });
       }
-      return new Response('<html>403</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      return new Response('<html>403</html>', { status: 200, headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
     };
-    const badSub = await cfProxyOnRequest({
+    const master2 = await cfProxyOnRequest({
       request: new Request(`https://tv.example/proxy/${encodeURIComponent('https://cdn.example/m2.m3u8')}`, {
+        headers: { Cookie: cookieHeader }
+      }),
+      env: { PASSWORD: password, LIBRETV_PROXY_KV: mockKv },
+      waitUntil: p => pending.push(p)
+    });
+    assert.equal(master2.status, 200);
+    assert.ok((await master2.text()).includes('/proxy/https%3A%2F%2Fcdn.example%2Fsub.m3u8'));
+    kvWrites.length = 0;
+
+    const badSub = await cfProxyOnRequest({
+      request: new Request(`https://tv.example/proxy/${encodeURIComponent('https://cdn.example/sub.m3u8')}`, {
         headers: { Cookie: cookieHeader }
       }),
       env: { PASSWORD: password, LIBRETV_PROXY_KV: mockKv },
@@ -364,6 +390,7 @@ test('v1.9.0 CF proxy matches [:,]BANDWIDTH= precisely and rejects non-M3U8 payl
     });
     await Promise.all(pending);
     assert.equal(badSub.status, 502);
+    assert.equal(kvWrites.length, 0, 'HTML variant claiming M3U8 must not poison KV');
   } finally {
     globalThis.fetch = origFetch;
   }
