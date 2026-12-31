@@ -299,6 +299,21 @@ async function syncStealthStatusFromSession() {
 // 页面加载完成后，等待鉴权完成再请求版本信息（避免未登录或隐身模式下外发 GitHub 请求）
 function initVersionCheck() {
     if (isStealthModeEnabled()) return;
+    if (typeof window !== 'undefined' && typeof window.whenAuthReady === 'function') {
+        window.whenAuthReady(state => {
+            if (isStealthModeEnabled()) return;
+            if (!state?.waited) {
+                if (!shouldSkipRemoteVersionCheck()) addVersionInfoToFooter();
+                return;
+            }
+            void (async () => {
+                const stealthState = await syncStealthStatusFromSession();
+                if (stealthState !== false || isStealthModeEnabled()) return;
+                addVersionInfoToFooter();
+            })();
+        });
+        return;
+    }
     const start = async () => {
         if (typeof window !== 'undefined' && typeof window.waitForPasswordReady === 'function') {
             await window.waitForPasswordReady();

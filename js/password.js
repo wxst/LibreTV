@@ -43,6 +43,38 @@ function isAuthReady() {
     return isAuthReadyForApp();
 }
 
+function whenAuthReady(callback) {
+    if (typeof callback !== 'function') return;
+    let called = false;
+    let waited = false;
+    const invoke = () => {
+        if (called) return;
+        called = true;
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('passwordVerified', onVerified);
+            document.removeEventListener('authReady', onAuthReady);
+        }
+        callback({ waited });
+    };
+    const onVerified = () => invoke();
+    const onAuthReady = event => {
+        if (event?.detail?.allowed) invoke();
+    };
+    const check = async () => {
+        await waitForPasswordReady();
+        if (isAuthReadyForApp()) {
+            invoke();
+            return;
+        }
+        waited = true;
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('passwordVerified', onVerified);
+            document.addEventListener('authReady', onAuthReady);
+        }
+    };
+    void check();
+}
+
 function emitAuthReady() {
     const allowed = isAuthReadyForApp();
     lastAuthState = {
@@ -1030,6 +1062,7 @@ window.showSettingsPasswordModal = showSettingsPasswordModal;
 window.hidePasswordModal = hidePasswordModal;
 window.handlePasswordSubmit = handlePasswordSubmit;
 window.initPasswordProtection = initPasswordProtection;
+window.whenAuthReady = whenAuthReady;
 
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('storage', syncSettingsPasswordFromStorage);
