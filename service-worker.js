@@ -134,7 +134,7 @@ async function cacheFirst(request) {
 
   try {
     const response = await fetch(request);
-    if (response && response.ok && response.type === 'basic') {
+    if (response && response.ok && response.type === 'basic' && !response.redirected) {
       cache.put(request, response.clone()).catch(() => {});
     }
     return response;
