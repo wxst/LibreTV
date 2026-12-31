@@ -72,15 +72,32 @@
 
     function isMainHeaderKeyCandidate(key, dominantDir, adDir, baseUrl) {
         if (!key || key.method === 'NONE' || !key.uri) return false;
-        if (/^data:/i.test(key.uri.trim())) return true;
+        const rawUri = unwrapProxy(key.uri);
+        const rawBase = baseUrl ? unwrapProxy(baseUrl) : undefined;
+        let resolved;
         try {
-            const keyLoc = locate(key.uri, baseUrl);
-            if (keyLoc.dir === dominantDir) return true;
-            if (adDir && keyLoc.dir === adDir) return false;
-            return new URL(keyLoc.dir).origin === new URL(dominantDir).origin;
+            resolved = new URL(rawUri, rawBase || undefined);
         } catch {
-            return false;
+            // Non-URL or opaque DRM key URIs cannot be attributed to an ad origin; keep as fallback.
+            return true;
         }
+        if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+            return true;
+        }
+        const slash = resolved.pathname.lastIndexOf('/');
+        const keyDir = resolved.origin + resolved.pathname.slice(0, slash + 1);
+        if (keyDir === dominantDir) return true;
+        if (adDir) {
+            if (keyDir === adDir) return false;
+            try {
+                const adOrigin = new URL(adDir).origin;
+                const dominantOrigin = new URL(dominantDir).origin;
+                if (resolved.origin === adOrigin && adOrigin !== dominantOrigin) {
+                    return false;
+                }
+            } catch {}
+        }
+        return true;
     }
 
     function parse(text) {

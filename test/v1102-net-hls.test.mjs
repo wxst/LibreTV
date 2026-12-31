@@ -308,7 +308,85 @@ test('v1.10.2 P1 #1: hls-ad-filter drops ad-private #EXT-X-KEY (METHOD=NONE / ad
   assert.equal(res3.removedSegments, 4);
   assert.doesNotMatch(res3.content, /#EXT-X-KEY:/, 'ad key must never leak onto unencrypted main content');
 
-  // 4) Zero-dependency check: js/hls-ad-filter.js has no import/require
+  // 4) Pre-roll header keys across split key/m3u8/ts CDNs, FairPlay skd://, ad-origin pre-roll drop, and non-identity KEYFORMAT
+  const tsSeg = i => `https://ts.cdn.example/ep01/${segName(i)}`;
+  const preAd = i => `https://ads.example.net/spot/pre${i}.ts`;
+
+  // 4a) Dedicated key subdomain (key.cdn.example vs ts.cdn.example) preserved across pre-roll removal
+  const crossSubdomainKey = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:6',
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    '#EXT-X-KEY:METHOD=AES-128,URI="https://key.cdn.example/ep01/enc.key"',
+    ...makeSegs(3, preAd, 4),
+    '#EXT-X-DISCONTINUITY',
+    ...makeSegs(30, tsSeg),
+    '#EXT-X-ENDLIST'
+  ].join('\n');
+  const crossSubRes = filter.filterPlaylist(crossSubdomainKey, 'https://ts.cdn.example/ep01/index.m3u8');
+  assert.equal(crossSubRes.removedSegments, 3);
+  assert.match(crossSubRes.content, /#EXT-X-MEDIA-SEQUENCE:3\n/);
+  assert.match(crossSubRes.content, /#EXT-X-KEY:METHOD=AES-128,URI="https:\/\/key\.cdn\.example\/ep01\/enc\.key"/);
+  const crossSubParsed = parseRfc8216EffectiveKeys(crossSubRes.content);
+  assert.equal(crossSubParsed.segments[0].keyUri, 'https://key.cdn.example/ep01/enc.key');
+  assert.equal(crossSubParsed.segments[0].ivHex, '0x00000000000000000000000000000003');
+
+  // 4b) Split m3u8 CDN & ts CDN: relative URI="enc.key" resolved against m3u8.cdn.example preserved
+  const splitCdnKey = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:6',
+    '#EXT-X-KEY:METHOD=AES-128,URI="enc.key"',
+    ...makeSegs(3, preAd, 4),
+    '#EXT-X-DISCONTINUITY',
+    ...makeSegs(30, tsSeg),
+    '#EXT-X-ENDLIST'
+  ].join('\n');
+  const splitCdnRes = filter.filterPlaylist(splitCdnKey, 'https://m3u8.cdn.example/ep01/index.m3u8');
+  assert.equal(splitCdnRes.removedSegments, 3);
+  assert.match(splitCdnRes.content, /#EXT-X-KEY:METHOD=AES-128,URI="enc\.key"/);
+
+  // 4c) FairPlay skd:// header key preserved across pre-roll, and non-identity KEYFORMAT (FairPlay/Widevine) never gets IV= injected on mid-roll shifts
+  const fairplayKeyLine = '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://asset-123",KEYFORMAT="com.apple.streamingkeydelivery",KEYFORMATVERSIONS="1"';
+  const widevineKeyLine = '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,AAAA",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"';
+  const drmPlaylist = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:6',
+    '#EXT-X-TARGETDURATION:6',
+    fairplayKeyLine,
+    widevineKeyLine,
+    ...makeSegs(3, preAd, 4),
+    '#EXT-X-DISCONTINUITY',
+    ...makeSegs(20, tsSeg),
+    '#EXT-X-DISCONTINUITY',
+    ...makeSegs(3, ad, 3),
+    '#EXT-X-DISCONTINUITY',
+    ...makeSegs(20, i => tsSeg(20 + i)),
+    '#EXT-X-ENDLIST'
+  ].join('\n');
+  const drmRes = filter.filterPlaylist(drmPlaylist, 'https://ts.cdn.example/ep01/index.m3u8');
+  assert.equal(drmRes.removedSegments, 6);
+  assert.ok(drmRes.content.includes(fairplayKeyLine), 'FairPlay skd:// key must be preserved');
+  assert.ok(drmRes.content.includes(widevineKeyLine), 'Widevine non-identity key must be preserved');
+  assert.doesNotMatch(drmRes.content, /,IV=0x/, 'non-identity DRM KEYFORMAT must never get IV= injected');
+
+  // 4d) Pre-roll ad-origin key (same origin as foreign ad, different dir) is still dropped
+  const adOriginPreKey = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:6',
+    '#EXT-X-KEY:METHOD=AES-128,URI="https://ads.example.net/keys/pre-ad.key"',
+    ...makeSegs(3, preAd, 4),
+    '#EXT-X-DISCONTINUITY',
+    ...makeSegs(30, tsSeg),
+    '#EXT-X-ENDLIST'
+  ].join('\n');
+  const adOriginPreRes = filter.filterPlaylist(adOriginPreKey, 'https://ts.cdn.example/ep01/index.m3u8');
+  assert.equal(adOriginPreRes.removedSegments, 3);
+  assert.doesNotMatch(adOriginPreRes.content, /pre-ad\.key/, 'pre-roll key from ad origin must still be dropped');
+
+  // 5) Zero-dependency check: js/hls-ad-filter.js has no import/require
   const src = await readProjectFile('js/hls-ad-filter.js');
   assert.doesNotMatch(src, /\b(?:import|require)\s*\(/);
   assert.doesNotMatch(src, /^\s*import\s+/m);
@@ -425,8 +503,16 @@ test('v1.10.2 Perf C#1: node-fetch and server.mjs /proxy/ reuse Keep-Alive socke
     }
     if (pathname === '/gz.txt') {
       const gz = zlib.gzipSync(Buffer.from('compressed-proxy-ok', 'utf8'));
-      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'gzip', 'Content-Length': String(gz.length), Connection: 'keep-alive' });
-      res.end(gz);
+      res.writeHead(200, {
+        'Content-Type': 'text/plain',
+        'Content-Encoding': 'gzip',
+        'Content-Length': String(gz.length),
+        ETag: '"gz-etag"',
+        'Content-MD5': 'rL0Y20zC+Fzt72VPzMSk2A==',
+        'Accept-Ranges': 'bytes',
+        Connection: 'keep-alive'
+      });
+      res.end(req.method === 'HEAD' ? undefined : gz);
       return;
     }
     res.writeHead(404);
@@ -451,11 +537,27 @@ test('v1.10.2 Perf C#1: node-fetch and server.mjs /proxy/ reuse Keep-Alive socke
   assert.equal(r3.body, 'compressed-proxy-ok');
   const r4 = await rawHttpRequest({ port, method: 'HEAD', path: `/proxy/${encodeURIComponent('http://cdn.ka.test/seg.ts')}`, headers: { Cookie: cookie } });
   assert.equal(r4.status, 200);
-  const r5 = await rawHttpRequest({ port, path: `/proxy/${encodeURIComponent('http://cdn.ka.test/seg.ts')}`, headers: { Cookie: cookie } });
+  // HEAD + Content-Encoding: gzip must NOT pipe 0-byte body into zlib (no Z_BUF_ERROR), strips compressed validators, and reuses Keep-Alive socket!
+  const r5 = await rawHttpRequest({ port, method: 'HEAD', path: `/proxy/${encodeURIComponent('http://cdn.ka.test/gz.txt')}`, headers: { Cookie: cookie } });
   assert.equal(r5.status, 200);
+  assert.equal(r5.body, '');
+  assert.equal(r5.headers['content-encoding'], undefined);
+  assert.equal(r5.headers.etag, undefined);
+  assert.equal(r5.headers['content-md5'], undefined);
+  assert.equal(r5.headers['accept-ranges'], undefined);
+  const r6 = await rawHttpRequest({ port, path: `/proxy/${encodeURIComponent('http://cdn.ka.test/seg.ts')}`, headers: { Cookie: cookie } });
+  assert.equal(r6.status, 200);
 
-  assert.equal(srvUpstreamReqs, 5);
-  assert.equal(srvUpstreamConns, 1, 'server.mjs /proxy/ must reuse 1 upstream Keep-Alive TCP connection across all 5 requests');
+  assert.equal(srvUpstreamReqs, 6);
+  assert.equal(srvUpstreamConns, 1, 'server.mjs /proxy/ must reuse 1 upstream Keep-Alive TCP connection across GET, M3U8, gzip, HEAD, and HEAD+gzip');
+
+  // Verify neither server.mjs nor node-fetch.mjs relies on response.complete to skip draining/releasing sockets
+  const [serverSrc, nodeFetchSrc] = await Promise.all([
+    readProjectFile('server.mjs'),
+    readProjectFile('server-api/node-fetch.mjs')
+  ]);
+  assert.doesNotMatch(serverSrc, /upstreamRes\.readableEnded\s*\|\|\s*upstreamRes\.complete/);
+  assert.doesNotMatch(nodeFetchSrc, /response\.readableEnded\s*\|\|\s*response\.complete/);
 });
 
 test('v1.10.2 Perf C#1: one-shot CONNECT TunnelHttpsAgent still cleans up socket after normal completion', async t => {

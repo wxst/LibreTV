@@ -823,8 +823,9 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     return;
   }
 
+  const isHead = req.method === 'HEAD';
   const chain = buildDecoderChain(
-    upstreamRes,
+    isHead ? null : upstreamRes,
     upstreamRes.headers?.['content-encoding']
   );
   const { stream: activeStream, codings, unsupported } = chain;
@@ -1019,7 +1020,9 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
   for (const decoder of decoders) {
     decoder.on('error', handleStreamError);
   }
-  activeStream.on('error', handleStreamError);
+  if (activeStream && activeStream !== upstreamRes) {
+    activeStream.on('error', handleStreamError);
+  }
 
   res.on('error', () => {
     if (finished) return;
@@ -1028,15 +1031,17 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     destroyAll();
   });
 
-  if (req.method === 'HEAD') {
+  if (isHead) {
     finished = true;
     writeResponseHeaders();
     res.end();
-    if (upstreamEnded || upstreamRes.readableEnded || upstreamRes.complete) {
+    if (upstreamEnded || upstreamRes.readableEnded) {
       finishNormal();
     } else {
       upstreamRes.once('end', finishNormal);
       upstreamRes.once('error', destroyAll);
+      upstreamRes.once('aborted', destroyAll);
+      upstreamRes.once('close', destroyAll);
       upstreamRes.resume();
     }
     return;
@@ -1137,7 +1142,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     }
     finished = true;
     const completeUpstream = () => {
-      if (activeStream === upstreamRes || upstreamEnded || upstreamRes.readableEnded || upstreamRes.complete) {
+      if (activeStream === upstreamRes || upstreamEnded || upstreamRes.readableEnded) {
         finishNormal();
       } else {
         destroyAll();

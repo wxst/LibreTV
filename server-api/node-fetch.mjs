@@ -186,6 +186,9 @@ export function buildDecoderChain(response, encodingHeader) {
       return { stream: response, decoders: [], codings, unsupported: coding };
     }
   }
+  if (!response) {
+    return { stream: null, decoders: [], codings, unsupported: null };
+  }
   const decoders = [];
   let stream = response;
   for (const coding of reversed) {
@@ -649,7 +652,7 @@ function readUpstreamBufferBody({ response, destroyTransport, releaseTransport, 
       settled = true;
       signal?.removeEventListener('abort', onAbort);
       // 正常完整读完响应体时释放传输而非销毁 socket，让直连 socket 正常归还 http(s).globalAgent Keep-Alive 池
-      if (stream === response || responseEnded || response.readableEnded || response.complete) {
+      if (stream === response || responseEnded || response.readableEnded) {
         if (typeof releaseTransport === 'function') releaseTransport();
       } else {
         destroyAll();
