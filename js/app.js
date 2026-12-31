@@ -1927,9 +1927,9 @@ function createMovieSourceSession(id, title, sourceCode) {
             item.source_code === key && isSameMovieSource(item, normalizedTitle, year));
         const vodId = key === sourceCode ? id : (match?.vod_id || '');
         const isStillSearching = activeSearchPendingSources.has(key);
-        const isCompletedMissing = hasActiveSearchSnapshot
+        const isCompletedMissing = fromSearchResults && (hasActiveSearchSnapshot
             ? (activeSearchCompletedSources.has(key) && !isStillSearching)
-            : fromSearchResults;
+            : true);
         return {
             sourceCode: key,
             name: movieSourceName(key),

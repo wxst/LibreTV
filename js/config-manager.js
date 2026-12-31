@@ -138,13 +138,13 @@ const CONFIG_SHAPES = {
             isFiniteNumber(at) && at >= 0)
 };
 
-const MAX_DOUBAN_TAG_LENGTH = 24;
+const CONFIG_MAX_DOUBAN_TAG_LENGTH = 24;
 
 function sanitizeTagString(value) {
     return String(value ?? '')
         .replace(/[\u0000-\u001f\u007f]/g, '')
         .trim()
-        .slice(0, MAX_DOUBAN_TAG_LENGTH);
+        .slice(0, CONFIG_MAX_DOUBAN_TAG_LENGTH);
 }
 
 function sanitizeTagList(value) {

@@ -205,7 +205,7 @@ test('v1.10.4 P2 #20: drawers toggle inert on open/close, init inert on DOMConte
   const indexHtml = await read('index.html');
   const uiJs = await read('js/ui.js');
 
-  assert.match(indexHtml, /<meta name="theme-color" content="#0f1622">/, 'theme-color must remain unchanged for integration step');
+  assert.match(indexHtml, /<meta name="theme-color" content="#07070d">/);
   assert.match(indexHtml, /id="historyPanel"[^>]*aria-hidden="true"\s+inert>/);
   assert.doesNotMatch(indexHtml, /id="historyPanel"[^>]*transition-transform/);
   assert.doesNotMatch(indexHtml, /id="historyPanel"[^>]*duration-300/);

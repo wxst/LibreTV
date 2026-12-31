@@ -36,7 +36,7 @@ test('v1.10.4 UX C#6: player.html loads lightweight source-ranking.js matching s
 
   assert.match(playerHtml, /<script src="js\/source-ranking\.js" defer><\/script>/);
   assert.doesNotMatch(playerHtml, /js\/source-health\.js/);
-  assert.match(playerHtml, /<meta name="theme-color" content="#0f1622">/);
+  assert.match(playerHtml, /<meta name="theme-color" content="#07070d">/);
   assert.ok(Buffer.byteLength(rankingSrc, 'utf8') < 4096, 'source-ranking.js should stay lightweight (< 4 KB)');
   assert.ok(Buffer.byteLength(rankingSrc, 'utf8') * 10 < Buffer.byteLength(healthSrc, 'utf8'));
 

@@ -109,8 +109,7 @@ test('v1.10.4 manifest/cast theme color and about footer align with index.html',
   assert.equal(manifest.background_color, '#07070d');
   assert.match(castHtml, /<meta name="theme-color" content="#07070d">/);
 
-  // about.html theme-color stays #0f1622 until integration updates libretv-defaults.test.mjs:271
-  assert.match(aboutHtml, /<meta name="theme-color" content="#0f1622">/);
+  assert.match(aboutHtml, /<meta name="theme-color" content="#07070d">/);
   const footer = aboutHtml.slice(aboutHtml.indexOf('<footer'), aboutHtml.indexOf('</footer>'));
   assert.match(footer, /class="footer py-8"/);
   assert.match(footer, /class="lt-brand-mark"/);
@@ -428,4 +427,102 @@ test('v1.10.4 index-page, onboarding, ios-install, and version-check reuse windo
   vm.runInContext(onboardingJs, onboardingSandbox);
   docTarget.dispatchEvent({ type: 'DOMContentLoaded' });
   assert.equal(onboardingAuthCalls, 1);
+});
+
+test('v1.10.4 HTML pages load all local js/ scripts in order with zero lexical redeclaration conflicts', async () => {
+  const pages = ['index.html', 'player.html', 'diagnostics.html', 'watch.html', 'cast.html', 'about.html'];
+  const makeClassList = () => ({ add() {}, remove() {}, toggle() {}, contains: () => false });
+  const makeEl = () => ({
+    style: {},
+    classList: makeClassList(),
+    setAttribute() {},
+    getAttribute: () => null,
+    appendChild() {},
+    addEventListener() {},
+    removeEventListener() {}
+  });
+
+  for (const page of pages) {
+    const html = await read(page);
+    const scripts = [...html.matchAll(/<script[^>]+src=["']([^"']+)["'][^>]*>/gi)]
+      .map(match => match[1].split('?')[0])
+      .filter(src => src.startsWith('js/'));
+    assert.ok(scripts.length > 0, `expected local scripts in ${page}`);
+
+    const storage = { getItem: () => null, setItem() {}, removeItem() {}, key: () => null, length: 0 };
+    const ctx = {
+      console: { log() {}, warn() {}, error() {} },
+      navigator: { userAgent: '', serviceWorker: { register: async () => ({}), addEventListener() {} } },
+      location: {
+        href: `https://tv.example/${page}`,
+        pathname: `/${page}`,
+        search: '',
+        hash: '',
+        origin: 'https://tv.example',
+        host: 'tv.example',
+        hostname: 'tv.example',
+        protocol: 'https:',
+        replace() {},
+        assign() {},
+        reload() {}
+      },
+      document: {
+        readyState: 'loading',
+        cookie: '',
+        head: makeEl(),
+        body: makeEl(),
+        documentElement: makeEl(),
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getElementById: () => null,
+        createElement: makeEl
+      },
+      localStorage: storage,
+      sessionStorage: storage,
+      history: { state: null, replaceState() {}, pushState() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      IntersectionObserver: class { observe() {} disconnect() {} },
+      Artplayer: Object.assign(function Artplayer() {}, { RECONNECT_TIME_MAX: 5 }),
+      Hls: function Hls() {},
+      URL,
+      URLSearchParams,
+      TextEncoder,
+      TextDecoder,
+      AbortController,
+      AbortSignal,
+      Headers,
+      Request,
+      Response,
+      fetch: async () => new Response('{}'),
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      requestAnimationFrame: () => 0,
+      cancelAnimationFrame() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+      customElements: { define() {}, get() {} },
+      crypto: globalThis.crypto,
+      performance: { now: () => 0 }
+    };
+    ctx.window = ctx;
+    ctx.self = ctx;
+    ctx.globalThis = ctx;
+    vm.createContext(ctx);
+
+    for (const scriptPath of scripts) {
+      const code = await read(scriptPath);
+      try {
+        new vm.Script(code, { filename: scriptPath }).runInContext(ctx);
+      } catch (error) {
+        assert.fail(`${page} failed while loading ${scriptPath}: ${error.name}: ${error.message}`);
+      }
+    }
+  }
 });

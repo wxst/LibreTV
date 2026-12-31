@@ -268,7 +268,7 @@ test('pages expose PWA metadata and register the service worker', async () => {
   for (const pagePath of pages) {
     const html = await readProjectFile(pagePath);
     assert.match(html, /<link rel="manifest" href="manifest\.json">/);
-    assert.match(html, /<meta name="theme-color" content="#0f1622">/);
+    assert.match(html, /<meta name="theme-color" content="#07070d">/);
     assert.match(html, /<meta name="mobile-web-app-capable" content="yes">/);
     assert.match(html, /<meta name="apple-mobile-web-app-capable" content="yes">/);
     assert.match(html, /<script src="js\/pwa-register\.js"(?:\s+defer)?><\/script>/);
