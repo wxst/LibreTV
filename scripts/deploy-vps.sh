@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Deploy or upgrade LibreTV on a remote Linux VPS behind Nginx (zero-dependency Node server).
-# Usage: scripts/deploy-vps.sh <ssh-target> [port]
+# Usage: [REPO_URL=...] [BRANCH=...] scripts/deploy-vps.sh <ssh-target> [port]
 set -euo pipefail
 
 target="${1:-}"
 port="${2:-8080}"
+repo_url="${REPO_URL:-https://github.com/wxst/LibreTV.git}"
+branch="${BRANCH:-main}"
 
 if [ -z "$target" ]; then
   sed -n '2,3s/^# \{0,1\}//p' "$0" >&2
@@ -22,10 +24,22 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
   exit 1
 fi
 
-ssh "$target" "if [ \"\$(id -u)\" = 0 ]; then bash -s -- $port; else sudo -n bash -s -- $port; fi" <<'REMOTE_EOF'
+if [ -z "$repo_url" ] || [[ "$repo_url" =~ [[:space:]] ]]; then
+  echo "ERROR: invalid REPO_URL: $repo_url" >&2
+  exit 1
+fi
+if [ -z "$branch" ] || [[ "$branch" =~ [[:space:]] ]] || [[ "$branch" == -* ]]; then
+  echo "ERROR: invalid BRANCH: $branch" >&2
+  exit 1
+fi
+
+remote_args="$(printf '%q %q %q' "$port" "$repo_url" "$branch")"
+ssh "$target" "if [ \"\$(id -u)\" = 0 ]; then bash -s -- $remote_args; else sudo -n bash -s -- $remote_args; fi" <<'REMOTE_EOF'
 set -euo pipefail
 
 PORT="$1"
+REPO_URL="${2:-https://github.com/wxst/LibreTV.git}"
+BRANCH="${3:-main}"
 APP_DIR="/opt/LibreTV"
 APP_USER="libretv"
 APP_GROUP="libretv"
@@ -34,7 +48,6 @@ SERVICE_FILE="/etc/systemd/system/libretv.service"
 UPDATE_BIN="/usr/local/bin/libretv-update.sh"
 UPDATE_SERVICE="/etc/systemd/system/libretv-update.service"
 UPDATE_TIMER="/etc/systemd/system/libretv-update.timer"
-REPO_URL="https://github.com/wxst/LibreTV.git"
 
 NODE_BIN="$(command -v node || true)"
 if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
@@ -192,11 +205,11 @@ NODE_EOF
 preserved_keys="$(cat "$tmp_keys")"
 rm -f "$tmp_keys"
 
-chown root:"$APP_GROUP" "$tmp_env"
+chown root:root "$tmp_env"
 chmod 0600 "$tmp_env"
 mv "$tmp_env" "$ENV_FILE"
 trap - EXIT
-echo "Configured $ENV_FILE (0600 root:$APP_GROUP; preserved: ${preserved_keys:-none})"
+echo "Configured $ENV_FILE (0600 root:root; preserved: ${preserved_keys:-none})"
 
 # Ensure safe.directory is configured system-wide for /opt/LibreTV so root/libretv runs work cleanly.
 if ! git config --system --get-all safe.directory 2>/dev/null | grep -Fxq "$APP_DIR"; then
@@ -204,12 +217,12 @@ if ! git config --system --get-all safe.directory 2>/dev/null | grep -Fxq "$APP_
 fi
 
 if [ -d "$APP_DIR/.git" ]; then
-  git -c safe.directory="$APP_DIR" -C "$APP_DIR" fetch --quiet origin
-  git -c safe.directory="$APP_DIR" -C "$APP_DIR" checkout -q main
-  git -c safe.directory="$APP_DIR" -C "$APP_DIR" pull --ff-only origin main
+  git -c safe.directory="$APP_DIR" -C "$APP_DIR" fetch --quiet origin "$BRANCH"
+  git -c safe.directory="$APP_DIR" -C "$APP_DIR" checkout -q "$BRANCH"
+  git -c safe.directory="$APP_DIR" -C "$APP_DIR" pull --ff-only origin "$BRANCH"
 else
   mkdir -p "$(dirname "$APP_DIR")"
-  git clone --branch main --single-branch "$REPO_URL" "$APP_DIR"
+  git clone --branch "$BRANCH" --single-branch "$REPO_URL" "$APP_DIR"
 fi
 
 # Zero-dependency server.mjs: remove obsolete node_modules if present.

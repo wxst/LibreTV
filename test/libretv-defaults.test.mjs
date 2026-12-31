@@ -1321,26 +1321,30 @@ test('maintenance roadmap completion adds smoke checks and incremental modules',
   assert.match(smoke, /manifest\.json/);
 });
 
-test('release metadata is bumped for this update', async () => {
+test('release metadata is consistent across all release files', async () => {
   const packageJson = JSON.parse(await readProjectFile('package.json'));
   const lockJson = JSON.parse(await readProjectFile('package-lock.json'));
   const config = await readProjectFile('js/config.js');
   const serviceWorker = await readProjectFile('service-worker.js');
   const versionTxt = (await readProjectFile('VERSION.txt')).trim();
-
   const changelog = await readProjectFile('CHANGELOG.md');
 
-  assert.equal(packageJson.version, '1.9.8');
+  const version = packageJson.version;
+  assert.match(version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/);
+  assert.match(versionTxt, /^\d{12}$/);
   assert.equal(packageJson.engines?.node, '>=20');
-  assert.equal(lockJson.version, '1.9.8');
-  assert.equal(lockJson.packages[''].version, '1.9.8');
-  assert.match(config, /version:\s*'1\.9\.8'/);
-  assert.match(serviceWorker, /const APP_VERSION = '202612311725'/);
-  assert.equal(versionTxt, '202612311725');
+  assert.equal(lockJson.version, version);
+  assert.equal(lockJson.packages[''].version, version);
+  const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  assert.match(config, new RegExp(`version:\\s*'${escapedVersion}'`));
+  assert.match(serviceWorker, new RegExp(`const APP_VERSION = '${versionTxt}'`));
   assert.match(serviceWorker, /'\/js\/player-recommendations\.js'/);
   assert.match(serviceWorker, /'\/js\/mobile-fullscreen\.js'/);
   assert.match(serviceWorker, /'\/css\/theme\.css'/);
   assert.match(serviceWorker, /'\/js\/source-speed\.js'/);
+  const topHeading = changelog.match(/^##\s+(\S+)\s+-\s+(\d{4}-\d{2}-\d{2})\s*$/m);
+  assert.ok(topHeading, 'CHANGELOG.md should contain a "## <version> - YYYY-MM-DD" heading');
+  assert.equal(topHeading[1], version);
   assert.match(changelog, /## 1\.9\.8 - 2026-12-31[\s\S]*?controllerchange/);
   assert.match(changelog, /## 1\.9\.7 - 2026-12-31[\s\S]*?switchEpisodeSource/);
   assert.match(changelog, /## 1\.9\.6 - 2026-12-31[\s\S]*?\.art-state/);

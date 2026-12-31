@@ -13,7 +13,11 @@
     "dev": "node --watch server.mjs",
     "start": "node server.mjs",
     "test": "node --test",
+    "version:bump": "node scripts/bump-version.mjs",
+    "version:check": "node scripts/bump-version.mjs --check",
     "smoke:browser": "node scripts/smoke-browser.mjs",
+    "smoke:experience": "node scripts/smoke-experience.mjs",
+    "smoke:quick-play": "node scripts/smoke-quick-play.mjs",
     "evaluate:sources": "node scripts/evaluate-sources.mjs",
     "build:css": "tailwindcss -c tailwind.config.cjs -i css/tailwind.src.css -o css/tailwind.css --minify"
   },
