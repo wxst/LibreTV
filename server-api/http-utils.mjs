@@ -10,6 +10,140 @@ function createTimeoutError() {
   return Object.assign(new Error('TimeoutError'), { name: 'TimeoutError' });
 }
 
+export function createAbortError(signal) {
+  if (signal?.reason !== undefined) return signal.reason;
+  if (typeof DOMException === 'function') {
+    return new DOMException('Aborted', 'AbortError');
+  }
+  return Object.assign(new Error('Aborted'), { name: 'AbortError' });
+}
+
+export function cleanText(value) {
+  return String(value || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;|&#160;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function buildQueryPath(path, params) {
+  return `/api/v1${path}?${new URLSearchParams(
+    Object.entries(params).filter(([, value]) => value !== null && value !== undefined && value !== '')
+  )}`;
+}
+
+/**
+ * 共享引用计数 in-flight 请求合并器（零 node:* 依赖，按 scope / fetcher 实例隔离）。
+ * - 同一 scope + key 并发请求共用一次底层执行与共享 AbortController；
+ * - 单个等待者取消只释放自身计数，不影响其他并发调用方；
+ * - 所有等待者全部取消后自动中止共享 AbortController 并清理条目；
+ * - 若传入的 signal 在进入前已中止，立即拒绝且不触发底层 factory。
+ */
+export function createInFlightCoalescer() {
+  const DEFAULT_SCOPE = {};
+  let root = new WeakMap();
+
+  const normalizeScopeKey = part =>
+    ((typeof part === 'object' && part !== null) || typeof part === 'function') ? part : DEFAULT_SCOPE;
+
+  const getMap = scope => {
+    if (Array.isArray(scope) && scope.length > 0) {
+      let node = root;
+      for (let i = 0; i < scope.length; i++) {
+        const key = normalizeScopeKey(scope[i]);
+        const isLast = i === scope.length - 1;
+        let next = node.get(key);
+        if (!next) {
+          next = isLast ? new Map() : new WeakMap();
+          node.set(key, next);
+        }
+        node = next;
+      }
+      return node;
+    }
+    const key = normalizeScopeKey(scope);
+    let map = root.get(key);
+    if (!map) {
+      map = new Map();
+      root.set(key, map);
+    }
+    return map;
+  };
+
+  return {
+    run(scope, key, factory, signal) {
+      if (signal?.aborted) {
+        return Promise.reject(createAbortError(signal));
+      }
+      const inFlight = getMap(scope);
+      let entry = inFlight.get(key);
+      if (!entry) {
+        const controller = new AbortController();
+        entry = { controller, waiters: 0, settled: false, promise: null };
+        let rawPromise;
+        try {
+          rawPromise = Promise.resolve(factory(controller.signal));
+        } catch (err) {
+          rawPromise = Promise.reject(err);
+        }
+        entry.promise = rawPromise.finally(() => {
+          entry.settled = true;
+          if (inFlight.get(key) === entry) inFlight.delete(key);
+        });
+        // 若所有等待者提前取消，仍需吞掉共享 Promise 随后可能触发的 rejection，避免 unhandledRejection
+        entry.promise.catch(() => {});
+        inFlight.set(key, entry);
+      }
+
+      entry.waiters++;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        entry.waiters--;
+        if (entry.waiters <= 0 && !entry.settled) {
+          entry.controller.abort();
+          if (inFlight.get(key) === entry) inFlight.delete(key);
+        }
+      };
+
+      if (!signal) {
+        return entry.promise.finally(release);
+      }
+      if (signal.aborted) {
+        release();
+        return Promise.reject(createAbortError(signal));
+      }
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          release();
+          reject(createAbortError(signal));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        entry.promise.then(
+          value => {
+            signal.removeEventListener('abort', onAbort);
+            release();
+            resolve(value);
+          },
+          err => {
+            signal.removeEventListener('abort', onAbort);
+            release();
+            reject(err);
+          }
+        );
+      });
+    },
+    clear() {
+      root = new WeakMap();
+    }
+  };
+}
+
 /**
  * 组合超时与外部 AbortSignal，或组合两个 AbortSignal。
  * - `combineSignal(timeoutMs, outerSignal)`: 使用可显式取消的定时器（收头后可调用 clearHeaderTimeout 撤除收头超时，不误杀长连接流）。
