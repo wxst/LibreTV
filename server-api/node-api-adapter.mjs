@@ -74,6 +74,7 @@ export function createNodeApiV1Handler({
   apiKey = '',
   getApiKey,
   fetchText,
+  fetchBinary,
   corsOrigin = '',
   maxConcurrent = 64,
   stealthMode = false,
@@ -179,6 +180,7 @@ export function createNodeApiV1Handler({
       const response = await handleApi(webRequest, {
         apiKey: configuredApiKey,
         fetchText,
+        fetchBinary,
         signal: controller.signal,
         stealthMode
       });

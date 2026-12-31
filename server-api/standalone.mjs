@@ -11,7 +11,7 @@ import {
   createNodeApiV1Handler,
   sendNodeResponse
 } from './node-api-adapter.mjs';
-import { fetchText } from './node-fetch.mjs';
+import { fetchBinary, fetchText } from './node-fetch.mjs';
 import { applyBaselineSecurityHeaders } from './proxy-headers.mjs';
 import { SITES } from './shared.mjs';
 
@@ -56,6 +56,7 @@ function isStandaloneHttpsRequest(req, trustProxyMode) {
 export function createServer({
   apiKey,
   fetcher = fetchText,
+  binaryFetcher = fetchBinary,
   maxConcurrent = MAX_CONCURRENT_REQUESTS,
   corsOrigin = process.env.CORS_ORIGIN ?? '',
   trustProxy = process.env.TRUST_PROXY ?? 'auto'
@@ -64,6 +65,7 @@ export function createServer({
   const handleApiV1 = createNodeApiV1Handler({
     apiKey,
     fetchText: fetcher,
+    fetchBinary: binaryFetcher,
     maxConcurrent,
     corsOrigin
   });

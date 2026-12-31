@@ -2,6 +2,13 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.0 - 2026-12-31
+
+### 新增与优化
+
+- **点播 API 海报服务 `/api/v1/poster` 与全接口 `poster_path`**：新增零 `node:*` 依赖的 `server-api/poster.mjs`（24 MiB LRU 缓存）与 Node/Web 统一 SSRF 防护二进制抓取（`fetchBinary` / `fetchWebBinary`，逐跳重定向与内网校验）；`search`、`detail`、`play`、`409 choices`、`browse` 统一返回 `poster_path`（无图返回 `null`）；`/api/v1/poster` 仅接收 `id` 或 `douban_id` 及可选 `width=160..600`（豆瓣自动切换 `s_ratio_poster` / `m_ratio_poster`），严格校验 JPEG/PNG/WebP 真实文件头、2 MiB 上限与 6 秒超时，资源站图片失败时按片名与年份严格匹配豆瓣海报兜底，取不到返回 `404 poster_unavailable`（`200` 响应缓存 `private, max-age=3600`）。
+- **点播 API `/api/v1/browse` 增强**：新增零 `node:*` 依赖的 `server-api/douban.mjs`（8 MiB JSON LRU + 并发请求去重）；支持 `min_rating`/`max_rating`（0–10 可带小数，向豆瓣传整数 `score_range` 后服务端精确过滤并自动翻页补齐 `limit`）、逗号分隔多 `genre`（AND）与 `exclude_genre`、`kind` 新增 `动漫` 与 `纪录片`、`family=1`（过滤恐怖/惊悚/情色/犯罪/同性及已知成人向动画与作品）、`playable=1`（限并发与预算校验片源，超时返回已确认部分并标明 `partial: true`）；每条新增返回 `douban_id`、`kind`、`rating_count`、`genres`、`directors`、`actors`、`intro`（仅取条目自身简介首句）、`poster_path`；同步更新 `/api/v1/guide`、`/api/v1/openapi.json`、`README.md` 与 `test/v110-poster-browse.test.mjs`。
+
 ## 1.9.9 - 2026-12-31
 
 ### 修复与优化

@@ -2,6 +2,16 @@
 // 由各平台传入 fetchText(url, { timeout, accept, referer, signal }) => { body, url }。
 import { DoubanFilter, SearchFilter, SITES } from './shared.mjs';
 import * as catalog from './catalog.mjs';
+import {
+  BROWSE_KINDS,
+  BROWSE_SORTS,
+  browseDouban,
+  getAllowedGenresForKind,
+  getAllowedRegionsForKind,
+  isValidDoubanId,
+  splitCommaList
+} from './douban.mjs';
+import { loadPoster } from './poster.mjs';
 import { combineSignal } from './http-utils.mjs';
 import { loadPlaylist } from './stream.mjs';
 import { guide, openapi } from './docs.mjs';
@@ -9,7 +19,7 @@ import { guide, openapi } from './docs.mjs';
 const MIN_KEY_LENGTH = 16;
 const MAX_EXCLUDE_LENGTH = 400;
 const KINDS = ['电影', '剧集', '动漫', '综艺', '纪录片', '短剧'];
-const SORTS = { mixed: 'T', hot: 'U', new: 'R', score: 'S' };
+const SORTS = BROWSE_SORTS;
 // 出现在网址里的这些参数一律当作「把 key 写进了网址」
 const KEY_PARAMS = /^(?:x[-_]?)?(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|secret|password|bearer)$/i;
 
@@ -70,14 +80,29 @@ export const ROUTES = {
     params: { id: { ...id, required: true }, index: { type: 'integer', min: 1, max: 10000, default: 1, description: '分集序号' }, max_height: maxHeight },
     run: playlist
   },
+  '/poster': {
+    id: 'getPoster',
+    summary: '取得海报图片（由服务端代理取图并校验格式、大小和内网限制；仅接收片目 id 或 douban_id）',
+    params: {
+      id: { ...id, description: `${id.description}。与 douban_id 二选一` },
+      douban_id: { maxLength: 12, description: '豆瓣条目数字编号（4 到 12 位），来自 browse / charts 等接口。与 id 二选一' },
+      width: { type: 'integer', min: 160, max: 600, description: '期望宽度（像素，160 到 600）。豆瓣图会自动挑选接近尺寸' }
+    },
+    run: poster
+  },
   '/browse': {
     id: 'browseVideos',
-    summary: '热门与分类推荐（豆瓣数据）。用户没有指定片名时使用，如「放个高分喜剧片」。结果不保证有片源，选定后用 play 按片名和年份播放',
+    summary: '热门与分类推荐（豆瓣数据）。支持评分区间、多类型、排除类型、家庭友好与仅返回有片源条目',
     params: {
-      kind: { enum: ['电影', '电视剧', '综艺'], default: '电影', description: '类别' },
-      genre: { maxLength: 10, description: `类型。电影：${DoubanFilter.GENRES.movie.join('、')}。电视剧：${DoubanFilter.GENRES.tv.join('、')}。综艺：真人秀、脱口秀、音乐、歌舞` },
-      region: { maxLength: 10, description: `地区。电影：${DoubanFilter.REGIONS.movie.join('、')}。电视剧和综艺：${DoubanFilter.REGIONS.tv.join('、')}` },
+      kind: { enum: [...BROWSE_KINDS], default: '电影', description: '类别' },
+      genre: { maxLength: 60, description: '类型，支持逗号分隔多个（最多 5 个，需同时满足）。可用值见 /api/v1/filters' },
+      exclude_genre: { maxLength: 60, description: '排除类型，逗号分隔（最多 10 个）' },
+      region: { maxLength: 10, description: '地区。可用值见 /api/v1/filters' },
       year: { maxLength: 10, description: '最近 7 年内的年份，或 2020年代、2010年代、2000年代、90年代、80年代、70年代、60年代、更早' },
+      min_rating: { type: 'number', min: 0, max: 10, description: '最低豆瓣评分（0 到 10，可带小数，如 8.5）' },
+      max_rating: { type: 'number', min: 0, max: 10, description: '最高豆瓣评分（0 到 10，可带小数，如 9.5）' },
+      family: { enum: ['0', '1'], default: '0', description: '设为 1 时过滤恐怖、惊悚、情色、犯罪、同性等及已知成人向动画/作品' },
+      playable: { enum: ['0', '1'], default: '0', description: '设为 1 时仅返回当前资源站确实搜得到的条目；超时则返回已确认结果并标明 partial: true' },
       sort: { enum: Object.keys(SORTS), default: 'mixed', description: 'mixed 综合，hot 近期热度，new 最新上映，score 高分优先' },
       limit: { type: 'integer', min: 1, max: 24, default: 10, description: '每页几部' },
       page: { type: 'integer', min: 1, max: 20, default: 1, description: '第几页' }
@@ -112,6 +137,9 @@ function readParams(route, query, apiKey = '') {
     } else if (spec.type === 'integer') {
       if (!/^\d{1,6}$/.test(raw) || Number(raw) < spec.min || Number(raw) > spec.max) fail(`应为 ${spec.min} 到 ${spec.max} 的整数`);
       values[name] = Number(raw);
+    } else if (spec.type === 'number') {
+      if (!/^\d+(?:\.\d{1,2})?$/.test(raw) || Number(raw) < spec.min || Number(raw) > spec.max) fail(`应为 ${spec.min} 到 ${spec.max} 的数字`);
+      values[name] = Number(raw);
     } else {
       if (spec.enum && !spec.enum.includes(raw)) fail(`只能是：${spec.enum.join('、')}`);
       if (spec.maxLength && raw.length > spec.maxLength) fail(`最长 ${spec.maxLength} 个字`);
@@ -119,6 +147,7 @@ function readParams(route, query, apiKey = '') {
     }
   }
   if (values.id && !catalog.parseId(values.id)) throw new ApiError(400, 'invalid_id', '片目编号无效', id.description);
+  if (values.douban_id && !isValidDoubanId(values.douban_id)) throw new ApiError(400, 'invalid_parameter', '参数 douban_id 应为 4 到 12 位数字');
   if (values.exclude) {
     const invalid = values.exclude.split(',').map(value => value.trim()).filter(Boolean).find(value => !catalog.parseId(value));
     if (invalid) throw new ApiError(400, 'invalid_parameter', '参数 exclude 包含无效片目编号', route.params.exclude.description);
@@ -440,6 +469,7 @@ function playback({ item, episodes, at, stream, verified }, params, excluded) {
   const nextExclude = buildNextExclude(excluded, itemId);
   return {
     id: itemId, title: info.title, year: info.year, kind: info.kind, source: SITES[item.source].name,
+    poster_path: info.poster_path,
     episode: { ...episode(at), total: episodes.length },
     next: link(at + 1), previous: link(at - 1),
     stream: {
@@ -469,50 +499,55 @@ async function playlist(params, { fetchText, signal }) {
   return new Response(result.content, { headers: { 'content-type': 'application/vnd.apple.mpegurl', 'x-ads-removed-seconds': String(result.adSeconds) } });
 }
 
+const doubanUpstream = error => new ApiError(502, 'upstream_unavailable', '豆瓣推荐服务暂时没有响应', '稍后重试一次；豆瓣故障不影响 search、detail 和 play', { detail: String(error?.message || '').slice(0, 120) });
+
+async function poster(params, { fetchText, fetchBinary, signal }) {
+  if (Boolean(params.id) === Boolean(params.douban_id)) {
+    throw new ApiError(400, 'invalid_parameter', 'id 和 douban_id 要给且只能给一个', ROUTES['/poster'].params.douban_id.description);
+  }
+  const response = await loadPoster(params, { fetchText, fetchBinary, signal });
+  if (!response) {
+    throw new ApiError(404, 'poster_unavailable', '暂时取不到这张海报', '可以不显示海报或使用客户端默认占位样式');
+  }
+  return response;
+}
+
 async function browse(params, { fetchText, signal }) {
-  const doubanKind = params.kind === '电影' ? 'movie' : 'tv';
-  const filter = { ...DoubanFilter.defaultFilter(doubanKind), genre: params.genre || '', region: params.region || '', year: params.year || '', sort: SORTS[params.sort] };
-  if (doubanKind === 'tv') filter.format = params.kind;
-  for (const row of DoubanFilter.rows(doubanKind, filter)) {
-    if (!row.options.some(option => option.value === filter[row.key])) {
-      throw new ApiError(400, 'invalid_parameter', `${params.kind}的 ${row.key} 不支持「${filter[row.key]}」`, `可选：${row.options.map(option => option.value).filter(Boolean).join('、')}`);
+  if (params.min_rating !== null && params.max_rating !== null && params.min_rating > params.max_rating) {
+    throw new ApiError(400, 'invalid_parameter', 'min_rating 不能大于 max_rating');
+  }
+  const allowedGenres = getAllowedGenresForKind(params.kind);
+  const genres = splitCommaList(params.genre, 6);
+  if (genres.length > 5) {
+    throw new ApiError(400, 'invalid_parameter', 'genre 最多同时指定 5 个');
+  }
+  for (const value of genres) {
+    if (!allowedGenres.includes(value)) {
+      throw new ApiError(400, 'invalid_parameter', `${params.kind}的 genre 不支持「${value}」`, `可选：${allowedGenres.join('、')}`);
     }
   }
-  const start = (params.page - 1) * params.limit;
-  const plain = !filter.genre && !filter.region && !filter.year && params.sort === 'mixed';
-  const url = plain
-    ? DoubanFilter.buildTagUrl(doubanKind, params.kind === '综艺' ? '综艺' : '热门', start, params.limit)
-    : DoubanFilter.buildRecommendUrl(doubanKind, filter, start, params.limit);
-  let data;
+  const excludeGenres = splitCommaList(params.exclude_genre, 11);
+  if (excludeGenres.length > 10) {
+    throw new ApiError(400, 'invalid_parameter', 'exclude_genre 最多指定 10 个');
+  }
+  if (params.region) {
+    const allowedRegions = getAllowedRegionsForKind(params.kind);
+    if (!allowedRegions.includes(params.region)) {
+      throw new ApiError(400, 'invalid_parameter', `${params.kind}的 region 不支持「${params.region}」`, `可选：${allowedRegions.join('、')}`);
+    }
+  }
+  if (params.year) {
+    const allowedYears = DoubanFilter.yearOptions();
+    if (!allowedYears.includes(params.year)) {
+      throw new ApiError(400, 'invalid_parameter', `${params.kind}的 year 不支持「${params.year}」`, `可选：${allowedYears.join('、')}`);
+    }
+  }
   try {
-    const res = await fetchText(url, {
-      timeout: 8000,
-      accept: 'application/json',
-      referer: 'https://movie.douban.com/',
-      ...(signal ? { signal } : {})
-    });
-    data = DoubanFilter.mapRecommend(JSON.parse(res.body));
-  } catch (error) { throw upstream(error); }
-  return {
-    kind: params.kind,
-    page: params.page,
-    has_more: data.received > 0 && start + data.received < data.total,
-    results: data.subjects.map(item => {
-      const metaParts = String(item.meta || '').split(' · ').map(part => part.trim()).filter(Boolean);
-      const metaHasYear = /^\d{4}$/.test(metaParts[0] || '');
-      const parsedYear = item.year || (metaHasYear ? metaParts[0] : null);
-      const parsedRegion = (metaHasYear ? metaParts[1] : metaParts[0]) || null;
-      const playTitle = String(item.title || '').trim();
-      const clampedTitle = playTitle && playTitle.length <= 60 ? playTitle : null;
-      return {
-        title: item.title,
-        year: parsedYear,
-        region: parsedRegion,
-        rating: Number(item.rate) || null,
-        play_path: clampedTitle ? queryPath('/play', { title: clampedTitle, year: validApiYear(parsedYear) }) : null
-      };
-    })
-  };
+    return await browseDouban(params, { fetchText, signal });
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw doubanUpstream(error);
+  }
 }
 
 async function digest(value) {
@@ -542,7 +577,7 @@ async function authorize(request, url, apiKey, stealthMode = false) {
   }
 }
 
-export async function handleApi(request, { apiKey = '', fetchText, signal, stealthMode = false } = {}) {
+export async function handleApi(request, { apiKey = '', fetchText, fetchBinary, signal, stealthMode = false } = {}) {
   const reqSignal = signal ?? request.signal;
   const trimmedKey = String(apiKey).trim();
   if (stealthMode && trimmedKey.length < MIN_KEY_LENGTH) {
@@ -564,7 +599,7 @@ export async function handleApi(request, { apiKey = '', fetchText, signal, steal
     }
     const path = url.pathname.replace(/^\/api\/v1(?=\/|$)/, '').replace(/\/+$/, '') || '/';
     if (!Object.hasOwn(ROUTES, path)) throw new ApiError(404, 'unknown_endpoint', '没有这个接口', '接口清单见 /api/v1，用法见 /api/v1/guide');
-    const result = await ROUTES[path].run(readParams(ROUTES[path], url.searchParams, trimmedKey), { fetchText, signal: reqSignal });
+    const result = await ROUTES[path].run(readParams(ROUTES[path], url.searchParams, trimmedKey), { fetchText, fetchBinary, signal: reqSignal });
     response = result instanceof Response ? result : Response.json(result);
   } catch (error) {
     if (!(error instanceof ApiError) && !reqSignal?.aborted) console.error('点播 API 出错:', error);
@@ -573,7 +608,9 @@ export async function handleApi(request, { apiKey = '', fetchText, signal, steal
     if (known.status === 405) response.headers.set('allow', 'GET');
     if (known.status === 401) response.headers.set('www-authenticate', 'Bearer');
   }
-  response.headers.set('cache-control', 'no-store');
+  if (!response.headers.has('cache-control')) {
+    response.headers.set('cache-control', 'no-store');
+  }
   response.headers.set('x-content-type-options', 'nosniff');
   return response;
 }

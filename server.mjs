@@ -15,6 +15,7 @@ import {
 import { createRateLimiter } from './server-api/rate-limit.mjs';
 import {
   buildDecoderChain,
+  fetchBinary as nodeFetchBinary,
   fetchText as nodeFetchText,
   fetchUpstreamWithRedirects,
   isAbortError,
@@ -1786,6 +1787,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
 const handleApiV1Route = createNodeApiV1Handler({
   getApiKey: () => process.env.API_KEY || '',
   fetchText,
+  fetchBinary: nodeFetchBinary,
   corsOrigin: config.corsOrigin,
   maxConcurrent: config.apiV1MaxConcurrent,
   stealthMode: config.stealthMode,
