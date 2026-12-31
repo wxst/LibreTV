@@ -34,6 +34,7 @@ import {
 const NODE_ONLY_SERVER_API_FILES = new Set([
   'node-fetch.mjs',
   'node-api-adapter.mjs',
+  'node-net-utils.mjs',
   'standalone.mjs'
 ]);
 

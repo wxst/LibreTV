@@ -1,6 +1,6 @@
 // 找片：查资源站、合并同一部片、解析分集。
 import { SITES, SearchFilter } from './shared.mjs';
-import { buildByteLimitedCache } from './http-utils.mjs';
+import { buildByteLimitedCache, cleanText, createAbortError, createInFlightCoalescer } from './http-utils.mjs';
 
 // 与网页默认勾选的资源站一致（js/config.js 的 DEFAULT_SELECTED_APIS，有测试保证同步）
 export const DEFAULT_SOURCES = ['ysgc', 'ffzy', 'bfzy', 'jszy', 'wujin'];
@@ -42,9 +42,7 @@ export const normalizeTitle = value => String(value || '').normalize('NFKC').toL
   .replace(/第\s*(\d+)\s*([季部])/g, (all, n, unit) => CN[Number(n)] ? `第${CN[Number(n)]}${unit}` : `第${n}${unit}`)
   .replace(/[\s:·\-—_,，.。!！?？、'"“”‘’《》()\[\]【】]+/g, '');
 
-const text = value => String(value || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;|&#160;/g, ' ')
-  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
-const people = value => text(value).split(/[,，/、|]+/).map(name => name.trim()).filter(Boolean);
+const people = value => cleanText(value).split(/[,，/、|]+/).map(name => name.trim()).filter(Boolean);
 
 export function parseId(id) {
   const match = /^([a-z0-9]+):([\w-]{1,40})$/i.exec(String(id || ''));
@@ -105,11 +103,11 @@ const notFeature = item => /解说|预告|花絮/.test(item.type_name || '');
 
 const cache = buildByteLimitedCache({ maxEntries: CACHE_LIMIT, maxBytes: CACHE_MAX_BYTES, ttlMs: CACHE_TTL });
 const posterMetaCache = buildByteLimitedCache({ maxEntries: 500, maxBytes: 1024 * 1024, ttlMs: 30 * 60 * 1000 });
-let inFlightByFetcher = new WeakMap();
+const inFlightSource = createInFlightCoalescer();
 export const clearCache = () => {
   cache.clear();
   posterMetaCache.clear();
-  inFlightByFetcher = new WeakMap();
+  inFlightSource.clear();
 };
 
 export function posterUrlOf(item) {
@@ -126,63 +124,24 @@ export function posterUrlOf(item) {
 export function rememberItemPosters(id, meta) {
   if (!id || !meta) return;
   const key = String(id);
-  const bytes = JSON.stringify(meta).length * 2 + key.length;
-  posterMetaCache.set(key, meta, bytes);
+  const existing = posterMetaCache.get(key);
+  const incomingUrls = Array.isArray(meta.urls) ? meta.urls.filter(Boolean) : [];
+  const existingUrls = Array.isArray(existing?.urls) ? existing.urls.filter(Boolean) : [];
+  // 合并保留先前多源聚合缓存的备选海报 URL，防止 /detail 或 /play 调用 summarize([item]) 覆写丢失备选图床
+  const merged = {
+    urls: [...new Set([...incomingUrls, ...existingUrls])],
+    title: meta.title || existing?.title || '',
+    year: meta.year ?? existing?.year ?? null,
+    kind: meta.kind || existing?.kind || null
+  };
+  const bytes = JSON.stringify(merged).length * 2 + key.length;
+  posterMetaCache.set(key, merged, bytes);
 }
 
 export function getItemPosters(id) {
   const key = String(id || '').trim();
   if (!key) return null;
   return posterMetaCache.get(key);
-}
-
-function getInFlightMap(fetchText) {
-  let map = inFlightByFetcher.get(fetchText);
-  if (!map) {
-    map = new Map();
-    inFlightByFetcher.set(fetchText, map);
-  }
-  return map;
-}
-
-function awaitWithSignal(entry, url, inFlight, signal) {
-  entry.waiters++;
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    entry.waiters--;
-    if (entry.waiters <= 0 && !entry.settled) {
-      entry.controller.abort();
-      if (inFlight.get(url) === entry) inFlight.delete(url);
-    }
-  };
-  if (!signal) {
-    return entry.promise.finally(release);
-  }
-  if (signal.aborted) {
-    release();
-    return Promise.reject(signal.reason || new DOMException('Aborted', 'AbortError'));
-  }
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      release();
-      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    entry.promise.then(
-      value => {
-        signal.removeEventListener('abort', onAbort);
-        release();
-        resolve(value);
-      },
-      err => {
-        signal.removeEventListener('abort', onAbort);
-        release();
-        reject(err);
-      }
-    );
-  });
 }
 
 async function fetchSourceList(url, source, fetchText, signal, { writeCache = true } = {}) {
@@ -199,6 +158,9 @@ async function fetchSourceList(url, source, fetchText, signal, { writeCache = tr
 }
 
 export async function querySource(source, params, fetchText, signal, { bypassCache = false, writeCache = !bypassCache } = {}) {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
   const url = `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ...params })}`;
   if (bypassCache) {
     return fetchSourceList(url, source, fetchText, signal, { writeCache });
@@ -209,20 +171,12 @@ export async function querySource(source, params, fetchText, signal, { bypassCac
     return fetchSourceList(url, source, fetchText, signal, { writeCache: false });
   }
 
-  const inFlight = getInFlightMap(fetchText);
-  let entry = inFlight.get(url);
-  if (!entry) {
-    const controller = new AbortController();
-    entry = { controller, waiters: 0, settled: false, promise: null };
-    entry.promise = fetchSourceList(url, source, fetchText, controller.signal, { writeCache: true }).finally(() => {
-      entry.settled = true;
-      if (inFlight.get(url) === entry) inFlight.delete(url);
-    });
-    // 若所有等待者提前取消，仍需吞掉共享 Promise 随后可能触发的 rejection，避免 Node 报 unhandledRejection
-    entry.promise.catch(() => {});
-    inFlight.set(url, entry);
-  }
-  return awaitWithSignal(entry, url, inFlight, signal);
+  return inFlightSource.run(
+    fetchText,
+    url,
+    reqSignal => fetchSourceList(url, source, fetchText, reqSignal, { writeCache: true }),
+    signal
+  );
 }
 
 // 哪些资源站能连上，取决于服务器在哪里。按实测耗时从快到慢排，
@@ -280,8 +234,27 @@ export async function getItem(id, fetchText, signal) {
 // 去掉「第X季」再搜：资源站的写法是「庆余年第二季」还是「庆余年 第二季」不一定
 const searchTerm = title => String(title).normalize('NFKC').replace(/\s*第\s*[\d零一二三四五六七八九十]+\s*[季部].*$/, '').trim() || String(title).trim();
 
-async function queryAll(codes, title, fetchText, outerSignal) {
+async function queryAll(codes, title, fetchText, outerSignal, options = {}) {
   const wanted = normalizeTitle(title);
+  const resolvedGraceMs = typeof options?.graceMs === 'number' && Number.isFinite(options.graceMs) && options.graceMs >= 0
+    ? options.graceMs
+    : GRACE;
+  const matchesEarlyHit = item => {
+    if (episodesOf(item).length === 0) return false;
+    const entryNorm = normalizeTitle(item.vod_name);
+    const nameOk = entryNorm === wanted
+      || (resolvedGraceMs === 0 && (
+        entryNorm === `${wanted}第一季`
+        || String(item.vod_sub || '').split(/[,，/]/).some(sub => normalizeTitle(sub) === wanted)
+      ));
+    if (!nameOk) return false;
+    if (resolvedGraceMs === 0 && options?.year) {
+      const entryYear = Number(SearchFilter.yearOf(item));
+      const slack = options.yearSlack || 0;
+      if (entryYear && Math.abs(entryYear - options.year) > slack) return false;
+    }
+    return true;
+  };
   const controller = new AbortController();
   const onOuterAbort = () => controller.abort(outerSignal.reason);
   if (outerSignal) {
@@ -293,15 +266,23 @@ async function queryAll(codes, title, fetchText, outerSignal) {
   let finish;
   const early = new Promise(resolve => { finish = resolve; });
   let timer = null;
+  let finished = false;
   const jobs = codes.map(async source => {
     try {
       const list = (await querySource(source, { wd: searchTerm(title) }, fetchText, controller.signal)).filter(item => !notFeature(item));
       if (!controller.signal.aborted) items.push(...list);
-      if (!timer && !controller.signal.aborted && list.some(item => episodesOf(item).length > 0 && normalizeTitle(item.vod_name) === wanted)) {
-        timer = setTimeout(() => {
+      if (!finished && !timer && !controller.signal.aborted && list.some(matchesEarlyHit)) {
+        if (resolvedGraceMs === 0) {
+          finished = true;
           controller.abort();
           finish();
-        }, GRACE);
+        } else {
+          timer = setTimeout(() => {
+            finished = true;
+            controller.abort();
+            finish();
+          }, resolvedGraceMs);
+        }
       }
     } catch {
       if (!controller.signal.aborted) failed++;
@@ -355,14 +336,14 @@ export async function searchTitles(title, fetchText, signal, options = {}) {
   );
   const buildGroups = items => SearchFilter.apply(groupItems(items, snapshot), title).map(entry => entry.group);
 
-  const firstRes = await queryAll(snapshot.first, title, fetchText, signal);
+  const firstRes = await queryAll(snapshot.first, title, fetchText, signal, options);
   const firstFound = relevantPlayable(firstRes.items);
   let groups = buildGroups(firstFound);
 
   const hasUsable = groups.length > 0 && matchesSearchCriteria(groups, options);
   if (!hasUsable && !signal?.aborted) {
     const more = snapshot.then.length > 0
-      ? await queryAll(snapshot.then, title, fetchText, signal)
+      ? await queryAll(snapshot.then, title, fetchText, signal, options)
       : { items: [], failed: 0 };
     const combined = [...firstFound, ...relevantPlayable(more.items)];
     groups = buildGroups(combined);
@@ -407,7 +388,7 @@ export function summarize(group) {
   const longest = group.reduce((best, item) => episodesOf(item).length > episodesOf(best).length ? item : best, first);
   const rating = Math.max(0, ...group.map(SearchFilter.ratingOf));
   const firstId = idOf(first);
-  const title = text(first.vod_name);
+  const title = cleanText(first.vod_name);
   const year = SearchFilter.yearOf(first) || null;
   const kind = SearchFilter.kindOf(first);
   const urls = [...new Set(group.map(posterUrlOf).filter(Boolean))];
@@ -420,7 +401,7 @@ export function summarize(group) {
     region: group.map(SearchFilter.regionOf).find(Boolean) || null,
     rating: rating || null,
     episode_count: episodesOf(longest).length,
-    status: text(longest.vod_remarks) || null,
+    status: cleanText(longest.vod_remarks) || null,
     poster_path: urls.length ? `/api/v1/poster?id=${encodeURIComponent(firstId)}` : null,
     source_ids: group.map(idOf)
   };
@@ -428,7 +409,7 @@ export function summarize(group) {
 
 export function describeItem(item) {
   const { source_ids, ...base } = summarize([item]);
-  const summary = text(item.vod_content || item.vod_blurb);
+  const summary = cleanText(item.vod_content || item.vod_blurb);
   return {
     ...base,
     source: SITES[item.source].name,

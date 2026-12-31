@@ -44,37 +44,7 @@ jobs:
         run: npm audit --audit-level=high
 
       - name: Check version consistency
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const versionTxt = fs.readFileSync("VERSION.txt", "utf8").trim();
-            const configJs = fs.readFileSync("js/config.js", "utf8");
-            const swJs = fs.readFileSync("service-worker.js", "utf8");
-
-            const configMatch = configJs.match(/SITE_CONFIG\s*=\s*\{[\s\S]*?version\s*:\s*['\''"]([^'\''"]+)['\''"]/);
-            if (!configMatch) throw new Error("Missing SITE_CONFIG.version in js/config.js");
-            if (pkg.version !== configMatch[1]) {
-              throw new Error(`Version mismatch: package.json=${pkg.version} js/config.js=${configMatch[1]}`);
-            }
-
-            if (!/^\d{12}$/.test(versionTxt)) {
-              throw new Error(`VERSION.txt must be a 12-digit timestamp, got: ${versionTxt}`);
-            }
-
-            const swMatch = swJs.match(/const\s+APP_VERSION\s*=\s*['\''"]([^'\''"]+)['\''"]/);
-            if (!swMatch) throw new Error("Missing APP_VERSION in service-worker.js");
-            if (versionTxt !== swMatch[1]) {
-              throw new Error(`Build version mismatch: VERSION.txt=${versionTxt} service-worker.js=${swMatch[1]}`);
-            }
-
-            const cacheMatch = swJs.match(/const\s+APP_SHELL_CACHE\s*=\s*`libretv-shell-\$\{APP_VERSION\}`/);
-            if (!cacheMatch) {
-              throw new Error("APP_SHELL_CACHE in service-worker.js must use libretv-shell-${APP_VERSION}");
-            }
-
-            console.log(`Version OK: semver=${pkg.version} build=${versionTxt}`);
-          '
+        run: npm run version:check
 
       - name: Check JavaScript and shell syntax
         run: |

@@ -1,4 +1,4 @@
-const APP_VERSION = '202612311920';
+const APP_VERSION = '202612312059';
 const APP_SHELL_CACHE = `libretv-shell-${APP_VERSION}`;
 const OFFLINE_URL = '/offline.html';
 

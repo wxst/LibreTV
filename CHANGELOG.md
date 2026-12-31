@@ -2,6 +2,16 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.2 - 2026-12-31
+
+### 修复与优化
+
+- **HLS 去广告 AES-128 IV 与密钥隔离修复**：`js/hls-ad-filter.js` 跟踪 `#EXT-X-MEDIA-SEQUENCE` 与原始分片序号 `origSeq`，仅删前置广告时同步更新/补写 `#EXT-X-MEDIA-SEQUENCE`；删中段广告导致序号偏移时，为无显式 `IV=` 的 `AES-128`/`SAMPLE-AES`（`KEYFORMAT="identity"`）偏移分片精确补写 `IV=0x<32位hex(origSeq)>`，跳过非 `identity` DRM 密钥（如 FairPlay/Widevine）；隔离丢弃广告块私有 `#EXT-X-KEY` 并保留/补回正片有效密钥（含跨子域、分离 CDN 与 `data:`/`skd://` 头部候选密钥）（新增 `test/v1102-net-hls.test.mjs`）。
+- **Node Keep-Alive 连接池、隐身防护与 `node-net-utils.mjs` 统一**：`server-api/node-fetch.mjs` 与 `server.mjs` 新增幂等 `releaseTransport()`，严格以 `readableEnded`（移除 `*.complete` 误判）确认完整消费后归还 `http(s).globalAgent` Keep-Alive 池，一次性 `TunnelHttpsAgent` 仍显式销毁，`HEAD` 分支改为向 `buildDecoderChain(null, ...)` 传空仅校验编码（不分配 zlib 实例，避免 `Z_BUF_ERROR`）并补齐 `aborted`/`close` 清理挂钩；新建 `server-api/node-net-utils.mjs` 统一 `server.mjs` 与 `server-api/standalone.mjs` 的 IP 归一化与 `TRUST_PROXY`（`auto`/`loopback`/`private`/IP/CIDR 及非法值 fail-closed）；`server-api/node-api-adapter.mjs` 改用 `mergeCorsHeaders` 合并 `Vary`；`server.mjs` 为 `/api/v1` `fetchBinary` 透传 `config.userAgent` 并将 `/player.html` 纳入 `STEALTH_MODE=1` 保护。
+- **Cloudflare Pages `/proxy/` 读体超时与头清理**：`functions/proxy/[[path]].js` 为显式 M3U8 读体与前缀嗅探循环挂上 `combineSignal(FETCH_TIMEOUT_MS, request.signal)`（超时/取消即刻 `reader.cancel()` 并清理，进入非 M3U8 二进制直通前解除计时器）；移除不可达的非 M3U8 KV 读取分支；非 `identity` 解压后同步剥离失效的 `ETag`/`Content-MD5`/`Accept-Ranges`。
+- **点播 API 豆瓣发现、`/poster` 去重/预算与文档对齐**：`server-api/http-utils.mjs` 抽取按 scope/fetcher 隔离的共享引用计数 `createInFlightCoalescer`；`server-api/douban.mjs` 修复同整数档小数评分区间分页扫描与 `TAG_ONLY_GENRES` 标签型 `genre` 误杀，捕获上游 404 返回 `{ notFound: true }`，拒收且不缓存 HTTP 200 业务错误体并跳过空列表长缓存，`playable=1` 改为 `graceMs: 0` 命中即停并中止慢源；同步修复 `getPeopleWorks`（`kind=动漫` 兼容 `动画`、外文影人预筛、`person.name` 补齐、固定 `[0, 50]` 消除翻页漂移）及过滤分页 `has_more` 边界；`server-api/poster.mjs` 修复带 `request.signal` 并发去重失效、收紧备选源超时至 `2200ms`、共用源站直取键 `i:${id}` 并保持豆瓣兜底 `ws`/`wm` 分桶；`server-api/catalog.mjs` 合并保留多源备选海报 URL；`server-api/api.mjs` 校验 `/people` `douban_id`（非法返 `400`）、兼容 `kind="剧集"` 并修复 404 文案 `null` 插值；`server-api/docs.mjs` 补齐 `poster_path` 清单、移除 `/api/v1/filters` 误标 `404`/`502`、修正豆瓣 `502` 描述、补 `contentEncoding: 'binary'` 与 Guide 错误码表（新增 `test/v1102-api-douban.test.mjs`）。
+- **运维脚本、Smoke 版本同步与 CI 复用**：`scripts/install-api.sh` 新增 `merge_env_file()` 在升级重写 `$CONF` 时保留其他自定义变量/注释/空行（去重 `API_KEY`/`HOST`/`PORT`、`umask 077` + `chmod 600` 原子写且不回显明文）并新增零上游成本 `GET /api/v1/filters` HTTP 200 自检；`scripts/libretv-update.sh` 改为读取 `UPDATE_BRANCH` 或当前分支并校验游离 HEAD/非法分支名；`scripts/smoke-experience.mjs` 与 `scripts/smoke-quick-play.mjs` 改为从 `js/config.js` 动态解析 `DEFAULT_API_MIGRATION_VERSION`；`.github/workflows/ci.yml` 改用 `npm run version:check`（新增 `test/v1102-ops-scripts.test.mjs`）。
+
 ## 1.10.1 - 2026-12-31
 
 ### 新增与优化

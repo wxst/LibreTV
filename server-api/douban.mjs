@@ -1,6 +1,13 @@
 // 豆瓣移动端 Rexxar 接口封装（零 node:* 依赖，兼容 Cloudflare Workers 与 Node 20+）。
 import { DoubanFilter, SearchFilter } from './shared.mjs';
-import { buildByteLimitedCache, combineSignal } from './http-utils.mjs';
+import {
+  buildByteLimitedCache,
+  buildQueryPath,
+  cleanText,
+  combineSignal,
+  createAbortError,
+  createInFlightCoalescer
+} from './http-utils.mjs';
 import * as catalog from './catalog.mjs';
 
 export const DOUBAN_BASE = 'https://m.douban.com/rexxar/api/v2';
@@ -17,6 +24,13 @@ const DOCUMENTARY_GENRES = Object.freeze([
   '历史', '自然', '传记', '音乐', '运动', '科学', '社会', '美食', '旅行', '动物',
   '战争', '犯罪', '家庭', '艺术'
 ]);
+
+// 豆瓣 recommend 中作为社区 tags 检索但不会出现在官方 item.genres 字段的类型，
+// 已随 tags 下发上游，不应在客户端 matchesBrowseFilters 中用 item.genres.includes(g) 误杀
+export const TAG_ONLY_GENRES = Object.freeze(new Set([
+  '校园', '治愈', '热血',
+  '自然', '科学', '社会', '美食', '旅行', '动物', '艺术'
+]));
 
 export const KIND_GENRES = Object.freeze({
   电影: Object.freeze([...DoubanFilter.GENRES.movie]),
@@ -89,13 +103,32 @@ const doubanPosterCache = buildByteLimitedCache({
   maxBytes: 512 * 1024,
   ttlMs: 60 * 60 * 1000
 });
+const doubanPersonNameCache = buildByteLimitedCache({
+  maxEntries: 500,
+  maxBytes: 256 * 1024,
+  ttlMs: 60 * 60 * 1000
+});
 
-let inFlightJsonByFetcher = new WeakMap();
+const inFlightJson = createInFlightCoalescer();
 
 export function clearDoubanCache() {
   doubanJsonCache.clear();
   doubanPosterCache.clear();
-  inFlightJsonByFetcher = new WeakMap();
+  doubanPersonNameCache.clear();
+  inFlightJson.clear();
+}
+
+function rememberDoubanPersonName(personId, personName) {
+  const id = String(personId || '').trim();
+  const name = cleanText(personName);
+  if (!isValidDoubanId(id) || !name) return;
+  doubanPersonNameCache.set(id, name, id.length + name.length * 2);
+}
+
+function getCachedDoubanPersonName(personId) {
+  const id = String(personId || '').trim();
+  if (!isValidDoubanId(id)) return null;
+  return doubanPersonNameCache.get(id);
 }
 
 export function isValidDoubanId(value) {
@@ -141,54 +174,32 @@ export function getCachedDoubanPosterUrl(doubanId) {
   return doubanPosterCache.get(id);
 }
 
-function getInFlightJsonMap(fetchText) {
-  let map = inFlightJsonByFetcher.get(fetchText);
-  if (!map) {
-    map = new Map();
-    inFlightJsonByFetcher.set(fetchText, map);
-  }
-  return map;
+function getDoubanErrorBody(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const { code } = parsed;
+  const hasNonZeroCode = (typeof code === 'number' && Number.isFinite(code) && code !== 0)
+    || (typeof code === 'string' && code.trim() !== '' && code.trim() !== '0');
+  if (!hasNonZeroCode) return null;
+  const message = cleanText(parsed.localized_message || parsed.msg);
+  if (!message) return null;
+  return { code, message };
 }
 
-function awaitSharedWithSignal(entry, url, inFlight, signal) {
-  entry.waiters++;
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    entry.waiters--;
-    if (entry.waiters <= 0 && !entry.settled) {
-      entry.controller.abort();
-      if (inFlight.get(url) === entry) inFlight.delete(url);
-    }
-  };
-  if (!signal) return entry.promise.finally(release);
-  if (signal.aborted) {
-    release();
-    return Promise.reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+function isEmptyDoubanPayload(parsed) {
+  if (Array.isArray(parsed)) return parsed.length === 0;
+  if (!parsed || typeof parsed !== 'object') return true;
+  const listKeys = ['items', 'subject_collection_items', 'works'];
+  const presentListKeys = listKeys.filter(key => Array.isArray(parsed[key]));
+  if (presentListKeys.length > 0) {
+    return presentListKeys.every(key => parsed[key].length === 0);
   }
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      release();
-      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    entry.promise.then(
-      value => {
-        signal.removeEventListener('abort', onAbort);
-        release();
-        resolve(value);
-      },
-      err => {
-        signal.removeEventListener('abort', onAbort);
-        release();
-        reject(err);
-      }
-    );
-  });
+  return Object.keys(parsed).length === 0;
 }
 
 export async function fetchDoubanJson(url, fetchText, signal, { timeout = DOUBAN_TIMEOUT_MS, ttlMs = DEFAULT_JSON_TTL_MS, cache = true } = {}) {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
   if (cache) {
     const hit = doubanJsonCache.get(url);
     if (hit !== null) return hit;
@@ -203,12 +214,20 @@ export async function fetchDoubanJson(url, fetchText, signal, { timeout = DOUBAN
         ...(reqSignal ? { signal: reqSignal } : {})
       });
       const parsed = JSON.parse(res.body);
-      if (cache && parsed !== null && typeof parsed === 'object') {
+      const errBody = getDoubanErrorBody(parsed);
+      if (errBody) {
+        throw Object.assign(new Error(`豆瓣返回错误 (${errBody.code}): ${errBody.message}`), {
+          isDoubanError: true,
+          doubanCode: errBody.code
+        });
+      }
+      if (cache && parsed !== null && typeof parsed === 'object' && !isEmptyDoubanPayload(parsed)) {
         const estimatedBytes = typeof res.body === 'string' ? res.body.length * 2 : 0;
         doubanJsonCache.set(url, parsed, estimatedBytes, ttlMs);
       }
       return parsed;
     } catch (error) {
+      if (error?.isDoubanError) throw error;
       throw Object.assign(new Error(error?.message || '豆瓣请求失败'), {
         isDoubanError: true,
         status: error?.status
@@ -218,31 +237,7 @@ export async function fetchDoubanJson(url, fetchText, signal, { timeout = DOUBAN
 
   if (!cache) return runFetch(signal);
 
-  const inFlight = getInFlightJsonMap(fetchText);
-  let entry = inFlight.get(url);
-  if (!entry) {
-    const controller = new AbortController();
-    entry = { controller, waiters: 0, settled: false, promise: null };
-    entry.promise = runFetch(controller.signal).finally(() => {
-      entry.settled = true;
-      if (inFlight.get(url) === entry) inFlight.delete(url);
-    });
-    entry.promise.catch(() => {});
-    inFlight.set(url, entry);
-  }
-  return awaitSharedWithSignal(entry, url, inFlight, signal);
-}
-
-function cleanText(value) {
-  return String(value || '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;|&#160;/g, ' ')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, '&')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return inFlightJson.run(fetchText, url, reqSignal => runFetch(reqSignal), signal);
 }
 
 function splitNames(raw) {
@@ -328,12 +323,6 @@ export function oneSentenceIntro(raw) {
 export function validApiYear(rawYear) {
   const yearNum = /^\d{4}$/.test(String(rawYear || '')) ? Number(rawYear) : 0;
   return yearNum >= 1900 && yearNum <= 2100 ? yearNum : null;
-}
-
-function buildQueryPath(path, params) {
-  return `/api/v1${path}?${new URLSearchParams(
-    Object.entries(params).filter(([, value]) => value !== null && value !== undefined && value !== '')
-  )}`;
 }
 
 export function extractRawPosterUrl(item) {
@@ -494,8 +483,10 @@ function matchesBrowseFilters(item, { genres, excludeGenres, minRating, maxRatin
     if (maxRating !== null && item.rating > maxRating) return false;
   }
   if (genres.length) {
-    // 豆瓣 recommend 有时在 card_subtitle 中省略类型；仅当确实返回了 genres 字段时做严格 AND 过滤
-    if (item.genres.length > 0 && !genres.every(g => item.genres.includes(g))) {
+    // 豆瓣 recommend 有时在 card_subtitle 中省略类型；且社区标签型 genre（校园/治愈/热血/自然/科学等）
+    // 已随上游 tags 下发，不会出现在官方 item.genres 中，因此仅对官方标准 genre 执行严格 AND 校验
+    const officialGenres = genres.filter(g => !TAG_ONLY_GENRES.has(g));
+    if (officialGenres.length > 0 && item.genres.length > 0 && !officialGenres.every(g => item.genres.includes(g))) {
       return false;
     }
   }
@@ -521,7 +512,8 @@ async function isTitlePlayable(item, fetchText, outerSignal, deadlineMs) {
     const itemYear = validApiYear(item.year);
     const groups = await catalog.searchTitles(item.title, fetchText, signal, {
       year: itemYear,
-      yearSlack: 1
+      yearSlack: 1,
+      graceMs: 0
     });
     if (!groups.length) return false;
     return groups.some(group => {
@@ -665,18 +657,32 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
   let partial = false;
 
   // 豆瓣 sort=score 按最高分降序，max_rating=9.2 这类小数区间会被前 120+ 条 9.3–9.8 高分片挡住。
-  // 当 sort=score 且 max_rating 为非整数时，并发抓取 [floor(min), floor(max)]（sort=S 立即命中整档下界）
-  // 与 [floor(max), ceil(max)]（sort=U 快速覆盖小数上带），去重过滤后按评分降序合并。
-  const splitHighScoreBand = (
+  // - 跨整数档（如 8.5..9.2）：并发抓取 [floor(min), floor(max)]（sort=S）与 [floor(max), ceil(max)]（sort=U），去重合并按评分降序；
+  // - 同整数档小数区间（如 8.5..8.8）：避免退化为 score_range=8,8 死扫，直接分页扫 [floor(max), ceil(max)]（sort=U）再按评分排序。
+  const isFractionalMaxScore = (
     filterState.sort === 'score' &&
     maxRating !== null &&
     maxRating < 10 &&
     Math.floor(maxRating) < maxRating
   );
+  const lowFloor = Math.max(0, Math.min(10, Math.floor(minRating ?? 0)));
+  const highFloor = maxRating !== null ? Math.max(0, Math.min(10, Math.floor(maxRating))) : 10;
+  const highCeil = maxRating !== null ? Math.min(10, Math.ceil(maxRating)) : 10;
+  const splitHighScoreBand = isFractionalMaxScore && highFloor > lowFloor;
+  const singleFractionalScoreBand = isFractionalMaxScore && highFloor <= lowFloor;
+  const maxScanItems = splitHighScoreBand ? (MAX_BROWSE_PAGES + 2) * pageSize : MAX_BROWSE_PAGES * pageSize;
+
+  if (offset >= maxScanItems) {
+    return {
+      kind: params.kind,
+      page: params.page,
+      has_more: false,
+      ...(playable ? { partial: false } : {}),
+      results: []
+    };
+  }
+
   if (splitHighScoreBand) {
-    const lowFloor = Math.max(0, Math.min(10, Math.floor(minRating ?? 0)));
-    const highFloor = Math.max(lowFloor, Math.min(10, Math.floor(maxRating)));
-    const highCeil = Math.min(10, Math.ceil(maxRating));
     const lowerUrl = buildBrowseUrl(filterState, 0, pageSize, { scoreRangeOverride: `${lowFloor},${highFloor}`, sortOverride: 'score' });
     const upperUrl = buildBrowseUrl(filterState, 0, pageSize, { scoreRangeOverride: `${highFloor},${highCeil}`, sortOverride: 'hot' });
     const [lowerJson, upperJson] = await Promise.all([
@@ -702,17 +708,21 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
     } else {
       matched = pool;
     }
-    if (matched.length >= targetCount || partial) {
+    const lowerItems = Array.isArray(lowerJson?.items) ? lowerJson.items : [];
+    const lowerTotal = Number(lowerJson?.total) || 0;
+    rawStart = lowerItems.length;
+    if (lowerItems.length === 0 || (lowerTotal > 0 && rawStart >= lowerTotal)) {
+      exhausted = true;
+    }
+    if (matched.length >= targetCount || partial || exhausted) {
       return {
         kind: params.kind,
         page: params.page,
-        has_more: matched.length > offset + params.limit || partial,
+        has_more: matched.length > offset + params.limit || (partial && offset + params.limit < maxScanItems),
         ...(playable ? { partial } : {}),
         results: matched.slice(offset, offset + params.limit)
       };
     }
-    // 候选不足时继续顺扫低整数档 [lowFloor, highFloor]
-    rawStart = Array.isArray(lowerJson?.items) ? lowerJson.items.length : 0;
   }
 
   for (let i = 0; i < MAX_BROWSE_PAGES; i++) {
@@ -722,8 +732,10 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
       break;
     }
     const scanOverride = splitHighScoreBand
-      ? { scoreRangeOverride: `${Math.max(0, Math.min(10, Math.floor(minRating ?? 0)))},${Math.max(0, Math.min(10, Math.floor(maxRating)))}`, sortOverride: 'score' }
-      : undefined;
+      ? { scoreRangeOverride: `${lowFloor},${highFloor}`, sortOverride: 'score' }
+      : (singleFractionalScoreBand
+          ? { scoreRangeOverride: `${highFloor},${highCeil}`, sortOverride: 'hot' }
+          : undefined);
     const url = buildBrowseUrl(filterState, rawStart, pageSize, scanOverride);
     const json = await fetchDoubanJson(url, fetchText, signal);
     const rawItems = Array.isArray(json?.items) ? json.items : [];
@@ -760,8 +772,12 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
     }
   }
 
+  if (singleFractionalScoreBand && matched.length > 1) {
+    matched.sort((a, b) => (b.rating || 0) - (a.rating || 0) || (b.rating_count || 0) - (a.rating_count || 0));
+  }
+
   const pageSlice = matched.slice(offset, offset + params.limit);
-  const hasMore = matched.length > offset + params.limit || (!exhausted && partial);
+  const hasMore = matched.length > offset + params.limit || (partial && offset + params.limit < maxScanItems);
   return {
     kind: params.kind,
     page: params.page,
@@ -904,7 +920,19 @@ export async function getChart({ name, limit = 10, page = 1, family = '0' }, { f
   }
 
   const pageSize = 24;
+  const maxScanItems = MAX_CHART_PAGES * pageSize;
   const offset = (page - 1) * limit;
+  if (offset >= maxScanItems) {
+    return {
+      name: chart.name,
+      title: chart.title,
+      kind: chart.kind,
+      page,
+      total: 0,
+      has_more: false,
+      results: []
+    };
+  }
   const targetCount = offset + limit + 1;
   const seen = new Set();
   const matched = [];
@@ -961,10 +989,24 @@ export async function getSimilar({ douban_id: rawDoubanId, title, year, kind, li
   }
 
   const recUrl = `${DOUBAN_BASE}/movie/${encodeURIComponent(doubanId)}/recommendations`;
-  const [recData, detailData] = await Promise.all([
-    fetchDoubanJson(recUrl, fetchText, signal, { ttlMs: DETAIL_JSON_TTL_MS }),
-    sourceMeta ? Promise.resolve(null) : fetchDoubanSubjectDetail(doubanId, fetchText, signal).catch(() => null)
-  ]);
+  let recData;
+  let detailData = null;
+  try {
+    [recData, detailData] = await Promise.all([
+      fetchDoubanJson(recUrl, fetchText, signal, { ttlMs: DETAIL_JSON_TTL_MS }),
+      sourceMeta
+        ? Promise.resolve(null)
+        : fetchDoubanSubjectDetail(doubanId, fetchText, signal).catch(error => (
+            error?.status === 404 ? { __notFound: true } : null
+          ))
+    ]);
+  } catch (error) {
+    if (error?.status === 404) return { notFound: true };
+    throw error;
+  }
+  if (detailData?.__notFound) {
+    return { notFound: true };
+  }
 
   if (!sourceMeta) {
     if (detailData?.id) {
@@ -1009,7 +1051,13 @@ export async function getSubjectInfo({ douban_id: rawDoubanId, title, year, kind
     doubanId = resolved.douban_id;
   }
 
-  const data = await fetchDoubanSubjectDetail(doubanId, fetchText, signal);
+  let data;
+  try {
+    data = await fetchDoubanSubjectDetail(doubanId, fetchText, signal);
+  } catch (error) {
+    if (error?.status === 404) return { notFound: true };
+    throw error;
+  }
   if (!data?.id) return { notFound: true };
   const base = normalizeDoubanItem(data);
   const fullSummary = cleanText(data.intro || data.description);
@@ -1086,15 +1134,24 @@ async function fetchSubjectSuggestFailOpen(name, fetchText, outerSignal) {
 }
 
 function pickDiverseSubjects(items, name, maxCount = 5) {
-  const matched = [];
+  const validTargets = [];
+  const directMatched = [];
+  const wantedKey = normalizePersonKey(name);
   for (const entry of items) {
     const target = entry?.target || entry;
     const type = target?.type || entry?.target_type;
     if ((type !== 'movie' && type !== 'tv') || !isValidDoubanId(target?.id)) continue;
+    validTargets.push(target);
     const subtitle = String(target?.card_subtitle || '');
-    if (!subtitle.includes(name) && !normalizePersonKey(subtitle).includes(normalizePersonKey(name))) continue;
-    matched.push(target);
+    if (subtitle.includes(name) || (wantedKey && normalizePersonKey(subtitle).includes(wantedKey))) {
+      directMatched.push(target);
+    }
   }
+  // 豆瓣 card_subtitle 以中文译名为主；外文影人（如 Christopher Nolan）在 subject_suggest 失败时
+  // 若直接命中为空，放宽至前序候选条目送入 /credits 匹配 latin_name
+  const matched = directMatched.length > 0
+    ? directMatched
+    : (!/[\u4e00-\u9fff]/.test(String(name || '')) ? validTargets : []);
   const picked = [];
   const seenSignatures = new Set();
   for (const subject of matched) {
@@ -1167,6 +1224,7 @@ async function discoverPeopleByName(name, role, fetchText, signal) {
       entry = { id: cleanId, name: cleanName, exact: false, roles: new Set(), known_for: [] };
       map.set(cleanId, entry);
     }
+    rememberDoubanPersonName(cleanId, cleanName);
     if (exact) entry.exact = true;
     for (const r of roles) {
       const value = cleanText(r);
@@ -1220,6 +1278,26 @@ async function discoverPeopleByName(name, role, fetchText, signal) {
   return candidates;
 }
 
+function matchesPeopleKind(item, targetKind) {
+  if (!targetKind) return true;
+  if (item.kind === targetKind) return true;
+  // 仅在 /people 按动漫筛选时放宽匹配含「动画」类型的动画电影（不改动全局 inferDoubanKind）
+  if (targetKind === '动漫' && Array.isArray(item.genres) && item.genres.includes('动画')) return true;
+  return false;
+}
+
+async function fetchCelebrityNameFailOpen(personId, fetchText, signal) {
+  const url = `${DOUBAN_BASE}/celebrity/${encodeURIComponent(personId)}`;
+  try {
+    const json = await fetchDoubanJson(url, fetchText, signal, { timeout: 1500, ttlMs: DETAIL_JSON_TTL_MS });
+    const name = cleanText(json?.name || json?.title);
+    if (name) rememberDoubanPersonName(personId, name);
+    return name || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getPeopleWorks(params, { fetchText, signal } = {}) {
   const { name, id: rawId, role, kind, sort = 'mixed', min_rating: minRating = null, family = '0', limit = 10, page = 1 } = params;
   let personId = rawId || null;
@@ -1253,57 +1331,86 @@ export async function getPeopleWorks(params, { fetchText, signal } = {}) {
     personId = candidates[0].id;
     personMeta = { id: candidates[0].id, name: candidates[0].name, roles: candidates[0].roles };
   } else {
-    personMeta = { id: personId, name: name || null, roles: [] };
+    personMeta = { id: personId, name: name || getCachedDoubanPersonName(personId) || null, roles: [] };
   }
+
+  // 按 id 直查且缓存无影人名时，与 /works 并发发起轻量 celebrity 查询补回 person.name，绝不阻塞主请求
+  const celebController = !personMeta.name ? new AbortController() : null;
+  const celebCombined = celebController ? combineSignal(signal, celebController.signal) : null;
+  const celebNamePromise = celebCombined
+    ? fetchCelebrityNameFailOpen(personId, fetchText, celebCombined.signal)
+    : null;
 
   const doubanSort = sort === 'new' ? 'time' : 'vote';
   const offset = (page - 1) * limit;
-  const targetCount = offset + limit + 1;
   const applyFamily = family === '1';
-  const rawWorks = [];
-  const seenWorkIds = new Set();
-
-  for (const start of [0, 50]) {
-    const url = `${DOUBAN_BASE}/celebrity/${encodeURIComponent(personId)}/works?${new URLSearchParams({
-      start: String(start),
-      count: '50',
-      sort: doubanSort
-    })}`;
-    const json = await fetchDoubanJson(url, fetchText, signal, { ttlMs: DETAIL_JSON_TTL_MS });
-    const works = Array.isArray(json?.works) ? json.works : [];
-    const total = Number(json?.total) || works.length;
-    for (const entry of works) {
-      const subject = entry?.work || entry?.subject;
-      if (!subject?.id || !subject?.title) continue;
-      const wid = String(subject.id);
-      if (seenWorkIds.has(wid)) continue;
-      seenWorkIds.add(wid);
-      rawWorks.push({ subject, roles: Array.isArray(entry?.roles) ? entry.roles.map(cleanText).filter(Boolean) : [] });
-    }
-    if (start === 0) {
-      if (total <= 50 || works.length < 50) break;
-      const preliminary = rawWorks.filter(w => {
-        if (!workMatchesRole(w.roles, role)) return false;
-        const item = normalizeDoubanItem(w.subject);
-        if (kind && item.kind !== kind) return false;
-        if (minRating !== null && (item.rating === null || item.rating < minRating)) return false;
-        if (applyFamily && !isFamilySafe(item)) return false;
-        return true;
-      });
-      if (preliminary.length >= targetCount && sort === 'mixed') break;
-    }
-  }
-
   const allRoles = new Set(personMeta.roles);
   const filtered = [];
-  for (const { subject, roles } of rawWorks) {
-    for (const r of roles) allRoles.add(r);
-    if (!workMatchesRole(roles, role)) continue;
-    const item = normalizeDoubanItem(subject);
-    if (kind && item.kind !== kind) continue;
-    if (minRating !== null && (item.rating === null || item.rating < minRating)) continue;
-    if (applyFamily && !isFamilySafe(item)) continue;
-    filtered.push({ ...item, person_roles: roles });
+  const seenWorkIds = new Set();
+
+  try {
+    // 固定扫描最多前 100 部作品（两页 50 条）且仅归一化一次，避免 sort=mixed 跨页扩窗重排漂移
+    for (const start of [0, 50]) {
+      const url = `${DOUBAN_BASE}/celebrity/${encodeURIComponent(personId)}/works?${new URLSearchParams({
+        start: String(start),
+        count: '50',
+        sort: doubanSort
+      })}`;
+      let json;
+      try {
+        json = await fetchDoubanJson(url, fetchText, signal, { ttlMs: DETAIL_JSON_TTL_MS });
+      } catch (error) {
+        if (error?.status === 404) {
+          if (start === 0) return { notFound: true };
+          break;
+        }
+        throw error;
+      }
+      if (!personMeta.name) {
+        const inlineName = cleanText(json?.celebrity?.name || json?.person?.name || json?.name);
+        if (inlineName) {
+          personMeta.name = inlineName;
+          rememberDoubanPersonName(personId, inlineName);
+          celebController?.abort();
+        }
+      }
+      const works = Array.isArray(json?.works) ? json.works : [];
+      const total = Number(json?.total) || works.length;
+      for (const entry of works) {
+        const subject = entry?.work || entry?.subject;
+        if (!subject?.id || !subject?.title) continue;
+        const wid = String(subject.id);
+        if (seenWorkIds.has(wid)) continue;
+        seenWorkIds.add(wid);
+        const roles = Array.isArray(entry?.roles) ? entry.roles.map(cleanText).filter(Boolean) : [];
+        for (const r of roles) allRoles.add(r);
+        if (!workMatchesRole(roles, role)) continue;
+        const item = normalizeDoubanItem(subject);
+        if (!matchesPeopleKind(item, kind)) continue;
+        if (minRating !== null && (item.rating === null || item.rating < minRating)) continue;
+        if (applyFamily && !isFamilySafe(item)) continue;
+        filtered.push({ ...item, person_roles: roles });
+      }
+      if (start === 0 && (total <= 50 || works.length < 50)) break;
+    }
+
+    if (!personMeta.name && celebNamePromise) {
+      let graceTimer = null;
+      try {
+        const resolvedName = await Promise.race([
+          celebNamePromise,
+          new Promise(resolve => {
+            graceTimer = setTimeout(() => resolve(null), 250);
+          })
+        ]);
+        if (resolvedName) personMeta.name = resolvedName;
+      } finally {
+        clearTimeout(graceTimer);
+      }
+    }
+  } finally {
+    celebController?.abort();
+    celebCombined?.cleanup();
   }
 
   const sortScore = item => (item.rating || 0) * Math.log10((item.rating_count || 10) + 10);
