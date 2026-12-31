@@ -113,10 +113,21 @@ function normalizeApiList(data, apiId, context) {
     return data.list.map(item => withSourceInfo(item, apiId, context));
 }
 
-async function searchByAPIAndKeyWord(apiId, query, onBatch, signal) {
+async function searchByAPIAndKeyWord(apiId, query, onBatchOrOptions, signalArg) {
+    const isOptionsObject = onBatchOrOptions !== null && typeof onBatchOrOptions === 'object';
+    const options = isOptionsObject ? onBatchOrOptions : {};
+    const onBatch = isOptionsObject
+        ? (typeof options.onBatch === 'function' ? options.onBatch : null)
+        : (typeof onBatchOrOptions === 'function' ? onBatchOrOptions : null);
+    const signal = isOptionsObject ? (options.signal || signalArg) : signalArg;
+    const configuredMaxPages = Math.max(1, Number.parseInt(API_CONFIG.search.maxPages, 10) || 1);
+    const requestedMaxPages = Number(options.maxPages);
+    const maxPages = Number.isInteger(requestedMaxPages) && requestedMaxPages > 0
+        ? Math.min(requestedMaxPages, configuredMaxPages)
+        : configuredMaxPages;
     try {
         const context = getApiSearchContext(apiId);
-        if (!context) return [];
+        if (!context || signal?.aborted) return [];
 
         const apiUrl = context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(query);
         const data = await fetchVodApiJson(apiUrl, API_CONFIG.search.headers, signal);
@@ -136,7 +147,7 @@ async function searchByAPIAndKeyWord(apiId, query, onBatch, signal) {
         // 获取总页数
         const pageCount = data.pagecount || 1;
         // 确定需要获取的额外页数 (最多获取maxPages页)
-        const pagesToFetch = Math.min(pageCount - 1, API_CONFIG.search.maxPages - 1);
+        const pagesToFetch = Math.min(pageCount - 1, maxPages - 1);
         
         // 额外页限并发拉取，按页码顺序合并，避免一次对同一源打出大量请求
         if (pagesToFetch > 0) {
@@ -169,7 +180,7 @@ async function searchByAPIAndKeyWord(apiId, query, onBatch, signal) {
         
         return results;
     } catch (error) {
-        console.warn(`API ${apiId} 搜索失败:`, error);
+        if (!signal?.aborted) console.warn(`API ${apiId} 搜索失败:`, error);
         return [];
     }
 }

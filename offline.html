@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#0f1622">
+    <meta name="theme-color" content="#07070d">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black">
@@ -11,22 +11,130 @@
     <link rel="icon" href="image/logo.png">
     <link rel="apple-touch-icon" href="image/icon-192.png">
     <link rel="manifest" href="manifest.json">
-    <link rel="stylesheet" href="css/styles.css">
-    <link rel="stylesheet" href="css/theme.css">
-    <link rel="stylesheet" href="css/tailwind.css">
+    <style>
+        :root {
+            color-scheme: dark;
+            --bg: #07070d;
+            --panel: rgba(14, 14, 26, 0.78);
+            --line: rgba(255, 255, 255, 0.1);
+            --text: #eef0ff;
+            --muted: #a1a5c0;
+            --violet: #8b5cf6;
+            --indigo: #6366f1;
+            --cyan: #22d3ee;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        html, body { height: 100%; }
+        body {
+            background:
+                radial-gradient(640px 420px at 18% 12%, rgba(139, 92, 246, 0.22), transparent 70%),
+                radial-gradient(560px 380px at 84% 88%, rgba(34, 211, 238, 0.16), transparent 72%),
+                var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            -webkit-font-smoothing: antialiased;
+        }
+        main {
+            width: 100%;
+            max-width: 420px;
+            text-align: center;
+            background: var(--panel);
+            border: 1px solid var(--line);
+            border-radius: 20px;
+            padding: 36px 28px;
+            box-shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.8);
+            backdrop-filter: saturate(150%) blur(16px);
+            -webkit-backdrop-filter: saturate(150%) blur(16px);
+        }
+        .brand {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            margin-bottom: 22px;
+        }
+        .brand svg {
+            flex: 0 0 40px;
+            color: #a78bfa;
+        }
+        h1 {
+            font-size: 2rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            background: linear-gradient(100deg, #c4b5fd 0%, #818cf8 38%, #22d3ee 74%, #f0abfc 100%);
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+        }
+        h2 {
+            font-size: 1.2rem;
+            font-weight: 600;
+            margin-bottom: 10px;
+        }
+        p {
+            color: var(--muted);
+            font-size: 0.95rem;
+            line-height: 1.6;
+            margin-bottom: 26px;
+        }
+        .actions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+        }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 44px;
+            padding: 0 22px;
+            border-radius: 12px;
+            font-size: 0.95rem;
+            font-weight: 600;
+            text-decoration: none;
+            cursor: pointer;
+            border: 1px solid var(--line);
+            transition: transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+        }
+        .btn:focus-visible {
+            outline: 2px solid var(--cyan);
+            outline-offset: 2px;
+        }
+        .btn:hover { transform: translateY(-1px); }
+        .btn:active { transform: translateY(0); opacity: 0.9; }
+        .btn-primary {
+            border-color: transparent;
+            color: #fff;
+            background: linear-gradient(135deg, var(--violet) 0%, var(--indigo) 48%, var(--cyan) 100%);
+            box-shadow: 0 10px 28px -12px rgba(139, 92, 246, 0.75);
+        }
+        .btn-ghost {
+            color: var(--text);
+            background: rgba(255, 255, 255, 0.05);
+        }
+    </style>
 </head>
-<body class="page-bg text-white min-h-screen flex items-center justify-center px-6">
-    <main class="max-w-md text-center">
-        <div class="flex items-center justify-center mb-6">
-            <svg class="w-10 h-10 mr-2 text-violet-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+<body>
+    <main>
+        <div class="brand">
+            <svg width="40" height="40" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
             </svg>
-            <h1 class="text-4xl font-bold gradient-text">LibreTV</h1>
+            <h1>LibreTV</h1>
         </div>
-        <h2 class="text-xl font-semibold mb-3">当前网络不可用</h2>
-        <p class="text-gray-400 mb-6">已安装的应用壳仍可打开，但搜索、详情和播放需要联网后继续使用。</p>
-        <a href="/" class="lt-btn lt-btn-primary" style="padding:0.75rem 1.5rem">返回首页</a>
+        <h2>当前网络不可用</h2>
+        <p>已安装的应用壳仍可打开，但搜索、详情和播放需要联网后继续使用。</p>
+        <div class="actions">
+            <button type="button" class="btn btn-primary" onclick="location.reload()">重试</button>
+            <a href="/" class="btn btn-ghost">返回首页</a>
+        </div>
     </main>
-    <script src="js/pwa-register.js"></script>
 </body>
 </html>

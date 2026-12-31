@@ -21,6 +21,7 @@
     if (active) document.documentElement.classList.add('tv-mode');
 
     const CLICKABLE = '[onclick], .card-hover, [role="button"], .art-setting-item, .douban-card, [data-douban-card], .history-item, .search-card';
+    const INTERACTIVE_CARD = '.douban-card, [data-douban-card], .card-hover, .history-item, .search-card';
     const FOCUSABLE = 'a[href], button:not([disabled]), input:not([type="hidden"]):not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])';
 
     const player = () => (typeof art !== 'undefined' && art) ? art : null;
@@ -70,15 +71,27 @@
         return [...root.querySelectorAll(FOCUSABLE)].filter(el => visible(el) && !el.closest('[inert], [aria-hidden="true"]'));
     }
 
-    // 按方向找最近的元素：主方向距离 + 2 倍的横向偏移，偏得太远的不选
-    function nearest(from, list, direction) {
+    function isInteractiveCard(el) {
+        return Boolean(el && typeof el.matches === 'function' && el.matches(INTERACTIVE_CARD));
+    }
+
+    function innermostOwningCard(el, list) {
+        let owner = null;
+        for (const candidate of list) {
+            if (candidate === el || !isInteractiveCard(candidate) || !candidate.contains?.(el)) continue;
+            if (!owner || owner.contains?.(candidate)) owner = candidate;
+        }
+        return owner;
+    }
+
+    function findBestOutside(from, list, direction) {
         const a = from.getBoundingClientRect();
         const ax = a.left + a.width / 2;
         const ay = a.top + a.height / 2;
         let best = null;
         let bestScore = Infinity;
         for (const el of list) {
-            if (el === from || el.contains(from) || from.contains(el)) continue;
+            if (el === from || el.contains?.(from) || from.contains?.(el)) continue;
             const b = el.getBoundingClientRect();
             const bx = b.left + b.width / 2;
             const by = b.top + b.height / 2;
@@ -92,6 +105,42 @@
             if (score < bestScore) { bestScore = score; best = el; }
         }
         return best;
+    }
+
+    // 按方向找最近的元素：主方向距离 + 2 倍的横向偏移，偏得太远的不选。
+    // 对交互卡片受控放行父子导航：下键进入卡片内操作控件，上键按顺序退回卡片本身，避免焦点死循环。
+    function nearest(from, list, direction) {
+        const a = from.getBoundingClientRect();
+        const ax = a.left + a.width / 2;
+        const ay = a.top + a.height / 2;
+        if (direction === 'down' && isInteractiveCard(from)) {
+            const directChildren = list.filter(el => el !== from && from.contains?.(el) && innermostOwningCard(el, list) === from);
+            if (directChildren.length > 0) {
+                const belowCenter = directChildren.filter(el => {
+                    const b = el.getBoundingClientRect();
+                    return b.top + b.height / 2 >= ay - 1;
+                });
+                const pool = belowCenter.length > 0 ? belowCenter : directChildren;
+                let bestChild = null;
+                let bestChildScore = Infinity;
+                for (const el of pool) {
+                    const b = el.getBoundingClientRect();
+                    const bx = b.left + b.width / 2;
+                    const score = Math.max(0, b.top - a.top) + Math.abs(ax - bx) * 2;
+                    if (score < bestChildScore) { bestChildScore = score; bestChild = el; }
+                }
+                if (bestChild) return bestChild;
+            }
+        }
+        if (direction === 'up') {
+            const owner = innermostOwningCard(from, list);
+            if (owner) {
+                const siblings = list.filter(el => el !== from && el !== owner && owner.contains?.(el));
+                const aboveSibling = findBestOutside(from, siblings, 'up');
+                return aboveSibling || owner;
+            }
+        }
+        return findBestOutside(from, list, direction);
     }
 
     function focus(el) {
