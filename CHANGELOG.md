@@ -2,6 +2,15 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.7 - 2026-12-31
+
+### 修复
+
+- **播放器全屏、切集、自动播放/静音状态与触控手势（V01–V05）**：拆分修复 `css/player.css` 中被误合并的全屏隐藏选择器并补强 `test/player-discovery.test.mjs`；非 WebKit 切集改走 `switchEpisodeSource()` 与 `loadM3u8IntoVideo()`（单调 `episodeSwitchToken`、`currentHls === hls` 守卫、清理旧 HLS/`blob:`/`source[data-native-cast]` 并在 `runProgrammaticPause()` 内先停播再销毁，保留续播与倍速）；统一将 `#modal` 与 `.player-interrupted-notice` 纳入 `PLAYER_INTERACTIVE_EXCLUDED_SELECTOR`，`player.html` `#passwordModal` 升至 `z-[80]`；补齐 `initialAutoplayAttempted`/`userPaused` 与程序化暂停守卫，修复 `restoreSound` 拦截 `M` 键二次翻转及误触发；关闭 Artplayer 内置手势并改长按监听为 `{ passive: true }` + CSS 禁止误选中（新增 `test/v197-player.test.mjs`）。
+- **后端、Cloudflare Pages 边缘、代理、隐身模式与 API（V12–V18）**：`functions/_middleware.js` 移出 `/favicon.ico` 并将非白名单静态路径的 HTML 回退取消流并返 `404`（兼容 `HEAD`）；`functions/proxy/[[path]].js` 改为 `inspectM3u8Prefix` 前缀 `<=144B` 流式嗅探与透传、`?probe=1`/`MAX_RECURSION` 统一 `502`、收窄 KV `try/catch` 并经 `once(cleanup)` 释放流锁与信号监听；`clampProxyRangeHeader` 将非 probe 开放及超窗闭合单段 `Range` 限宽至 `min(16 MiB, proxyMaxBytes)` 并保留上游 `416` 的 `Content-Range`；`server.mjs` 对齐 `PRE_RENDERED_PAGES` 的 `no-store`，协商 `br`/`gzip` 时禁用 `If-Modified-Since` 防错配 `304`；隐身模式 `logout` 无 Cookie 不发 `Set-Cookie`、未鉴权且无 `CORS_ORIGIN` 的 `/proxy/*` 非 GET/HEAD 返 `404`；强化 `getClientIp` 与 `getExpectedRequestOrigin`；`server-api/api.mjs` `episode=latest` 先排 `excluded` 再取最大集数，`server-api/hls-rewrite.mjs` 补齐 `parseMasterVariants` 的 `[:,]\s*`（新增 `test/v197-backend.test.mjs`）。
+- **Web 首页、鉴权、设置、增量搜索、豆瓣与历史导航（V22–V26）**：`index.html`/`diagnostics.html` `#passwordModal` 升至 `z-[80]` 并调整 `tv-mode.js` `activeLayer()` 弹窗优先级，`password.js` 登出同步中止首页与播放页测速；引入 `editingCustomApiIndex` 与 `submitCustomApiForm()` 完整维护自定义源新增/编辑/删除重映射；搜索结果改按 `getSearchGroupKey()` 增量 DOM 协调（保序、复用卡片与海报回退态、保护焦点）；`douban.js` 透传 `item.type` 并将 `resolveDoubanItemKind` 贯穿可用性/QuickPlay/稍后看，统一 `normalizeVideoMeta` 类别优先级；修复 TV 返回键关闭 `#messageBoxModal`、`index-page.js` 入口搜索传 `skipHistory: true` 及 `initDouban()` 在激活搜索入口时跳过首屏闪现（新增 `test/v197-web.test.mjs`）。
+- **投屏与 Android `1.2.3`（`versionCode 8`，V33–V37）**：`js/app-cast.js` 透传 `seq`/`deviceId` 并兼容旧版 APK 5 参数回退与严格结果校验；`MainActivity.java` 保留 5/6 参数双重载并拦截同设备过期 `stop`，拆分 `discoverExecutor`/`controlExecutor`/`stopExecutor` 并在 `onDestroy` 统一取消回收，增强主帧 HTTP 错误去重弹窗与 `pendingBack` 1000ms 看门狗；`DlnaClient.java` 支持取消、4 并发 `describeLocations` 与命名空间安全 `parseDescription`（新增 `test/v197-cast.test.mjs` 与 `DlnaClientTest.java`）。使用官方发布签名证书重新构建并更新手机版 `download/LibreTV.apk`（`1.2.3`）与电视版 `download/LibreTV-TV.apk`（`1.2.3-tv`）。
+
 ## 1.9.6 - 2026-12-31
 
 ### 修复
