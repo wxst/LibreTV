@@ -15,17 +15,22 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -39,6 +44,8 @@ public final class DlnaClient {
     private static final String SSDP_ADDRESS = "239.255.255.250";
     private static final int SSDP_PORT = 1900;
     private static final int HTTP_TIMEOUT_MS = 4000;
+    private static final int STOP_HTTP_TIMEOUT_MS = 2000;
+    private static final int DESCRIBE_CONCURRENCY = 4;
     private static final int MAX_HTTP_RESPONSE_BYTES = 1024 * 1024;
     private static final int INITIAL_SEEK_DELAY_MS = 1500;
     private static final int INITIAL_SEEK_MAX_ATTEMPTS = 4;
@@ -66,7 +73,10 @@ public final class DlnaClient {
     });
     private final Object seekLock = new Object();
     private ScheduledFuture<?> pendingSeek;
+    private String pendingSeekDeviceId;
     private int seekGeneration = 0;
+    private final Object transportLock = new Object();
+    private final Map<String, Integer> deviceGenerations = new HashMap<>();
 
     public synchronized Device find(String id) {
         return devices.get(id);
@@ -78,13 +88,36 @@ public final class DlnaClient {
         seekScheduler.shutdownNow();
     }
 
-    private void cancelPendingSeek() {
+    private int nextDeviceGeneration(String deviceId) {
+        synchronized (transportLock) {
+            int next = deviceGenerations.getOrDefault(deviceId, 0) + 1;
+            deviceGenerations.put(deviceId, next);
+            return next;
+        }
+    }
+
+    private int currentDeviceGeneration(String deviceId) {
+        synchronized (transportLock) {
+            return deviceGenerations.getOrDefault(deviceId, 0);
+        }
+    }
+
+    private int cancelPendingSeek() {
+        return cancelPendingSeek(null);
+    }
+
+    private int cancelPendingSeek(String deviceId) {
         synchronized (seekLock) {
+            if (deviceId != null && pendingSeekDeviceId != null && !deviceId.equals(pendingSeekDeviceId)) {
+                return seekGeneration;
+            }
             seekGeneration++;
+            pendingSeekDeviceId = null;
             if (pendingSeek != null) {
                 pendingSeek.cancel(false);
                 pendingSeek = null;
             }
+            return seekGeneration;
         }
     }
 
@@ -92,11 +125,13 @@ public final class DlnaClient {
         if (attempt >= INITIAL_SEEK_MAX_ATTEMPTS || seekScheduler.isShutdown()) return;
         synchronized (seekLock) {
             if (generation != seekGeneration || seekScheduler.isShutdown()) return;
+            pendingSeekDeviceId = device.id;
             try {
                 pendingSeek = seekScheduler.schedule(() -> {
                     synchronized (seekLock) {
                         if (generation != seekGeneration) return;
                         pendingSeek = null;
+                        pendingSeekDeviceId = null;
                     }
                     try {
                         seek(device, startSeconds);
@@ -105,6 +140,7 @@ public final class DlnaClient {
                     }
                 }, INITIAL_SEEK_DELAY_MS, TimeUnit.MILLISECONDS);
             } catch (RejectedExecutionException ignored) {
+                pendingSeekDeviceId = null;
             }
         }
     }
@@ -114,6 +150,12 @@ public final class DlnaClient {
      * 搜索两种目标：直接带 AVTransport 服务的，以及只声明为 MediaRenderer 的。
      */
     public List<Device> search(int timeoutMs) throws IOException {
+        return search(timeoutMs, () -> false);
+    }
+
+    /** 可取消的 SSDP 搜索：新搜索开始或页面销毁时可提前退出并停止并发抓取。 */
+    public List<Device> search(int timeoutMs, BooleanSupplier cancelled) throws IOException {
+        BooleanSupplier isCancelled = cancelled == null ? () -> false : cancelled;
         Set<String> locations = new LinkedHashSet<>();
         try (MulticastSocket socket = new MulticastSocket()) {
             socket.setTimeToLive(4);
@@ -124,6 +166,9 @@ public final class DlnaClient {
             int round = 0;
             byte[] buffer = new byte[4096];
             while (System.currentTimeMillis() < deadline) {
+                if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                    return Collections.emptyList();
+                }
                 // 组播包可能丢失：开头和中途各发一轮
                 if (round == 0 || (round == 1 && System.currentTimeMillis() > deadline - timeoutMs / 2)) {
                     sendSearch(socket, group, targets);
@@ -143,19 +188,78 @@ public final class DlnaClient {
             }
         }
 
-        List<Device> found = new ArrayList<>();
-        for (String location : locations) {
-            try {
-                Device device = describe(location);
-                if (device != null && found.stream().noneMatch(d -> d.id.equals(device.id))) found.add(device);
-            } catch (IOException ignored) {
-                // 有的设备描述地址打不开（不是电视、已离线），跳过
-            }
+        if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            return Collections.emptyList();
+        }
+        List<Device> found = describeLocations(new ArrayList<>(locations), this::describe, isCancelled);
+        if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            return Collections.emptyList();
         }
         synchronized (this) {
             for (Device device : found) devices.put(device.id, device);
         }
         return found;
+    }
+
+    interface Describer {
+        Device describe(String location) throws IOException;
+    }
+
+    static List<Device> describeLocations(List<String> locations, Describer describer, BooleanSupplier cancelled) {
+        BooleanSupplier isCancelled = cancelled == null ? () -> false : cancelled;
+        if (locations == null || locations.isEmpty() || isCancelled.getAsBoolean()) {
+            return Collections.emptyList();
+        }
+        List<Device> found = new ArrayList<>();
+        if (locations.size() == 1) {
+            try {
+                Device device = describer.describe(locations.get(0));
+                if (device != null && !isCancelled.getAsBoolean()) found.add(device);
+            } catch (IOException ignored) {
+                // 有的设备描述地址打不开（不是电视、已离线），跳过
+            }
+            return found;
+        }
+        int poolSize = Math.min(DESCRIBE_CONCURRENCY, locations.size());
+        ExecutorService pool = Executors.newFixedThreadPool(poolSize, r -> {
+            Thread thread = new Thread(r, "libretv-dlna-describe");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            List<Future<Device>> futures = new ArrayList<>(locations.size());
+            for (String location : locations) {
+                futures.add(pool.submit(() -> {
+                    if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                        return null;
+                    }
+                    try {
+                        return describer.describe(location);
+                    } catch (IOException ignored) {
+                        // 有的设备描述地址打不开（不是电视、已离线），跳过
+                        return null;
+                    }
+                }));
+            }
+            for (Future<Device> future : futures) {
+                if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                    return Collections.emptyList();
+                }
+                try {
+                    Device device = future.get();
+                    if (device != null && found.stream().noneMatch(d -> d.id.equals(device.id))) {
+                        found.add(device);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return Collections.emptyList();
+                } catch (ExecutionException ignored) {
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return isCancelled.getAsBoolean() ? Collections.emptyList() : found;
     }
 
     /**
@@ -231,7 +335,7 @@ public final class DlnaClient {
 
     static Device parseDescription(String location, String xml) throws IOException {
         String controlPath = null;
-        Matcher services = Pattern.compile("<service>(.*?)</service>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(xml);
+        Matcher services = Pattern.compile("<(?:\\w+:)?service(?:\\s[^>]*)?>(.*?)</(?:\\w+:)?service>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(xml);
         while (services.find()) {
             String block = services.group(1);
             String type = tag(block, "serviceType");
@@ -274,19 +378,17 @@ public final class DlnaClient {
 
     /** 让电视播放 url；startSeconds 大于 0 时在开始播放后异步重试跳转，避免阻塞控制线程。 */
     public void play(Device device, String url, String title, double startSeconds) throws IOException {
-        cancelPendingSeek();
+        int seekGen = cancelPendingSeek();
+        int generation = nextDeviceGeneration(device.id);
         String metadata = didl(url, title);
         soap(device, "SetAVTransportURI",
                 "<InstanceID>0</InstanceID><CurrentURI>" + escape(url) + "</CurrentURI>"
                         + "<CurrentURIMetaData>" + escape(metadata) + "</CurrentURIMetaData>");
+        if (generation != currentDeviceGeneration(device.id)) return;
         soap(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
-        if (startSeconds > 5) {
-            int generation;
-            synchronized (seekLock) {
-                generation = seekGeneration;
-            }
+        if (startSeconds > 5 && generation == currentDeviceGeneration(device.id)) {
             // 电视开始缓冲后才接受跳转，后台异步重试，不阻塞 pause/stop/discover
-            scheduleInitialSeek(device, startSeconds, generation, 0);
+            scheduleInitialSeek(device, startSeconds, seekGen, 0);
         }
     }
 
@@ -299,8 +401,9 @@ public final class DlnaClient {
     }
 
     public void stop(Device device) throws IOException {
-        cancelPendingSeek();
-        soap(device, "Stop", "<InstanceID>0</InstanceID>");
+        nextDeviceGeneration(device.id);
+        cancelPendingSeek(device.id);
+        soap(device, "Stop", "<InstanceID>0</InstanceID>", STOP_HTTP_TIMEOUT_MS);
     }
 
     public void seek(Device device, double seconds) throws IOException {
@@ -363,14 +466,18 @@ public final class DlnaClient {
     }
 
     private void soap(Device device, String action, String arguments) throws IOException {
+        soap(device, action, arguments, HTTP_TIMEOUT_MS);
+    }
+
+    private void soap(Device device, String action, String arguments, int timeoutMs) throws IOException {
         if (!isAllowedLanUrl(device.controlUrl)) {
             throw new IOException("拒绝访问非局域网 DLNA 控制地址");
         }
         byte[] body = envelope(action, arguments).getBytes(StandardCharsets.UTF_8);
         HttpURLConnection connection = (HttpURLConnection) new URL(device.controlUrl).openConnection();
         connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(HTTP_TIMEOUT_MS);
-        connection.setReadTimeout(HTTP_TIMEOUT_MS);
+        connection.setConnectTimeout(timeoutMs);
+        connection.setReadTimeout(timeoutMs);
         connection.setDoOutput(true);
         connection.setRequestMethod("POST");
         connection.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"");

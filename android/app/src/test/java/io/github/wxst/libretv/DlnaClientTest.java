@@ -5,7 +5,13 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.io.IOException;
 import java.net.InetAddress;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Test;
 
@@ -24,6 +30,87 @@ public class DlnaClientTest {
         assertEquals("客厅电视 & 乐播", device.name);
         assertEquals("Hisense E7K", device.model);
         assertEquals("http://192.168.1.20:49152/desc/upnp/control/AVTransport1", device.controlUrl);
+    }
+
+    @Test
+    public void parsesNamespacedAndAttributedServiceElements() throws Exception {
+        String namespacedXml = "<?xml version=\"1.0\"?><root xmlns:upnp=\"urn:schemas-upnp-org:device-1-0\"><device>"
+                + "<upnp:friendlyName>小米电视</upnp:friendlyName><upnp:modelName>S65</upnp:modelName>"
+                + "<upnp:UDN>uuid:tv-ns-1</upnp:UDN><upnp:serviceList>"
+                + "<upnp:service id=\"rc\" enabled=\"true\">"
+                + "<upnp:serviceType>urn:schemas-upnp-org:service:RenderingControl:1</upnp:serviceType>"
+                + "<upnp:controlURL>/rc</upnp:controlURL></upnp:service>"
+                + "<upnp:service id=\"avt\" xmlns:s=\"urn:schemas-upnp-org:service-1-0\">"
+                + "<upnp:serviceType>urn:schemas-upnp-org:service:AVTransport:1</upnp:serviceType>"
+                + "<upnp:controlURL>/ctl/avt</upnp:controlURL></upnp:service>"
+                + "</upnp:serviceList></device></root>";
+        DlnaClient.Device nsDevice = DlnaClient.parseDescription("http://192.168.1.30:49152/desc.xml", namespacedXml);
+        assertEquals("uuid:tv-ns-1", nsDevice.id);
+        assertEquals("小米电视", nsDevice.name);
+        assertEquals("S65", nsDevice.model);
+        assertEquals("http://192.168.1.30:49152/ctl/avt", nsDevice.controlUrl);
+
+        String attributedXml = "<root><device><friendlyName>Attributed TV</friendlyName><UDN>uuid:tv-attr-1</UDN>"
+                + "<serviceList><service type=\"av\" version=\"1\">"
+                + "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+                + "<controlURL>/avtransport</controlURL></service></serviceList></device></root>";
+        DlnaClient.Device attrDevice = DlnaClient.parseDescription("http://192.168.1.31:8080/desc.xml", attributedXml);
+        assertEquals("uuid:tv-attr-1", attrDevice.id);
+        assertEquals("http://192.168.1.31:8080/avtransport", attrDevice.controlUrl);
+
+        String routerWithAttrs = "<root><device><friendlyName>Router</friendlyName><upnp:serviceList>"
+                + "<upnp:service id=\"wan\"><upnp:serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</upnp:serviceType>"
+                + "<upnp:controlURL>/wan</upnp:controlURL></upnp:service></upnp:serviceList></device></root>";
+        assertNull(DlnaClient.parseDescription("http://192.168.1.1/desc.xml", routerWithAttrs));
+    }
+
+    @Test
+    public void describesLocationsConcurrentlyPreservingOrderAndDedup() {
+        List<String> locations = Arrays.asList(
+                "http://192.168.1.10/1.xml",
+                "http://192.168.1.11/2.xml",
+                "http://192.168.1.12/3.xml",
+                "http://192.168.1.13/dup.xml",
+                "http://192.168.1.14/fail.xml"
+        );
+        long start = System.currentTimeMillis();
+        List<DlnaClient.Device> devices = DlnaClient.describeLocations(locations, location -> {
+            try {
+                Thread.sleep(150);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+            if (location.endsWith("fail.xml")) throw new IOException("offline");
+            if (location.endsWith("dup.xml")) return new DlnaClient.Device("id-2", "TV 2 dup", "", "http://192.168.1.13/ctl");
+            if (location.endsWith("1.xml")) return new DlnaClient.Device("id-1", "TV 1", "", "http://192.168.1.10/ctl");
+            if (location.endsWith("2.xml")) return new DlnaClient.Device("id-2", "TV 2", "", "http://192.168.1.11/ctl");
+            return new DlnaClient.Device("id-3", "TV 3", "", "http://192.168.1.12/ctl");
+        }, () -> false);
+        long elapsed = System.currentTimeMillis() - start;
+        assertEquals(3, devices.size());
+        assertEquals("id-1", devices.get(0).id);
+        assertEquals("id-2", devices.get(1).id);
+        assertEquals("TV 2", devices.get(1).name);
+        assertEquals("id-3", devices.get(2).id);
+        assertTrue("expected parallel describe (< 550ms), got " + elapsed + "ms", elapsed < 550);
+    }
+
+    @Test
+    public void describesLocationsStopsWhenCancelled() {
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicInteger calls = new AtomicInteger();
+        List<DlnaClient.Device> devices = DlnaClient.describeLocations(
+                Arrays.asList("http://192.168.1.10/1.xml", "http://192.168.1.11/2.xml"),
+                location -> {
+                    calls.incrementAndGet();
+                    cancelled.set(true);
+                    return new DlnaClient.Device("id-1", "TV 1", "", "http://192.168.1.10/ctl");
+                },
+                cancelled::get
+        );
+        assertEquals(Collections.emptyList(), devices);
+        assertTrue(calls.get() >= 1);
     }
 
     @Test

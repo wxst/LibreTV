@@ -13,8 +13,49 @@
     let pendingFollow = null;
     let stopTimer = null;
     let commandSeq = 0;
+    let inFlightSeq = 0;
+    let inFlightDeviceId = '';
     let inFlightAction = '';
     let castWarning = '';
+    let controlSupportsSeq = isApp && !isLegacyControlVersion() && app.control.length !== 5;
+
+    function isLegacyControlVersion() {
+        if (typeof app?.version !== 'function') return false;
+        try {
+            const match = String(app.version() || '').match(/^(\d+)\.(\d+)\.(\d+)/);
+            if (!match) return false;
+            const [major, minor, patch] = match.slice(1).map(Number);
+            if (major !== 1) return major < 1;
+            if (minor !== 2) return minor < 2;
+            return patch < 3;
+        } catch {
+            return false;
+        }
+    }
+
+    function isControlSignatureError(error) {
+        const msg = String(error?.message || error || '');
+        return /method not found|no matching method|wrong number of arguments|invalid argument|signature|overload|can't be invoked/i.test(msg);
+    }
+
+    function resetInFlight() {
+        inFlightSeq = 0;
+        inFlightDeviceId = '';
+        inFlightAction = '';
+    }
+
+    function invokeNativeControl(deviceId, action, url, title, seconds, seq) {
+        if (controlSupportsSeq) {
+            try {
+                app.control(deviceId, action, url, title, seconds, seq);
+                return;
+            } catch (error) {
+                if (!isControlSignatureError(error)) throw error;
+                controlSupportsSeq = false;
+            }
+        }
+        app.control(deviceId, action, url, title, seconds);
+    }
 
     const escapeText = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 
@@ -44,7 +85,7 @@
     function forceDisconnectLocal(notice = '电视未响应，已在本地断开投屏') {
         clearStopTimer();
         pendingFollow = null;
-        inFlightAction = '';
+        resetInFlight();
         castWarning = '';
         state.busy = false;
         state.device = null;
@@ -130,21 +171,28 @@
     // ---- 遥控 ----
     function send(action, extra = {}) {
         if (!state.device) return;
+        const deviceId = state.device.id;
         commandSeq++;
+        const seq = commandSeq;
+        inFlightSeq = seq;
+        inFlightDeviceId = deviceId;
         inFlightAction = action;
         state.busy = true;
         renderBar();
         const source = state.source || {};
         try {
-            app.control(state.device.id, action, extra.url || source.url || '', extra.title || source.title || '', Number(extra.seconds || 0));
+            invokeNativeControl(deviceId, action, extra.url || source.url || '', extra.title || source.title || '', Number(extra.seconds || 0), seq);
         } catch (error) {
-            onResult({ action, ok: false, error: error.message });
+            onResult({ action, deviceId, seq, ok: false, error: error.message });
         }
     }
 
     function castTo(device, source = state.source) {
         if (!device || !source?.url) return;
         clearStopTimer();
+        if (state.device && state.device.id !== device.id) {
+            pendingFollow = null;
+        }
         state.device = device;
         state.source = source;
         state.paused = false;
@@ -170,7 +218,7 @@
         if (state.device === stoppingDevice && state.busy) {
             stopTimer = setTimeout(() => {
                 stopTimer = null;
-                if (state.device === stoppingDevice && commandSeq === stopSeq) {
+                if (state.device === stoppingDevice && commandSeq === stopSeq && inFlightSeq === stopSeq) {
                     forceDisconnectLocal('电视未响应，已在本地断开投屏');
                 }
             }, STOP_TIMEOUT_MS);
@@ -188,23 +236,34 @@
         if (!state.device) {
             clearStopTimer();
             state.busy = false;
-            inFlightAction = '';
+            resetInFlight();
             pendingFollow = null;
             return;
         }
-        if (inFlightAction === 'stop' && result?.action && result.action !== 'stop') {
+        const hasDeviceId = Boolean(result && typeof result.deviceId === 'string');
+        const hasSeq = Boolean(result && result.seq !== undefined && result.seq !== null && Number.isFinite(Number(result.seq)));
+        if (hasDeviceId && result.deviceId !== state.device.id) {
             return;
+        }
+        if (hasSeq) {
+            const resultSeq = Number(result.seq);
+            if (!inFlightSeq || resultSeq !== inFlightSeq) return;
+            if (inFlightDeviceId && hasDeviceId && result.deviceId !== inFlightDeviceId) return;
+        } else {
+            if (result?.action === 'stop' && inFlightAction !== 'stop') return;
+            if (inFlightAction && result?.action && result.action !== inFlightAction) return;
         }
         if (result?.action === 'stop') {
             forceDisconnectLocal(result?.ok ? '' : '电视未响应，已在本地断开投屏');
             return;
         }
         state.busy = false;
-        inFlightAction = '';
+        resetInFlight();
         if (!result?.ok) {
             const message = result?.error || '电视没有响应';
             if (result?.action === 'play') {
                 const device = state.device;
+                clearStopTimer();
                 pendingFollow = null;
                 castWarning = '';
                 state.device = null;
