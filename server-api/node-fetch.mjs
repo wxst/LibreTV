@@ -277,21 +277,44 @@ export function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers =
       }
     };
 
-    const clearHeaderTimeouts = () => {
-      if (activeReq) {
-        activeReq.removeListener?.('timeout', onHeaderTimeout);
-        activeReq.setTimeout?.(0);
-        activeReq.socket?.setTimeout?.(0);
+    const clearHeaderTimeouts = (() => {
+      let cleared = false;
+      return () => {
+        if (cleared) return;
+        cleared = true;
+        if (activeReq) {
+          activeReq.removeListener?.('timeout', onHeaderTimeout);
+          activeReq.setTimeout?.(0);
+          activeReq.socket?.setTimeout?.(0);
+        }
+        if (tunnelReq) {
+          tunnelReq.removeListener?.('timeout', onTunnelTimeout);
+          tunnelReq.setTimeout?.(0);
+        }
+        tunnelSocket?.setTimeout?.(0);
+        tunnelTlsSocket?.setTimeout?.(0);
+      };
+    })();
+
+    let transportReleased = false;
+
+    const releaseTransport = () => {
+      if (transportReleased) return;
+      transportReleased = true;
+      clearHeaderTimeouts();
+      // 一次性 CONNECT 隧道 Agent（keepAlive: false）无连接池可归还，正常结束后仍显式释放隧道句柄；
+      // 直连/普通代理请求不调用 activeReq.destroy()，让底层 socket 正常归还 http(s).globalAgent Keep-Alive 池。
+      if (tunnelAgent) {
+        if (tunnelTlsSocket && !tunnelTlsSocket.destroyed) tunnelTlsSocket.destroy();
+        if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy();
+        if (tunnelReq && !tunnelReq.destroyed && typeof tunnelReq.destroy === 'function') tunnelReq.destroy();
+        tunnelAgent.destroy();
+        tunnelAgent = null;
       }
-      if (tunnelReq) {
-        tunnelReq.removeListener?.('timeout', onTunnelTimeout);
-        tunnelReq.setTimeout?.(0);
-      }
-      tunnelSocket?.setTimeout?.(0);
-      tunnelTlsSocket?.setTimeout?.(0);
     };
 
     const destroyTransport = () => {
+      if (transportReleased) return;
       clearHeaderTimeouts();
       if (activeReq && !activeReq.destroyed && typeof activeReq.destroy === 'function') activeReq.destroy();
       if (tunnelReq && !tunnelReq.destroyed && typeof tunnelReq.destroy === 'function') tunnelReq.destroy();
@@ -343,7 +366,7 @@ export function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers =
       if (typeof onResponse === 'function') {
         finish(() => {
           try {
-            resolve(onResponse({ request: activeReq, response, destroyTransport }));
+            resolve(onResponse({ request: activeReq, response, destroyTransport, releaseTransport }));
           } catch (err) {
             destroyResponseStream(response);
             destroyTransport();
@@ -352,7 +375,7 @@ export function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers =
         });
         return;
       }
-      finish(() => resolve({ request: activeReq, response, destroyTransport }));
+      finish(() => resolve({ request: activeReq, response, destroyTransport, releaseTransport }));
     };
 
     // 通过 HTTP(S)_PROXY 出站时目标由代理解析，这里仍已校验目标 URL 与每一跳重定向地址
@@ -490,13 +513,13 @@ export async function fetchUpstreamWithRedirects(initialUrl, {
       signal,
       registerCleanup,
       onResponse: typeof onFinalResponse === 'function'
-        ? ({ request, response, destroyTransport }) => {
+        ? ({ request, response, destroyTransport, releaseTransport }) => {
             const statusCode = Number(response.statusCode) || 0;
             const rawLocation = response.headers?.location;
             if (REDIRECT_STATUSES.has(statusCode) && rawLocation) {
-              return { _isRedirect: true, request, response, destroyTransport, statusCode, rawLocation };
+              return { _isRedirect: true, request, response, destroyTransport, releaseTransport, statusCode, rawLocation };
             }
-            return onFinalResponse({ request, response, destroyTransport, statusCode, finalUrl: hopUrl });
+            return onFinalResponse({ request, response, destroyTransport, releaseTransport, statusCode, finalUrl: hopUrl });
           }
         : undefined
     });
@@ -537,7 +560,7 @@ export async function fetchUpstreamWithRedirects(initialUrl, {
   throw new Error('跳转次数过多');
 }
 
-function readUpstreamBufferBody({ response, destroyTransport, statusCode, finalUrl }, { signal, maxBytes }) {
+function readUpstreamBufferBody({ response, destroyTransport, releaseTransport, statusCode, finalUrl }, { signal, maxBytes }) {
   if (signal?.aborted) {
     destroyResponseStream(response);
     destroyTransport();
@@ -579,6 +602,7 @@ function readUpstreamBufferBody({ response, destroyTransport, statusCode, finalU
     const chunks = [];
     let size = 0;
     let settled = false;
+    let responseEnded = false;
 
     const destroyAll = () => {
       for (const decoder of decoders) {
@@ -604,6 +628,7 @@ function readUpstreamBufferBody({ response, destroyTransport, statusCode, finalU
     }
 
     signal?.addEventListener('abort', onAbort, { once: true });
+    response.once?.('end', () => { responseEnded = true; });
     response.on('error', fail);
     response.on('aborted', () => fail(new Error('上游响应流中断')));
     for (const decoder of decoders) decoder.on('error', fail);
@@ -623,7 +648,12 @@ function readUpstreamBufferBody({ response, destroyTransport, statusCode, finalU
       if (settled) return;
       settled = true;
       signal?.removeEventListener('abort', onAbort);
-      destroyAll();
+      // 正常完整读完响应体时释放传输而非销毁 socket，让直连 socket 正常归还 http(s).globalAgent Keep-Alive 池
+      if (stream === response || responseEnded || response.readableEnded || response.complete) {
+        if (typeof releaseTransport === 'function') releaseTransport();
+      } else {
+        destroyAll();
+      }
       resolve({ buffer: Buffer.concat(chunks), contentType, url: finalUrl, status: statusCode });
     });
   });
@@ -645,6 +675,7 @@ export async function fetchBinary(url, {
   const { signal, cleanup: cleanupSignal } = combineSignal(timeout, outerSignal);
   const cleanups = [];
   const registerCleanup = fn => cleanups.push(fn);
+  let succeeded = false;
 
   try {
     const { buffer, contentType, url: finalUrl, status } = await fetchUpstreamWithRedirects(url, {
@@ -659,6 +690,7 @@ export async function fetchBinary(url, {
       registerCleanup,
       onFinalResponse: upstream => readUpstreamBufferBody(upstream, { signal, maxBytes })
     });
+    succeeded = true;
     return {
       bytes: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
       contentType,
@@ -667,8 +699,12 @@ export async function fetchBinary(url, {
     };
   } finally {
     cleanupSignal();
-    for (const fn of cleanups.splice(0)) {
-      fn();
+    if (!succeeded) {
+      for (const fn of cleanups.splice(0)) {
+        fn();
+      }
+    } else {
+      cleanups.length = 0;
     }
   }
 }
@@ -684,9 +720,10 @@ export async function fetchText(url, {
   const { signal, cleanup: cleanupSignal } = combineSignal(timeout, outerSignal);
   const cleanups = [];
   const registerCleanup = fn => cleanups.push(fn);
+  let succeeded = false;
 
   try {
-    return await fetchUpstreamWithRedirects(url, {
+    const result = await fetchUpstreamWithRedirects(url, {
       method: 'GET',
       headersBuilder: () => ({
         'User-Agent': userAgent,
@@ -699,10 +736,16 @@ export async function fetchText(url, {
       registerCleanup,
       onFinalResponse: upstream => readUpstreamTextBody(upstream, { signal, maxBytes })
     });
+    succeeded = true;
+    return result;
   } finally {
     cleanupSignal();
-    for (const fn of cleanups.splice(0)) {
-      fn();
+    if (!succeeded) {
+      for (const fn of cleanups.splice(0)) {
+        fn();
+      }
+    } else {
+      cleanups.length = 0;
     }
   }
 }

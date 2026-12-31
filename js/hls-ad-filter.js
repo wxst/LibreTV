@@ -24,7 +24,64 @@
 
     // Tags that describe only the following segment (or an ad block's init section) and go away with it.
     const SEGMENT_TAG = /^#(?:EXTINF|EXT-X-BYTERANGE|EXT-X-PROGRAM-DATE-TIME|EXT-X-GAP|EXT-X-MAP)\b/;
+    const KEY_TAG = /^#EXT-X-KEY:/;
+    const MEDIA_SEQUENCE_TAG = /^#EXT-X-MEDIA-SEQUENCE:\s*(\d+)\s*$/;
     const DISCONTINUITY = /^#EXT-X-DISCONTINUITY\s*$/;
+    const IV_MASK_128 = (1n << 128n) - 1n;
+
+    function formatIvHex(seq) {
+        const n = typeof seq === 'bigint' ? seq : BigInt(seq);
+        return '0x' + (n & IV_MASK_128).toString(16).padStart(32, '0');
+    }
+
+    function parseKeyTag(line) {
+        const attrs = Object.create(null);
+        const raw = line.slice('#EXT-X-KEY:'.length);
+        for (const match of raw.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)) {
+            attrs[match[1]] = match[2];
+        }
+        const method = String(attrs.METHOD || '').replace(/^"|"$/g, '').trim().toUpperCase();
+        const uri = attrs.URI !== undefined ? attrs.URI.replace(/^"|"$/g, '') : '';
+        const hasIv = Object.prototype.hasOwnProperty.call(attrs, 'IV') && String(attrs.IV).trim() !== '';
+        const keyFormat = attrs.KEYFORMAT !== undefined
+            ? attrs.KEYFORMAT.replace(/^"|"$/g, '')
+            : 'identity';
+        const needsExplicitIv = (method === 'AES-128' || method === 'SAMPLE-AES') && keyFormat === 'identity' && !hasIv;
+        return { line, method, uri, hasIv, keyFormat, needsExplicitIv };
+    }
+
+    function withExplicitIv(keyLine, seq) {
+        return `${keyLine.replace(/,\s*$/, '')},IV=${formatIvHex(seq)}`;
+    }
+
+    function applyKeyToState(stateMap, parsedKey) {
+        if (parsedKey.method === 'NONE') {
+            stateMap.clear();
+            stateMap.set('identity', parsedKey);
+            return;
+        }
+        stateMap.set(parsedKey.keyFormat, parsedKey);
+    }
+
+    function hasActiveEncryption(stateMap) {
+        for (const key of stateMap.values()) {
+            if (key.method && key.method !== 'NONE') return true;
+        }
+        return false;
+    }
+
+    function isMainHeaderKeyCandidate(key, dominantDir, adDir, baseUrl) {
+        if (!key || key.method === 'NONE' || !key.uri) return false;
+        if (/^data:/i.test(key.uri.trim())) return true;
+        try {
+            const keyLoc = locate(key.uri, baseUrl);
+            if (keyLoc.dir === dominantDir) return true;
+            if (adDir && keyLoc.dir === adDir) return false;
+            return new URL(keyLoc.dir).origin === new URL(dominantDir).origin;
+        } catch {
+            return false;
+        }
+    }
 
     function parse(text) {
         const items = [];
@@ -183,7 +240,7 @@
             previousWasAd = true;
         }
         if (!adBlocks.size || adBlocks.size === order.length || removedSeconds > total * MAX_AD_SHARE) return null;
-        return { adBlocks, removedSeconds };
+        return { adBlocks, removedSeconds, dominantDir: dir.key };
     }
 
     function filterPlaylist(text, baseUrl) {
@@ -201,24 +258,150 @@
             const found = findAdBlocks(segments, total);
             if (!found) return unchanged;
 
-            const output = [];
-            let emittedSegment = false;
-            let pendingDiscontinuity = false;
-            let removedSegments = 0;
+            let origMediaSeq = 0n;
+            let hasMediaSeqTag = false;
             for (const item of items) {
                 if (item.kind === 'tag') {
+                    const match = MEDIA_SEQUENCE_TAG.exec(item.line);
+                    if (match) {
+                        origMediaSeq = BigInt(match[1]);
+                        hasMediaSeqTag = true;
+                        break;
+                    }
+                }
+            }
+            for (let i = 0; i < segments.length; i++) {
+                segments[i].origSeq = origMediaSeq + BigInt(i);
+            }
+            const firstKept = segments.find(seg => !found.adBlocks.has(seg.block));
+            if (!firstKept) return unchanged;
+            const outputMediaSeq = firstKept.origSeq;
+            const needInsertMediaSeq = !hasMediaSeqTag && outputMediaSeq !== origMediaSeq;
+
+            const output = [];
+            const mainKeys = new Map();
+            const emittedKeys = new Map();
+            const pendingKeys = [];
+            const headerFallbackKeys = [];
+            let emittedSegment = false;
+            let pendingDiscontinuity = false;
+            let seenAnySegment = false;
+            let seenDiscontinuity = false;
+            let adDroppedKey = false;
+            let removedSegments = 0;
+            let keptSegments = 0;
+            let insertedMediaSeq = false;
+
+            const emitKeysForSegment = (origSeq, newSeq) => {
+                if (!mainKeys.size) return;
+                if (mainKeys.size === 1 && mainKeys.get('identity')?.method === 'NONE') {
+                    const noneLine = mainKeys.get('identity').line;
+                    if (emittedKeys.size && !(emittedKeys.size === 1 && emittedKeys.get('identity') === noneLine)) {
+                        output.push(noneLine);
+                        emittedKeys.clear();
+                        emittedKeys.set('identity', noneLine);
+                    }
+                    adDroppedKey = false;
+                    return;
+                }
+                for (const [fmt, key] of mainKeys) {
+                    if (!key.method || key.method === 'NONE') continue;
+                    const desired = (key.needsExplicitIv && newSeq !== origSeq)
+                        ? withExplicitIv(key.line, origSeq)
+                        : key.line;
+                    if (emittedKeys.get(fmt) !== desired || adDroppedKey) {
+                        output.push(desired);
+                        emittedKeys.set(fmt, desired);
+                    }
+                }
+                adDroppedKey = false;
+            };
+
+            for (const item of items) {
+                if (item.kind === 'tag') {
+                    if (KEY_TAG.test(item.line)) {
+                        pendingKeys.push(parseKeyTag(item.line));
+                        continue;
+                    }
+                    if (MEDIA_SEQUENCE_TAG.test(item.line)) {
+                        output.push(`#EXT-X-MEDIA-SEQUENCE:${outputMediaSeq}`);
+                        continue;
+                    }
                     output.push(item.line);
+                    if (needInsertMediaSeq && !insertedMediaSeq && item.line === '#EXTM3U') {
+                        output.push(`#EXT-X-MEDIA-SEQUENCE:${outputMediaSeq}`);
+                        insertedMediaSeq = true;
+                    }
                 } else if (item.kind === 'disc') {
+                    seenDiscontinuity = true;
                     pendingDiscontinuity = true;
                 } else if (found.adBlocks.has(item.block)) {
-                    // Keep state-changing tags such as #EXT-X-KEY so later segments decode as before.
-                    output.push(...item.lines.slice(0, -1).filter(line => !SEGMENT_TAG.test(line)));
+                    const isPreRollHeader = !seenAnySegment && !seenDiscontinuity && item.block === 0;
+                    if (pendingKeys.length) {
+                        if (isPreRollHeader) {
+                            for (const pk of pendingKeys) {
+                                if (isMainHeaderKeyCandidate(pk, found.dominantDir, item.where?.dir, baseUrl)) {
+                                    headerFallbackKeys.push(pk);
+                                }
+                            }
+                        } else if (hasActiveEncryption(mainKeys)) {
+                            adDroppedKey = true;
+                        }
+                        pendingKeys.length = 0;
+                    }
+                    // Drop ad-segment tags and ad-private #EXT-X-KEY tags; keep only rare non-segment/non-key tags.
+                    for (const line of item.lines.slice(0, -1)) {
+                        if (KEY_TAG.test(line)) {
+                            if (hasActiveEncryption(mainKeys)) adDroppedKey = true;
+                        } else if (!SEGMENT_TAG.test(line)) {
+                            output.push(line);
+                        }
+                    }
+                    seenAnySegment = true;
                     removedSegments++;
                 } else {
+                    const newSeq = outputMediaSeq + BigInt(keptSegments);
                     if (pendingDiscontinuity && emittedSegment) output.push('#EXT-X-DISCONTINUITY');
                     pendingDiscontinuity = false;
-                    output.push(...item.lines);
+
+                    if (pendingKeys.length) {
+                        for (const pk of pendingKeys) applyKeyToState(mainKeys, pk);
+                        pendingKeys.length = 0;
+                        headerFallbackKeys.length = 0;
+                        adDroppedKey = false;
+                    } else if (!mainKeys.size && headerFallbackKeys.length) {
+                        for (const hk of headerFallbackKeys) applyKeyToState(mainKeys, hk);
+                        headerFallbackKeys.length = 0;
+                    }
+
+                    const segTags = item.lines.slice(0, -1);
+                    const segUri = item.lines[item.lines.length - 1];
+                    const firstInlineKeyIdx = segTags.findIndex(line => KEY_TAG.test(line));
+                    if (firstInlineKeyIdx === -1) {
+                        emitKeysForSegment(item.origSeq, newSeq);
+                        output.push(...item.lines);
+                    } else {
+                        const beforeKey = segTags.slice(0, firstInlineKeyIdx);
+                        if (beforeKey.length) {
+                            emitKeysForSegment(item.origSeq, newSeq);
+                            output.push(...beforeKey);
+                        }
+                        const afterKey = [];
+                        for (const line of segTags.slice(firstInlineKeyIdx)) {
+                            if (KEY_TAG.test(line)) {
+                                applyKeyToState(mainKeys, parseKeyTag(line));
+                                headerFallbackKeys.length = 0;
+                                adDroppedKey = false;
+                            } else {
+                                afterKey.push(line);
+                            }
+                        }
+                        emitKeysForSegment(item.origSeq, newSeq);
+                        output.push(...afterKey, segUri);
+                    }
+                    seenAnySegment = true;
                     emittedSegment = true;
+                    keptSegments++;
                 }
             }
             return {

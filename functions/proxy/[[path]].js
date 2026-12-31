@@ -8,6 +8,7 @@ import {
 } from '../../server-api/auth.mjs';
 import {
     applyProxyCorsHeaders,
+    combineSignal,
     isHttpsWebRequest,
     readResponseTextWithLimit
 } from '../../server-api/http-utils.mjs';
@@ -503,15 +504,19 @@ export async function onRequest(context) {
                 return { content, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
 
-            // 显式声明为 M3U8 Content-Type 时缓冲解码并校验 #EXTM3U（兼容伪 M3U8 返回 502 及 2 MiB 上限 413）。
+            // 显式声明为 M3U8 Content-Type 时缓冲解码并校验 #EXTM3U（兼容伪 M3U8 返回 502 及 2 MiB 上限 413），
+            // 读体阶段单独挂上超时与 request.signal，防止上游发头后挂死拖住 Worker。
             if (isM3u8ContentType(contentType)) {
+                const bodyTimer = combineSignal(FETCH_TIMEOUT_MS, request.signal);
                 let content;
                 try {
                     content = await readResponseTextWithLimit(response, M3U8_MAX_BYTES, {
                         message: '上游响应超过大小限制',
-                        status: 413
+                        status: 413,
+                        signal: bodyTimer.signal
                     });
                 } finally {
+                    bodyTimer.cleanup();
                     cleanup();
                 }
                 logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=false`);
@@ -526,15 +531,61 @@ export async function onRequest(context) {
 
             // 其余响应通过 ReadableStream 读取首 <=144B 前缀字节调 inspectM3u8Prefix：
             // 仅命中 #EXTM3U 时才缓冲 UTF-8 解码并改写；其余原样拼接首段字节与剩余流二进制透传（不经 TextDecoder）。
+            // 前缀嗅探与 M3U8 缓冲阶段均挂接 combineSignal(FETCH_TIMEOUT_MS, request.signal)，转直通或结束时释放。
             const reader = response.body.getReader();
             const prefixChunks = [];
             let bufferedBytes = 0;
             let reachedEof = false;
             let verdict = 'need_more';
 
+            const bodyTimer = combineSignal(FETCH_TIMEOUT_MS, request.signal);
+            const bodySignal = bodyTimer.signal;
+            const makeBodyAbortError = () => {
+                if (bodySignal?.reason instanceof Error) return bodySignal.reason;
+                return Object.assign(new Error('读取上游响应超时或已取消'), { name: 'AbortError' });
+            };
+            let onBodyAbort = null;
+            const abortPromise = bodySignal
+                ? new Promise((_, reject) => {
+                      onBodyAbort = () => {
+                          reject(makeBodyAbortError());
+                          reader.cancel('读取上游响应超时或已取消').catch(() => {});
+                      };
+                      if (bodySignal.aborted) {
+                          onBodyAbort();
+                      } else {
+                          bodySignal.addEventListener('abort', onBodyAbort, { once: true });
+                      }
+                  })
+                : null;
+            abortPromise?.catch(() => {});
+
+            const stopBodyGuard = () => {
+                if (bodySignal && onBodyAbort) {
+                    bodySignal.removeEventListener('abort', onBodyAbort);
+                    onBodyAbort = null;
+                }
+                bodyTimer.cleanup();
+            };
+
+            const readNextChunk = async () => {
+                if (bodySignal?.aborted) {
+                    throw makeBodyAbortError();
+                }
+                const readPromise = reader.read();
+                if (abortPromise) readPromise.catch(() => {});
+                const result = abortPromise
+                    ? await Promise.race([readPromise, abortPromise])
+                    : await readPromise;
+                if (bodySignal?.aborted) {
+                    throw makeBodyAbortError();
+                }
+                return result;
+            };
+
             try {
                 while (verdict === 'need_more' && bufferedBytes < M3U8_SNIFF_LIMIT) {
-                    const { done, value } = await reader.read();
+                    const { done, value } = await readNextChunk();
                     if (done) {
                         reachedEof = true;
                         break;
@@ -549,6 +600,7 @@ export async function onRequest(context) {
                     }
                 }
             } catch (readError) {
+                stopBodyGuard();
                 try { reader.releaseLock(); } catch {}
                 cleanup();
                 throw readError;
@@ -587,7 +639,7 @@ export async function onRequest(context) {
                         content += decoder.decode(chunk, { stream: true });
                     }
                     while (!reachedEof) {
-                        const { done, value } = await reader.read();
+                        const { done, value } = await readNextChunk();
                         if (done) {
                             reachedEof = true;
                             break;
@@ -607,11 +659,13 @@ export async function onRequest(context) {
                     logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=false (sniffed M3U8)`);
                     return { content, contentType, responseHeaders: response.headers, isBinary: false, streamDirectly: false, status: response.status, finalUrl };
                 } finally {
+                    stopBodyGuard();
                     try { reader.releaseLock(); } catch {}
                     cleanup();
                 }
             }
 
+            stopBodyGuard();
             const passthrough = createPrefixPassthroughStream(prefixChunks, reader, reachedEof, cleanup);
             logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=true`);
             return { content: passthrough, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
@@ -732,15 +786,6 @@ export async function onRequest(context) {
                     if (isM3u8ContentType(contentType)) {
                         return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
                     }
-                    const cachedHeaders = new Headers(headers);
-                    cachedHeaders.delete('content-encoding');
-                    cachedHeaders.delete('content-length');
-                    if (cachedCacheControl) {
-                        cachedHeaders.set('Cache-Control', cachedCacheControl);
-                    } else {
-                        cachedHeaders.delete('Cache-Control');
-                    }
-                    return createResponse(content, 200, cachedHeaders, { finalUrl: cachedFinalUrl });
                 }
             }
         }
@@ -755,11 +800,9 @@ export async function onRequest(context) {
             return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
         }
 
-        const kvMaxTtl = payloadIsM3u8 ? M3U8_CACHE_TTL : CACHE_TTL;
-        const kvTtl = resolveKvCacheTtl(upstreamCacheControl, { maxTtl: kvMaxTtl, minTtl: MIN_CACHE_TTL });
+        const kvTtl = resolveKvCacheTtl(upstreamCacheControl, { maxTtl: M3U8_CACHE_TTL, minTtl: MIN_CACHE_TTL });
         if (
-            !isHead &&
-            !rangeHeader &&
+            payloadIsM3u8 &&
             status === 200 &&
             !isBinary && kvNamespace &&
             !isUncacheableInKv(responseHeaders, contentType, finalUrl) &&
@@ -796,8 +839,18 @@ export async function onRequest(context) {
 
         logDebug(`内容不是 M3U8 (类型: ${contentType})，直接返回: ${finalUrl}`);
         const finalHeaders = new Headers(responseHeaders);
-        const hasEncoding = finalHeaders.has('content-encoding');
+        const rawEncoding = finalHeaders.get('content-encoding') || '';
+        const hasEncoding = rawEncoding
+            .split(',')
+            .map(part => part.trim().toLowerCase())
+            .some(part => part && part !== 'identity');
         finalHeaders.delete('Content-Encoding');
+        // 响应体已由运行时解压后，原强验证器与字节范围声明已失效（对齐 server.mjs / RFC 9110 §8.8.3）
+        if (hasEncoding) {
+            finalHeaders.delete('ETag');
+            finalHeaders.delete('Content-MD5');
+            finalHeaders.delete('Accept-Ranges');
+        }
         if (!streamDirectly || hasEncoding || isNullBodyStatus(status)) {
             finalHeaders.delete('Content-Length');
         }

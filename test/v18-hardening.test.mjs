@@ -1132,18 +1132,19 @@ test('v1.8.0 frontend blocks Douban tag XSS, enforces logout/401, and keeps scri
 //    cast-receiver scheme validation, player.js re-auth loading guard
 // ---------------------------------------------------------------------------
 test('v1.8.0 player fixes: danmaku MangoTV cap, hls-ad-filter EXT-X-MAP, goBack open redirect, URL utils, and cast schemes', async () => {
-  // 1. hls-ad-filter removes #EXT-X-MAP inside ad blocks while preserving main #EXT-X-MAP and #EXT-X-KEY
+  // 1. hls-ad-filter removes #EXT-X-MAP and ad-private #EXT-X-KEY inside ad blocks while preserving main #EXT-X-MAP and #EXT-X-KEY
   const adSandbox = { window: {}, console, URL };
   vm.runInNewContext(await readProjectFile('js/hls-ad-filter.js'), adSandbox);
   const fmp4Playlist = [
     '#EXTM3U',
     '#EXT-X-VERSION:7',
     '#EXT-X-TARGETDURATION:6',
+    '#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/keep.key"',
     '#EXT-X-MAP:URI="main_init.mp4"',
     ...Array.from({ length: 12 }, (_, i) => `#EXTINF:6.0,\nhttps://cdn.example/show/seg${String(i).padStart(2, '0')}.m4s`),
     '#EXT-X-DISCONTINUITY',
     '#EXT-X-MAP:URI="https://ads.example/ad_init.mp4"',
-    '#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/keep.key"',
+    '#EXT-X-KEY:METHOD=AES-128,URI="https://ads.example/ad_only.key"',
     '#EXTINF:5.0,',
     'https://ads.example/ad01.m4s',
     '#EXTINF:5.0,',
@@ -1156,6 +1157,7 @@ test('v1.8.0 player fixes: danmaku MangoTV cap, hls-ad-filter EXT-X-MAP, goBack 
   const filtered = adSandbox.window.HlsAdFilter.filterPlaylist(fmp4Playlist, 'https://cdn.example/show/index.m3u8');
   assert.equal(filtered.removedSegments, 2);
   assert.doesNotMatch(filtered.content, /ad_init\.mp4/);
+  assert.doesNotMatch(filtered.content, /ad_only\.key/);
   assert.match(filtered.content, /main_init\.mp4/);
   assert.match(filtered.content, /keep\.key/);
 
