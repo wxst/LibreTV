@@ -31,23 +31,33 @@
         const controller = new AbortController();
         let aborted = false;
         let timedOut = false;
-        const abort = () => {
+        let timer = null;
+        let abort = null;
+        const cleanup = () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (abort) signal?.removeEventListener('abort', abort);
+        };
+        abort = () => {
             if (aborted) return;
             aborted = true;
+            cleanup();
             controller.abort();
         };
         if (signal?.aborted) abort();
         else signal?.addEventListener('abort', abort, { once: true });
-        const timer = timeoutMs > 0 ? setTimeout(() => {
-            if (aborted) return;
-            timedOut = true;
-            aborted = true;
-            controller.abort();
-        }, timeoutMs) : null;
-        const cleanup = () => {
-            if (timer !== null) clearTimeout(timer);
-            signal?.removeEventListener('abort', abort);
-        };
+        if (!aborted && Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647) {
+            timer = setTimeout(() => {
+                timer = null;
+                if (aborted) return;
+                timedOut = true;
+                aborted = true;
+                cleanup();
+                controller.abort();
+            }, timeoutMs);
+        }
         return {
             signal: controller.signal,
             get aborted() { return aborted || controller.signal.aborted; },
@@ -64,17 +74,26 @@
         // Standalone VM fallback when loaded without js/config.js.
         const raw = String(targetUrl || '').trim();
         if (!raw) return null;
-        const origin = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
+        const rawOrigin = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
             ? window.location.origin
             : '';
+        let origin = '';
+        if (rawOrigin) {
+            try {
+                const originUrl = new URL(rawOrigin);
+                if (originUrl.protocol === 'http:' || originUrl.protocol === 'https:') origin = originUrl.origin;
+            } catch {}
+        }
+        if (!origin && /^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(raw)) return null;
+        const parseBase = origin || 'http://libretv.local';
         let parsed;
         try {
-            parsed = new URL(raw, origin || 'http://libretv.local');
+            parsed = new URL(raw, parseBase);
         } catch {
             return null;
         }
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== parseBase) return null;
         if (!parsed.pathname.startsWith('/proxy/')) return null;
-        if (origin ? parsed.origin !== origin : /^(?:https?:)?\/\//i.test(raw)) return null;
         const encoded = parsed.pathname.slice('/proxy/'.length);
         if (!encoded) return null;
         try {

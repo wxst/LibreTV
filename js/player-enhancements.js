@@ -38,17 +38,26 @@
         // Standalone fallback for cast.html and isolated VM tests without js/config.js.
         const raw = String(url || '').trim();
         if (!raw) return null;
-        const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
+        const rawOrigin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
             ? location.origin
             : '';
+        let origin = '';
+        if (rawOrigin) {
+            try {
+                const originUrl = new URL(rawOrigin);
+                if (originUrl.protocol === 'http:' || originUrl.protocol === 'https:') origin = originUrl.origin;
+            } catch {}
+        }
+        if (!origin && /^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(raw)) return null;
+        const parseBase = origin || 'http://libretv.local';
         let parsed;
         try {
-            parsed = new URL(raw, origin || 'http://libretv.local');
+            parsed = new URL(raw, parseBase);
         } catch {
             return null;
         }
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== parseBase) return null;
         if (!parsed.pathname.startsWith('/proxy/')) return null;
-        if (origin ? parsed.origin !== origin : /^(?:https?:)?\/\//i.test(raw)) return null;
         const encoded = parsed.pathname.slice('/proxy/'.length);
         if (!encoded) return null;
         try {

@@ -228,8 +228,9 @@ function normalizeBaseOrigin(baseOrigin) {
     const raw = baseOrigin !== undefined ? String(baseOrigin || '').trim() : getRuntimeBaseOrigin();
     if (!raw || raw === 'null') return '';
     try {
-        const origin = new URL(raw).origin;
-        return origin && origin !== 'null' ? origin : '';
+        const parsed = new URL(raw);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        return parsed.origin && parsed.origin !== 'null' ? parsed.origin : '';
     } catch {
         return '';
     }
@@ -239,6 +240,7 @@ function parseProxyUrl(url, baseOrigin) {
     const raw = String(url || '').trim();
     if (!raw) return null;
     const origin = normalizeBaseOrigin(baseOrigin);
+    if (!origin && /^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(raw)) return null;
     const parseBase = origin || 'http://libretv.local';
     let parsed;
     try {
@@ -246,9 +248,8 @@ function parseProxyUrl(url, baseOrigin) {
     } catch {
         return null;
     }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== parseBase) return null;
     if (!parsed.pathname.startsWith('/proxy/')) return null;
-    // Reject cross-origin and protocol-relative bypasses (e.g. //other.host/proxy/...).
-    if (origin ? parsed.origin !== origin : /^(?:https?:)?\/\//i.test(raw)) return null;
     const encoded = parsed.pathname.slice('/proxy/'.length);
     if (!encoded) return null;
     let targetUrl = '';
@@ -302,9 +303,21 @@ function linkSignals(...args) {
     let timedOut = false;
     let timer = null;
 
+    const cleanup = () => {
+        if (timer !== null && typeof clearTimeout === 'function') {
+            clearTimeout(timer);
+            timer = null;
+        }
+        for (const [sig, fn] of listeners) {
+            sig.removeEventListener?.('abort', fn);
+        }
+        listeners.length = 0;
+    };
+
     const onExternalAbort = () => {
         if (aborted) return;
         aborted = true;
+        cleanup();
         controller?.abort();
     };
     for (const sig of signals) {
@@ -318,26 +331,16 @@ function linkSignals(...args) {
             listeners.push([sig, onExternalAbort]);
         }
     }
-    if (timeoutMs > 0 && !aborted && typeof setTimeout === 'function') {
+    if (!aborted && Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647 && typeof setTimeout === 'function') {
         timer = setTimeout(() => {
             timer = null;
             if (aborted) return;
             timedOut = true;
             aborted = true;
+            cleanup();
             controller?.abort();
         }, timeoutMs);
     }
-
-    const cleanup = () => {
-        if (timer !== null && typeof clearTimeout === 'function') {
-            clearTimeout(timer);
-            timer = null;
-        }
-        for (const [sig, fn] of listeners) {
-            sig.removeEventListener?.('abort', fn);
-        }
-        listeners.length = 0;
-    };
 
     return {
         signal: controller?.signal,
