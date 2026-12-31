@@ -365,23 +365,43 @@ test('v1.9.3 #128.3 enforces isLikelyApiUrl no-store/no-KV, respects upstream Ca
       assert.equal(kvPuts.length, prevPutCount, `${tc.url} non-M3U8 passthrough must not write to KV`);
     }
 
-    // Re-reading a pre-cached non-M3U8 entry from KV still preserves private, max-age=300 (never overwrites with 86400)
+    // Non-M3U8 KV entries are never cached or served (only M3U8 is KV-cached); cached M3U8 preserves capped private max-age
     const { sha256Hex } = await import('../server-api/auth.mjs');
     kvStore.set(`proxy_raw:${await sha256Hex('https://cdn.example/a-300.txt')}`, JSON.stringify({
-      body: 'hello',
+      body: 'stale-non-m3u8',
       finalUrl: 'https://cdn.example/a-300.txt',
       cacheControl: 'public, max-age=300',
       headers: JSON.stringify({ 'content-type': 'text/plain' })
     }));
-    let upstreamHitOnCached = 0;
-    globalThis.fetch = async () => { upstreamHitOnCached++; return new Response('fresh'); };
-    const cached300 = await cfProxy({
+    let upstreamHitOnNonM3u8 = 0;
+    globalThis.fetch = async () => {
+      upstreamHitOnNonM3u8++;
+      return new Response('fresh', { status: 200, headers: { 'Content-Type': 'text/plain', 'Cache-Control': 'public, max-age=300' } });
+    };
+    const nonM3u8Bypass = await cfProxy({
       request: new Request(`https://tv.example/proxy/${encodeURIComponent('https://cdn.example/a-300.txt')}`, { headers: { Cookie: cfCookie } }),
       env,
       waitUntil
     });
-    assert.equal(upstreamHitOnCached, 0);
-    assert.equal(cached300.headers.get('cache-control'), 'private, max-age=300');
+    assert.equal(upstreamHitOnNonM3u8, 1);
+    assert.equal(await nonM3u8Bypass.text(), 'fresh');
+    assert.equal(nonM3u8Bypass.headers.get('cache-control'), 'private, max-age=300');
+
+    kvStore.set(`proxy_raw:${await sha256Hex('https://cdn.example/cached-list.m3u8')}`, JSON.stringify({
+      body: '#EXTM3U\n#EXTINF:5,\nseg.ts\n',
+      finalUrl: 'https://cdn.example/cached-list.m3u8',
+      cacheControl: 'public, max-age=300',
+      headers: JSON.stringify({ 'content-type': 'application/vnd.apple.mpegurl' })
+    }));
+    let upstreamHitOnCachedM3u8 = 0;
+    globalThis.fetch = async () => { upstreamHitOnCachedM3u8++; return new Response('fresh'); };
+    const cachedM3u8 = await cfProxy({
+      request: new Request(`https://tv.example/proxy/${encodeURIComponent('https://cdn.example/cached-list.m3u8')}`, { headers: { Cookie: cfCookie } }),
+      env,
+      waitUntil
+    });
+    assert.equal(upstreamHitOnCachedM3u8, 0);
+    assert.equal(cachedM3u8.headers.get('cache-control'), 'private, max-age=60');
 
     // M3U8 cases: cap <= 60s (response & KV TTL), respect no-store / no-cache / short max-age
     const m3u8Cases = [

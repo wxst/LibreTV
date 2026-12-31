@@ -37,6 +37,13 @@ import {
   createNodeApiV1Handler
 } from './server-api/node-api-adapter.mjs';
 import {
+  isSecureProxyRequest,
+  isTrustedProxyAddress as isTrustedProxyIp,
+  isTrustedProxyRequest,
+  normalizeIpAddress,
+  parseTrustProxySetting
+} from './server-api/node-net-utils.mjs';
+import {
   M3U8_CONTENT_TYPE,
   M3U8_MAX_BYTES,
   M3U8_MAX_CACHE_TTL,
@@ -120,85 +127,6 @@ function parseBooleanEnv(raw) {
   return ['1', 'true', 'yes', 'on'].includes(String(raw ?? '').trim().toLowerCase());
 }
 
-function normalizeIpAddress(raw) {
-  let ip = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  const zoneIndex = ip.indexOf('%');
-  if (zoneIndex !== -1) ip = ip.slice(0, zoneIndex);
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice(7);
-    if (net.isIPv4(mapped)) return mapped;
-  }
-  return ip;
-}
-
-function addLoopbackSubnets(blockList) {
-  blockList.addSubnet('127.0.0.0', 8, 'ipv4');
-  blockList.addAddress('::1', 'ipv6');
-}
-
-function addPrivateSubnets(blockList) {
-  addLoopbackSubnets(blockList);
-  blockList.addSubnet('10.0.0.0', 8, 'ipv4');
-  blockList.addSubnet('172.16.0.0', 12, 'ipv4');
-  blockList.addSubnet('192.168.0.0', 16, 'ipv4');
-  blockList.addSubnet('fc00::', 7, 'ipv6');
-  blockList.addSubnet('fe80::', 10, 'ipv6');
-}
-
-function parseTrustProxySetting(raw) {
-  const value = String(raw ?? '').trim().toLowerCase();
-  if (!value || value === 'auto') return { mode: 'loopback', list: null };
-  if (['1', 'true', 'yes', 'on', '*'].includes(value)) return { mode: 'always', list: null };
-  if (['0', 'false', 'no', 'off'].includes(value)) return { mode: 'never', list: null };
-
-  const blockList = new net.BlockList();
-  let count = 0;
-  for (const rawEntry of value.split(',')) {
-    const entry = rawEntry.trim();
-    if (!entry) continue;
-    if (entry === 'loopback') {
-      addLoopbackSubnets(blockList);
-      count++;
-      continue;
-    }
-    if (entry === 'private') {
-      addPrivateSubnets(blockList);
-      count++;
-      continue;
-    }
-    const slash = entry.indexOf('/');
-    if (slash !== -1) {
-      const ipPart = normalizeIpAddress(entry.slice(0, slash));
-      const prefixStr = entry.slice(slash + 1).trim();
-      if (!/^\d+$/.test(prefixStr)) continue;
-      const prefix = Number(prefixStr);
-      const family = net.isIP(ipPart);
-      if (family === 4 && prefix >= 0 && prefix <= 32) {
-        blockList.addSubnet(ipPart, prefix, 'ipv4');
-        count++;
-      } else if (family === 6 && prefix >= 0 && prefix <= 128) {
-        blockList.addSubnet(ipPart, prefix, 'ipv6');
-        count++;
-      }
-      continue;
-    }
-    const ipPart = normalizeIpAddress(entry);
-    const family = net.isIP(ipPart);
-    if (family === 4) {
-      blockList.addAddress(ipPart, 'ipv4');
-      count++;
-    } else if (family === 6) {
-      blockList.addAddress(ipPart, 'ipv6');
-      count++;
-    }
-  }
-  if (count === 0) {
-    console.warn(`警告: TRUST_PROXY 配置无效，已回退为拒绝转发头`);
-    return { mode: 'never', list: null };
-  }
-  return { mode: 'list', list: blockList };
-}
-
 function parseCookieSecureSetting(raw) {
   const value = String(raw ?? '').trim().toLowerCase();
   if (!value || value === 'auto') return 'auto';
@@ -270,7 +198,6 @@ const STATIC_COMPRESS_CACHE_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const STATIC_COMPRESS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const STATIC_COMPRESS_CACHE_MAX_ENTRIES = 64;
 const COMPRESSIBLE_STATIC_EXTS = new Set(['.js', '.mjs', '.css', '.html', '.json', '.map', '.svg', '.xml', '.txt']);
-const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const SENSITIVE_QUERY_PARAM_RE = /^(?:x[-_]?)?(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|secret|password|passwd|sig|signature)$/i;
 const STEALTH_ROOT_FILES = new Set([
   'VERSION.txt',
@@ -429,24 +356,11 @@ const inFlightLogins = new Map();
 
 // 仅在显式开启 TRUST_PROXY（1/true/private/IP 或 CIDR 列表）或来自本机回环反代连接时信任转发头，避免公网直连伪造
 function isTrustedProxyAddress(remoteAddress, setting = config.trustProxy) {
-  if (setting.mode === 'always') return true;
-  if (setting.mode === 'never') return false;
-  const raw = String(remoteAddress || '').trim().toLowerCase();
-  const normalized = normalizeIpAddress(raw);
-  if (!normalized) return false;
-  if (setting.mode === 'loopback') {
-    return LOOPBACK_ADDRESSES.has(raw) ||
-      normalized === '::1' ||
-      (net.isIPv4(normalized) && normalized.startsWith('127.'));
-  }
-  const family = net.isIP(normalized);
-  if (family === 4) return setting.list.check(normalized, 'ipv4');
-  if (family === 6) return setting.list.check(normalized, 'ipv6');
-  return false;
+  return isTrustedProxyIp(remoteAddress, setting);
 }
 
 function isTrustedProxy(req) {
-  return isTrustedProxyAddress(req.socket?.remoteAddress);
+  return isTrustedProxyRequest(req, config.trustProxy);
 }
 
 function getClientIp(req) {
@@ -477,12 +391,7 @@ function getClientIp(req) {
 }
 
 function isSecureRequest(req) {
-  if (req.socket?.encrypted) return true;
-  if (!isTrustedProxy(req)) return false;
-  const protoHeader = String(req.headers['x-forwarded-proto'] || '').trim();
-  if (!protoHeader) return false;
-  const parts = protoHeader.split(',').map(part => part.trim().toLowerCase()).filter(Boolean);
-  return parts[parts.length - 1] === 'https';
+  return isSecureProxyRequest(req, config.trustProxy);
 }
 
 function isInternalUpstreamHost(rawHost) {
@@ -814,11 +723,13 @@ function shouldRetryProxyError(error, statusCode, signal) {
 }
 
 function streamUpstreamResponse(upstream, { req, res, controller, probe, range = '', isDisconnected, registerCleanup }) {
-  const { response: upstreamRes, destroyTransport, statusCode, finalUrl } = upstream;
+  const { response: upstreamRes, destroyTransport, releaseTransport, statusCode, finalUrl } = upstream;
   const maxBytes = probe ? Math.min(config.proxyMaxBytes, PROBE_MAX_BYTES) : config.proxyMaxBytes;
   const isRangeRequest = Boolean(range);
 
   let finished = false;
+  let completedNormally = false;
+  let upstreamEnded = false;
   let headersWritten = false;
   let exceeded = false;
   let streamedBytes = 0;
@@ -847,7 +758,21 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
 
   const swallowUpstreamError = () => {};
 
+  const finishNormal = () => {
+    if (completedNormally) return;
+    completedNormally = true;
+    clearIdleTimer();
+    clearDrainTimer();
+    bufferedChunks = null;
+    bufferedBytes = 0;
+    if (onDrain) res.removeListener('drain', onDrain);
+    if (typeof releaseTransport === 'function') {
+      releaseTransport();
+    }
+  };
+
   const destroyAll = () => {
+    if (completedNormally) return;
     clearIdleTimer();
     clearDrainTimer();
     bufferedChunks = null;
@@ -863,6 +788,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     destroyTransport();
   };
 
+  upstreamRes.once?.('end', () => { upstreamEnded = true; });
   registerCleanup(destroyAll);
 
   if (isDisconnected() || controller.signal.aborted) {
@@ -897,8 +823,9 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     return;
   }
 
+  const isHead = req.method === 'HEAD';
   const chain = buildDecoderChain(
-    upstreamRes,
+    isHead ? null : upstreamRes,
     upstreamRes.headers?.['content-encoding']
   );
   const { stream: activeStream, codings, unsupported } = chain;
@@ -1093,7 +1020,9 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
   for (const decoder of decoders) {
     decoder.on('error', handleStreamError);
   }
-  activeStream.on('error', handleStreamError);
+  if (activeStream && activeStream !== upstreamRes) {
+    activeStream.on('error', handleStreamError);
+  }
 
   res.on('error', () => {
     if (finished) return;
@@ -1102,11 +1031,19 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     destroyAll();
   });
 
-  if (req.method === 'HEAD') {
+  if (isHead) {
     finished = true;
     writeResponseHeaders();
     res.end();
-    destroyAll();
+    if (upstreamEnded || upstreamRes.readableEnded) {
+      finishNormal();
+    } else {
+      upstreamRes.once('end', finishNormal);
+      upstreamRes.once('error', destroyAll);
+      upstreamRes.once('aborted', destroyAll);
+      upstreamRes.once('close', destroyAll);
+      upstreamRes.resume();
+    }
     return;
   }
 
@@ -1204,6 +1141,13 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
       return;
     }
     finished = true;
+    const completeUpstream = () => {
+      if (activeStream === upstreamRes || upstreamEnded || upstreamRes.readableEnded) {
+        finishNormal();
+      } else {
+        destroyAll();
+      }
+    };
     if (mode === 'sniff' || mode === 'buffer_m3u8') {
       const pending = bufferedChunks || [];
       const totalBytes = bufferedBytes;
@@ -1237,7 +1181,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
           m3u8Headers['content-length'] = String(rewrittenBuffer.length);
           writeResponseHeaders(m3u8Headers);
           res.end(rewrittenBuffer);
-          destroyAll();
+          completeUpstream();
           return;
         }
       }
@@ -1256,12 +1200,12 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
       } else {
         res.end();
       }
-      destroyAll();
+      completeUpstream();
       return;
     }
     writeResponseHeaders();
     res.end();
-    destroyAll();
+    completeUpstream();
   });
 }
 
@@ -1272,6 +1216,13 @@ function fetchText(url, options = {}) {
     timeout: parsePositiveInt(options.timeout, config.timeout),
     userAgent: config.userAgent,
     maxBytes: API_FETCH_MAX_BYTES
+  });
+}
+
+function fetchBinary(url, options = {}) {
+  return nodeFetchBinary(url, {
+    ...options,
+    userAgent: config.userAgent
   });
 }
 
@@ -1787,7 +1738,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
 const handleApiV1Route = createNodeApiV1Handler({
   getApiKey: () => process.env.API_KEY || '',
   fetchText,
-  fetchBinary: nodeFetchBinary,
+  fetchBinary,
   corsOrigin: config.corsOrigin,
   maxConcurrent: config.apiV1MaxConcurrent,
   stealthMode: config.stealthMode,
@@ -1821,9 +1772,10 @@ async function handleRequest(req, res) {
     rawPathname === '/diagnostics.html' ||
     (rawPathname.startsWith('/s=') && rawPathname.length > 3 && !rawPathname.slice(3).includes('/'))
   )) {
+    const isPlayer = rawPathname === '/player.html';
     const isDiagnostics = rawPathname === '/diagnostics.html';
     const isSearchShortcut = rawPathname.startsWith('/s=');
-    const stealthProtected = config.stealthMode && (isDiagnostics || isSearchShortcut);
+    const stealthProtected = config.stealthMode && (isPlayer || isDiagnostics || isSearchShortcut);
     if (stealthProtected && !(await hasValidSession(req))) {
       sendNotFound(req, res, { 'Cache-Control': 'no-store' });
       return;

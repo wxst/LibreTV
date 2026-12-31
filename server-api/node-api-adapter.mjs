@@ -1,6 +1,6 @@
 // Node HTTP `/api/v1` 适配器与 HTTP CONNECT 拒绝器：供 server.mjs 与 server-api/standalone.mjs 共用。
 import { handleApi } from './api.mjs';
-import { buildApiCorsHeaders } from './http-utils.mjs';
+import { buildApiCorsHeaders, mergeCorsHeaders } from './http-utils.mjs';
 import { isNullBodyStatus } from './proxy-headers.mjs';
 
 export const FORBIDDEN_FETCH_METHODS = Object.freeze(new Set(['CONNECT', 'TRACE', 'TRACK']));
@@ -75,6 +75,7 @@ export function createNodeApiV1Handler({
   getApiKey,
   fetchText,
   fetchBinary,
+  apiHandler = handleApi,
   corsOrigin = '',
   maxConcurrent = 64,
   stealthMode = false,
@@ -177,7 +178,7 @@ export function createNodeApiV1Handler({
         return;
       }
 
-      const response = await handleApi(webRequest, {
+      const response = await apiHandler(webRequest, {
         apiKey: configuredApiKey,
         fetchText,
         fetchBinary,
@@ -188,9 +189,7 @@ export function createNodeApiV1Handler({
       if (res.writableEnded || res.destroyed) return;
       const mergedHeaders = new Headers(response.headers);
       mergedHeaders.set('X-Content-Type-Options', 'nosniff');
-      for (const [key, value] of Object.entries(corsHeaders)) {
-        mergedHeaders.set(key, value);
-      }
+      mergeCorsHeaders(mergedHeaders, corsHeaders);
       const body = isNullBodyStatus(response.status)
         ? null
         : Buffer.from(await response.arrayBuffer());
