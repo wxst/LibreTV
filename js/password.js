@@ -524,6 +524,8 @@ function isPasswordVerified() {
 function clearSensitiveViewsForLogout() {
     window.cancelActiveSearch?.();
     window.cancelPlayFromHistory?.();
+    window.cancelMovieSourceSpeedChecks?.();
+    window.cancelResourceSwitchSpeedChecks?.();
     if (typeof window.closeSettingsPanel === 'function') {
         window.closeSettingsPanel();
     } else {
@@ -617,6 +619,7 @@ window.closeSettingsPasswordForm = closeSettingsPasswordForm;
 window.submitSettingsPasswordForm = submitSettingsPasswordForm;
 window.verifyPassword = verifyPassword;
 window.logoutPassword = logoutPassword;
+window.hasActiveSearchQuery = hasActiveSearchForDoubanSuppress;
 window.ensurePasswordProtection = ensurePasswordProtection;
 window.checkSession = checkSession;
 window.waitForPasswordReady = waitForPasswordReady;
@@ -801,6 +804,34 @@ function showSettingsPasswordModal(onSuccess) {
     }, 100);
 }
 
+function hasActiveSearchForDoubanSuppress() {
+    const resultsArea = document.getElementById('resultsArea');
+    if (resultsArea && !resultsArea.classList?.contains('hidden')) {
+        return true;
+    }
+    try {
+        const loc = window.location;
+        const pathname = String(loc?.pathname || '');
+        if (pathname.startsWith('/s=') && decodeURIComponent(pathname.slice(3)).trim()) {
+            return true;
+        }
+        const searchStr = String(loc?.search || '');
+        if (searchStr) {
+            const params = new URLSearchParams(searchStr);
+            if (String(params.get('s') || '').trim()) {
+                return true;
+            }
+        }
+    } catch {
+        // 忽略非法 URL 参数
+    }
+    const searchInput = document.getElementById('searchInput');
+    if (searchInput && String(searchInput.value || '').trim()) {
+        return true;
+    }
+    return false;
+}
+
 /**
  * 隐藏密码验证弹窗
  */
@@ -825,11 +856,13 @@ function hidePasswordModal() {
             return;
         }
 
-        // 如果启用豆瓣区域则显示豆瓣区域
+        // 如果启用豆瓣区域且当前无活跃搜索词或结果页，则显示豆瓣区域
         const doubanArea = document.getElementById('doubanArea');
         if (localStorage.getItem('doubanEnabled') === 'true' && doubanArea) {
-            doubanArea.classList.remove('hidden');
-            if (typeof initDouban === 'function') initDouban();
+            if (!hasActiveSearchForDoubanSuppress()) {
+                doubanArea.classList.remove('hidden');
+                if (typeof initDouban === 'function') initDouban();
+            }
         }
     }
 }

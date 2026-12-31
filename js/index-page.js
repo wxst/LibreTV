@@ -109,9 +109,28 @@ document.addEventListener('DOMContentLoaded', function() {
             toggleClearButton();
         }
 
+        const expectedKeyword = String(keyword).trim();
+        let cancelled = false;
+        const onInputChange = () => {
+            if (!searchInput) return;
+            if (String(searchInput.value || '').trim() !== expectedKeyword) {
+                cancelled = true;
+            }
+        };
+        if (searchInput?.addEventListener) {
+            searchInput.addEventListener('input', onInputChange);
+        }
+
         const execute = () => {
+            if (searchInput?.removeEventListener) {
+                searchInput.removeEventListener('input', onInputChange);
+            }
+            if (cancelled) return;
+            if (searchInput && String(searchInput.value || '').trim() !== expectedKeyword) {
+                return;
+            }
             if (typeof search === 'function') {
-                search();
+                search({ skipHistory: true });
             }
             updateHistory();
         };

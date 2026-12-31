@@ -104,7 +104,7 @@ test('merged results keep every version and prefer clear copies over camera ones
 });
 test('search cards and source lists show the version of every source',async()=>{
  const app=await readFile(new URL('../js/app.js',import.meta.url),'utf8');
- assert.match(app,/escapeHtmlAttr\(searchCardVersionText\(group\) \|\| '暂无介绍'\)/);
+ assert.match(app,/const versionText = searchCardVersionText\(group\) \|\| '暂无介绍';/);
  assert.match(app,/tag\.className = `grouped-source-version/);
  const player=await readFile(new URL('../js/player.js',import.meta.url),'utf8');
  assert.match(player,/resource-version-tag/);

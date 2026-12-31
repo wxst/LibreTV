@@ -10,6 +10,7 @@ function readStoredArray(key, fallback) {
 }
 let selectedAPIs = readStoredArray('selectedAPIs', [...DEFAULT_SELECTED_APIS]); // 默认选中资源
 let customAPIs = readStoredArray('customAPIs', []); // 存储自定义API列表
+let editingCustomApiIndex = null;
 
 // 添加当前播放的集数索引
 let currentEpisodeIndex = 0;
@@ -21,6 +22,7 @@ let currentVideoMeta = { year: '', kind: '' };
 let currentVideoTitle = '';
 let currentSearchResults = [];
 let currentSearchGroups = [];
+let currentSearchGroupsByKey = new Map();
 let activeSearchRequest = 0;
 let activeSearchController = null;
 let searchFilter = window.SearchFilter ? window.SearchFilter.defaultFilter() : null; // 搜索结果的类型/年份/地区筛选与排序
@@ -402,29 +404,59 @@ function renderCustomAPIsList() {
     });
 }
 
+function resetCustomApiFormFields() {
+    const nameInput = document.getElementById('customApiName');
+    const urlInput = document.getElementById('customApiUrl');
+    const detailInput = document.getElementById('customApiDetail');
+    const isAdultInput = document.getElementById('customApiIsAdult');
+    if (nameInput) nameInput.value = '';
+    if (urlInput) urlInput.value = '';
+    if (detailInput) detailInput.value = '';
+    if (isAdultInput) isAdultInput.checked = false;
+}
+
+function renderCustomApiFormButtons(isEditing = false) {
+    const form = document.getElementById('addCustomApiForm');
+    const buttonContainer = form?.querySelector?.('div:last-child');
+    if (!buttonContainer) return;
+    const primaryLabel = isEditing ? '更新' : '添加';
+    const cancelHandler = isEditing ? 'cancelEditCustomApi()' : 'cancelAddCustomApi()';
+    buttonContainer.innerHTML = `
+        <button onclick="submitCustomApiForm()" class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded text-xs">${primaryLabel}</button>
+        <button onclick="${cancelHandler}" class="bg-[#444] hover:bg-[#555] text-white px-3 py-1 rounded text-xs">取消</button>
+    `;
+}
+
+function submitCustomApiForm() {
+    if (editingCustomApiIndex !== null) {
+        return updateCustomApi(editingCustomApiIndex);
+    }
+    return addCustomApi();
+}
+
 // 编辑自定义API
 function editCustomApi(index) {
     if (index < 0 || index >= customAPIs.length) return;
+    editingCustomApiIndex = index;
     const api = customAPIs[index];
-    document.getElementById('customApiName').value = api.name;
-    document.getElementById('customApiUrl').value = api.url;
-    document.getElementById('customApiDetail').value = api.detail || '';
+    const nameInput = document.getElementById('customApiName');
+    const urlInput = document.getElementById('customApiUrl');
+    const detailInput = document.getElementById('customApiDetail');
     const isAdultInput = document.getElementById('customApiIsAdult');
+    if (nameInput) nameInput.value = api.name;
+    if (urlInput) urlInput.value = api.url;
+    if (detailInput) detailInput.value = api.detail || '';
     if (isAdultInput) isAdultInput.checked = api.isAdult || false;
     const form = document.getElementById('addCustomApiForm');
     if (form) {
         form.classList.remove('hidden');
-        const buttonContainer = form.querySelector('div:last-child');
-        buttonContainer.innerHTML = `
-            <button onclick="updateCustomApi(${index})" class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded text-xs">更新</button>
-            <button onclick="cancelEditCustomApi()" class="bg-[#444] hover:bg-[#555] text-white px-3 py-1 rounded text-xs">取消</button>
-        `;
+        renderCustomApiFormButtons(true);
     }
 }
 
 // 更新自定义API
-function updateCustomApi(index) {
-    if (index < 0 || index >= customAPIs.length) return;
+function updateCustomApi(index = editingCustomApiIndex) {
+    if (index === null || index === undefined || index < 0 || index >= customAPIs.length) return;
     const nameInput = document.getElementById('customApiName');
     const urlInput = document.getElementById('customApiUrl');
     const detailInput = document.getElementById('customApiDetail');
@@ -453,26 +485,20 @@ function updateCustomApi(index) {
     renderCustomAPIsList();
     checkAdultAPIsSelected();
     window.refreshDoubanAdultTagState?.();
+    editingCustomApiIndex = null;
     restoreAddCustomApiButtons();
-    nameInput.value = '';
-    urlInput.value = '';
-    if (detailInput) detailInput.value = '';
-    if (isAdultInput) isAdultInput.checked = false;
-    document.getElementById('addCustomApiForm').classList.add('hidden');
+    resetCustomApiFormFields();
+    document.getElementById('addCustomApiForm')?.classList.add('hidden');
     showToast('已更新自定义API: ' + name, 'success');
 }
 
 // 取消编辑自定义API
 function cancelEditCustomApi() {
-    // 清空表单
-    document.getElementById('customApiName').value = '';
-    document.getElementById('customApiUrl').value = '';
-    document.getElementById('customApiDetail').value = '';
-    const isAdultInput = document.getElementById('customApiIsAdult');
-    if (isAdultInput) isAdultInput.checked = false;
+    editingCustomApiIndex = null;
+    resetCustomApiFormFields();
 
     // 隐藏表单
-    document.getElementById('addCustomApiForm').classList.add('hidden');
+    document.getElementById('addCustomApiForm')?.classList.add('hidden');
 
     // 恢复添加按钮
     restoreAddCustomApiButtons();
@@ -480,12 +506,7 @@ function cancelEditCustomApi() {
 
 // 恢复自定义API添加按钮
 function restoreAddCustomApiButtons() {
-    const form = document.getElementById('addCustomApiForm');
-    const buttonContainer = form.querySelector('div:last-child');
-    buttonContainer.innerHTML = `
-        <button onclick="addCustomApi()" class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded text-xs">添加</button>
-        <button onclick="cancelAddCustomApi()" class="bg-[#444] hover:bg-[#555] text-white px-3 py-1 rounded text-xs">取消</button>
-    `;
+    renderCustomApiFormButtons(false);
 }
 
 // 更新选中的API列表
@@ -541,6 +562,9 @@ function selectAllAPIs(selectAll = true, excludeAdult = false) {
 
 // 显示添加自定义API表单
 function showAddCustomApiForm() {
+    editingCustomApiIndex = null;
+    resetCustomApiFormFields();
+    restoreAddCustomApiButtons();
     const form = document.getElementById('addCustomApiForm');
     if (form) {
         form.classList.remove('hidden');
@@ -549,14 +573,11 @@ function showAddCustomApiForm() {
 
 // 取消添加自定义API - 修改函数来重用恢复按钮逻辑
 function cancelAddCustomApi() {
+    editingCustomApiIndex = null;
     const form = document.getElementById('addCustomApiForm');
     if (form) {
         form.classList.add('hidden');
-        document.getElementById('customApiName').value = '';
-        document.getElementById('customApiUrl').value = '';
-        document.getElementById('customApiDetail').value = '';
-        const isAdultInput = document.getElementById('customApiIsAdult');
-        if (isAdultInput) isAdultInput.checked = false;
+        resetCustomApiFormFields();
 
         // 确保按钮是添加按钮
         restoreAddCustomApiButtons();
@@ -603,11 +624,10 @@ function addCustomApi() {
     updateSelectedApiCount();
     checkAdultAPIsSelected();
     window.refreshDoubanAdultTagState?.();
-    nameInput.value = '';
-    urlInput.value = '';
-    if (detailInput) detailInput.value = '';
-    if (isAdultInput) isAdultInput.checked = false;
-    document.getElementById('addCustomApiForm').classList.add('hidden');
+    editingCustomApiIndex = null;
+    resetCustomApiFormFields();
+    restoreAddCustomApiButtons();
+    document.getElementById('addCustomApiForm')?.classList.add('hidden');
     showToast('已添加自定义API: ' + name, 'success');
 }
 
@@ -635,6 +655,14 @@ function removeCustomApi(index) {
         }
         return id;
     });
+
+    if (editingCustomApiIndex !== null) {
+        if (editingCustomApiIndex === index) {
+            cancelEditCustomApi();
+        } else if (editingCustomApiIndex > index) {
+            editingCustomApiIndex -= 1;
+        }
+    }
 
     localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
 
@@ -791,6 +819,9 @@ function setupEventListeners() {
 // 重置搜索区域
 function resetSearchArea({ pushHistory = true } = {}) {
     cancelActiveSearch();
+    currentSearchResults = [];
+    currentSearchGroups = [];
+    currentSearchGroupsByKey = new Map();
     // 清理搜索结果
     document.getElementById('results').innerHTML = '';
     document.getElementById('searchInput').value = '';
@@ -1016,9 +1047,267 @@ function setupSearchFilterBar() {
 }
 document.addEventListener('DOMContentLoaded', setupSearchFilterBar);
 
+function getSearchGroupKey(group) {
+    const item = Array.isArray(group) ? group[0] : null;
+    if (!item) return '';
+    const info = window.QuickPlay?.logic?.identity
+        ? window.QuickPlay.logic.identity(item)
+        : {
+            title: item.vod_name || item.title || '',
+            year: String(item.vod_year || '').match(/(?:19|20)\d{2}/)?.[0] || '',
+            kind: normalizeVideoMeta('', item.type_name || '').kind
+        };
+    const normTitle = String(info.title || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+    if (normTitle && info.year && info.kind) {
+        return `${normTitle}|${info.year}|${info.kind}`;
+    }
+    return `${item.source_code || ''}:${item.vod_id || ''}`;
+}
+
+function rebuildSearchGroupsMap(groups) {
+    const nextMap = new Map();
+    for (let i = 0; i < groups.length; i++) {
+        const group = groups[i];
+        const baseKey = getSearchGroupKey(group) || `group:${i}`;
+        let key = baseKey;
+        let suffix = 1;
+        while (nextMap.has(key)) {
+            key = `${baseKey}#${suffix++}`;
+        }
+        nextMap.set(key, group);
+    }
+    currentSearchGroupsByKey = nextMap;
+    return nextMap;
+}
+
+function resolveSearchGroup(keyOrIndex) {
+    if (typeof keyOrIndex === 'string' && currentSearchGroupsByKey.has(keyOrIndex)) {
+        return currentSearchGroupsByKey.get(keyOrIndex);
+    }
+    if (typeof keyOrIndex === 'number' && currentSearchGroups[keyOrIndex]) {
+        return currentSearchGroups[keyOrIndex];
+    }
+    if (typeof keyOrIndex === 'string' && /^\d+$/.test(keyOrIndex)) {
+        return currentSearchGroups[Number(keyOrIndex)] || null;
+    }
+    return null;
+}
+
+function setCardBadge(badgesWrap, name, text, className) {
+    let badge = badgesWrap.querySelector?.(`[data-search-badge="${name}"]`);
+    if (!text) {
+        badge?.remove?.();
+        return;
+    }
+    if (!badge) {
+        badge = document.createElement('span');
+        badge.setAttribute('data-search-badge', name);
+        badgesWrap.appendChild(badge);
+    }
+    if (badge.className !== className) badge.className = className;
+    if (badge.textContent !== text) badge.textContent = text;
+}
+
+const SEARCH_CARD_COVER_HTML = '<img data-search-img="true" class="h-full w-full object-cover transition-transform hover:scale-110" loading="lazy" referrerpolicy="no-referrer"><div class="absolute inset-0 bg-gradient-to-r from-black/30 to-transparent"></div>';
+
+function createSearchCoverContainer(coverUrl, name) {
+    const coverWrap = document.createElement('div');
+    coverWrap.className = 'relative flex-shrink-0 search-card-img-container';
+    coverWrap.setAttribute('data-search-cover', 'true');
+    coverWrap.innerHTML = SEARCH_CARD_COVER_HTML;
+    const img = coverWrap.querySelector('img');
+    img.src = coverUrl;
+    img.dataset.originalSrc = coverUrl;
+    img.setAttribute('data-original-src', coverUrl);
+    img.alt = name;
+    img.addEventListener?.('error', () => {
+        window.setImageProxyFallback?.(img, img.dataset?.originalSrc || img.getAttribute?.('data-original-src'), '无封面');
+    });
+    return coverWrap;
+}
+
+function createSearchResultCard(groupKey) {
+    const card = document.createElement('div');
+    card.className = 'card-hover bg-[#111] rounded-lg overflow-hidden cursor-pointer transition-all hover:scale-[1.02] h-full shadow-sm hover:shadow-md';
+    card.dataset.groupKey = groupKey;
+    card.setAttribute('data-group-key', groupKey);
+    card.setAttribute('role', 'button');
+    card.tabIndex = 0;
+
+    const layout = document.createElement('div');
+    layout.className = 'flex h-full';
+    layout.setAttribute('data-search-layout', 'true');
+
+    const body = document.createElement('div');
+    body.className = 'p-2 flex flex-col flex-grow';
+
+    const top = document.createElement('div');
+    top.className = 'flex-grow';
+
+    const title = document.createElement('h3');
+    title.className = 'font-semibold mb-2 break-words line-clamp-2';
+
+    const badges = document.createElement('div');
+    badges.className = 'flex flex-wrap gap-1 mb-2';
+    badges.setAttribute('data-search-badges', 'true');
+
+    const version = document.createElement('p');
+    version.className = 'text-gray-400 line-clamp-2 overflow-hidden mb-2';
+    version.setAttribute('data-search-version', 'true');
+
+    top.appendChild(title);
+    top.appendChild(badges);
+    top.appendChild(version);
+
+    const footer = document.createElement('div');
+    footer.className = 'flex justify-between items-center mt-1 pt-1 border-t border-gray-800';
+
+    const sourceSlot = document.createElement('div');
+    sourceSlot.setAttribute('data-search-source-slot', 'true');
+
+    const detailsBtn = document.createElement('button');
+    detailsBtn.type = 'button';
+    detailsBtn.className = 'quick-card-details';
+    detailsBtn.setAttribute('data-search-action', 'details');
+    detailsBtn.addEventListener?.('click', event => {
+        event.stopPropagation?.();
+        quickPlaySearchResult(card.dataset?.groupKey || card.getAttribute?.('data-group-key'), true);
+    });
+
+    const watchLaterBtn = document.createElement('button');
+    watchLaterBtn.type = 'button';
+    watchLaterBtn.className = 'quick-card-details';
+    watchLaterBtn.setAttribute('data-search-action', 'watch-later');
+    watchLaterBtn.textContent = '稍后看';
+    watchLaterBtn.addEventListener?.('click', event => {
+        event.stopPropagation?.();
+        saveSearchResultForLater(card.dataset?.groupKey || card.getAttribute?.('data-group-key'));
+    });
+
+    footer.appendChild(sourceSlot);
+    footer.appendChild(detailsBtn);
+    footer.appendChild(watchLaterBtn);
+
+    body.appendChild(top);
+    body.appendChild(footer);
+    layout.appendChild(body);
+    card.appendChild(layout);
+
+    card.addEventListener?.('click', () => {
+        quickPlaySearchResult(card.dataset?.groupKey || card.getAttribute?.('data-group-key'));
+    });
+    card.addEventListener?.('keydown', event => {
+        if (event.target === card && (event.key === 'Enter' || event.key === ' ')) {
+            event.preventDefault?.();
+            quickPlaySearchResult(card.dataset?.groupKey || card.getAttribute?.('data-group-key'));
+        }
+    });
+
+    return card;
+}
+
+function updateSearchResultCard(card, group, rating, groupKey) {
+    const item = group[0];
+    const name = String(item.vod_name || '');
+    const resultTypeLabel = getResultTypeLabel(item);
+    const resultTypeClass = getResultTypeLabelClass(item);
+    const sourceText = group.length > 1 ? `${group.length} 个来源` : (item.source_name ? String(item.source_name) : '');
+    const sourceCode = item.source_code || '';
+    const apiBaseUrl = item.api_url || (sourceCode && API_SITES[sourceCode]?.api) || '';
+    const coverUrl = normalizeImageUrl(item.vod_pic, apiBaseUrl);
+    const hasCover = Boolean(coverUrl);
+
+    if (card.dataset) card.dataset.groupKey = groupKey;
+    if (card.getAttribute?.('data-group-key') !== groupKey) {
+        card.setAttribute?.('data-group-key', groupKey);
+    }
+    if (item.api_url) {
+        if (card.getAttribute?.('data-api-url') !== item.api_url) {
+            card.setAttribute?.('data-api-url', item.api_url);
+        }
+    } else if (card.getAttribute?.('data-api-url')) {
+        card.removeAttribute?.('data-api-url');
+    }
+
+    const layout = card.querySelector?.('[data-search-layout]');
+    const existingCover = layout?.querySelector?.('[data-search-cover]');
+    if (hasCover) {
+        if (!existingCover) {
+            const coverWrap = createSearchCoverContainer(coverUrl, name);
+            if (typeof layout?.insertBefore === 'function') {
+                layout.insertBefore(coverWrap, layout.firstChild || null);
+            } else {
+                layout?.appendChild?.(coverWrap);
+            }
+        } else {
+            const img = existingCover.querySelector?.('[data-search-img]') || existingCover.querySelector?.('img');
+            if (img) {
+                const currentOrig = img.dataset?.originalSrc || img.getAttribute?.('data-original-src') || '';
+                if (!currentOrig) {
+                    img.src = coverUrl;
+                    if (img.dataset) img.dataset.originalSrc = coverUrl;
+                    img.setAttribute?.('data-original-src', coverUrl);
+                }
+                if (img.alt !== name) img.alt = name;
+            }
+        }
+    } else if (existingCover) {
+        existingCover.remove?.();
+    }
+
+    const title = card.querySelector?.('h3');
+    if (title) {
+        if (title.textContent !== name) title.textContent = name;
+        if (title.getAttribute?.('title') !== name) title.setAttribute?.('title', name);
+        title.classList?.toggle?.('text-center', !hasCover);
+    }
+
+    const badges = card.querySelector?.('[data-search-badges]');
+    if (badges) {
+        badges.classList?.toggle?.('justify-center', !hasCover);
+        setCardBadge(badges, 'type', resultTypeLabel, `text-xs py-0.5 px-1.5 rounded ${resultTypeClass}`);
+        setCardBadge(badges, 'year', item.vod_year ? String(item.vod_year) : '', 'text-xs py-0.5 px-1.5 rounded bg-opacity-20 bg-purple-500 text-purple-300');
+        setCardBadge(badges, 'rating', rating > 0 ? `★ ${rating.toFixed(1)}` : '', 'search-card-rating text-xs py-0.5 px-1.5 rounded');
+    }
+
+    const version = card.querySelector?.('[data-search-version]');
+    if (version) {
+        const versionText = searchCardVersionText(group) || '暂无介绍';
+        if (version.textContent !== versionText) version.textContent = versionText;
+        version.classList?.toggle?.('text-center', !hasCover);
+    }
+
+    const sourceSlot = card.querySelector?.('[data-search-source-slot]');
+    if (sourceSlot) {
+        let pill = sourceSlot.querySelector?.('span');
+        if (!sourceText) {
+            pill?.remove?.();
+        } else {
+            if (!pill) {
+                pill = document.createElement('span');
+                pill.className = 'bg-[#222] text-xs px-1.5 py-0.5 rounded-full';
+                sourceSlot.appendChild(pill);
+            }
+            if (pill.textContent !== sourceText) pill.textContent = sourceText;
+        }
+    }
+
+    const detailsBtn = card.querySelector?.('[data-search-action="details"]');
+    if (detailsBtn) {
+        const detailsLabel = group.length > 1 ? '来源' : '详情';
+        if (detailsBtn.textContent !== detailsLabel) detailsBtn.textContent = detailsLabel;
+    }
+}
+
 function renderSearchResults(query, groups, completed, total) {
     lastSearchRender = { query, completed, total };
     const resultsDiv = document.getElementById('results');
+    const keyByGroup = new Map();
+    const groupsMap = rebuildSearchGroupsMap(groups);
+    for (const [key, group] of groupsMap.entries()) {
+        keyByGroup.set(group, key);
+    }
+
     renderSearchFilterBar(groups);
     const entries = window.SearchFilter && searchFilter
         ? window.SearchFilter.apply(groups, query, searchFilter)
@@ -1038,82 +1327,51 @@ function renderSearchResults(query, groups, completed, total) {
         return;
     }
     try {
-        // 添加XSS保护，使用textContent和属性转义
-        const safeResults = entries.map(({ group, index: resultIndex, rating }) => {
-            const item = group[0];
-            const safeName = escapeHtmlAttr(item.vod_name || '');
-            const resultTypeLabel = getResultTypeLabel(item);
-            const safeTypeLabel = escapeHtmlAttr(resultTypeLabel);
-            const resultTypeClass = getResultTypeLabelClass(item);
-            const sourceInfo = group.length > 1 ? `<span class="bg-[#222] text-xs px-1.5 py-0.5 rounded-full">${group.length} 个来源</span>` : item.source_name ?
-                `<span class="bg-[#222] text-xs px-1.5 py-0.5 rounded-full">${escapeHtmlAttr(item.source_name)}</span>` : '';
-            const sourceCode = item.source_code || '';
-            const apiBaseUrl = item.api_url || (sourceCode && API_SITES[sourceCode]?.api) || '';
-            const coverUrl = normalizeImageUrl(item.vod_pic, apiBaseUrl);
-            const safeCoverUrl = escapeHtmlAttr(coverUrl);
+        const existingByKey = new Map();
+        const staleNonCards = [];
+        for (const child of Array.from(resultsDiv.children || [])) {
+            const key = child.dataset?.groupKey ?? child.getAttribute?.('data-group-key');
+            if (key) {
+                if (existingByKey.has(key)) {
+                    child.remove?.();
+                } else {
+                    existingByKey.set(key, child);
+                }
+            } else {
+                staleNonCards.push(child);
+            }
+        }
+        staleNonCards.forEach(node => node.remove?.());
 
-            // 添加API URL属性，用于详情获取
-            const apiUrlAttr = item.api_url ?
-                `data-api-url="${escapeHtmlAttr(item.api_url)}"` : '';
+        entries.forEach(({ group, rating }, slotIndex) => {
+            const groupKey = keyByGroup.get(group) || getSearchGroupKey(group);
+            if (!groupsMap.has(groupKey)) groupsMap.set(groupKey, group);
+            let card = existingByKey.get(groupKey);
+            if (card) {
+                existingByKey.delete(groupKey);
+            } else {
+                card = createSearchResultCard(groupKey);
+            }
+            updateSearchResultCard(card, group, rating, groupKey);
 
-            // 修改为水平卡片布局，图片在左侧，文本在右侧，并优化样式
-            const hasCover = Boolean(coverUrl);
+            const currentAtSlot = resultsDiv.children?.[slotIndex] || null;
+            if (currentAtSlot !== card) {
+                const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+                const preserveFocus = activeEl && card.contains?.(activeEl) ? activeEl : null;
+                if (typeof resultsDiv.insertBefore === 'function') {
+                    resultsDiv.insertBefore(card, currentAtSlot);
+                } else {
+                    resultsDiv.appendChild?.(card);
+                }
+                if (preserveFocus && typeof document !== 'undefined' && document.activeElement !== preserveFocus) {
+                    preserveFocus.focus?.({ preventScroll: true });
+                }
+            }
+        });
 
-            return `
-                <div class="card-hover bg-[#111] rounded-lg overflow-hidden cursor-pointer transition-all hover:scale-[1.02] h-full shadow-sm hover:shadow-md" 
-                     onclick="quickPlaySearchResult(${resultIndex})" onkeydown="if(event.target === this && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); quickPlaySearchResult(${resultIndex}); }" role="button" tabindex="0" ${apiUrlAttr}>
-                    <div class="flex h-full">
-                        ${hasCover ? `
-                        <div class="relative flex-shrink-0 search-card-img-container">
-                            <img src="${safeCoverUrl}" data-original-src="${safeCoverUrl}" alt="${safeName}"
-                                 class="h-full w-full object-cover transition-transform hover:scale-110" 
-                                 onerror="window.setImageProxyFallback(this, this.dataset.originalSrc, '无封面')"
-                                 loading="lazy" referrerpolicy="no-referrer">
-                            <div class="absolute inset-0 bg-gradient-to-r from-black/30 to-transparent"></div>
-                        </div>` : ''}
-                        
-                        <div class="p-2 flex flex-col flex-grow">
-                            <div class="flex-grow">
-                                <h3 class="font-semibold mb-2 break-words line-clamp-2 ${hasCover ? '' : 'text-center'}" title="${safeName}">${safeName}</h3>
-                                
-                                <div class="flex flex-wrap ${hasCover ? '' : 'justify-center'} gap-1 mb-2">
-                                    ${safeTypeLabel ?
-                    `<span class="text-xs py-0.5 px-1.5 rounded ${resultTypeClass}">
-                                          ${safeTypeLabel}
-                                      </span>` : ''}
-                                    ${(item.vod_year || '') ?
-                    `<span class="text-xs py-0.5 px-1.5 rounded bg-opacity-20 bg-purple-500 text-purple-300">
-                                          ${escapeHtmlAttr(item.vod_year)}
-                                      </span>` : ''}
-                                    ${rating > 0 ? `<span class="search-card-rating text-xs py-0.5 px-1.5 rounded">★ ${rating.toFixed(1)}</span>` : ''}
-                                </div>
-                                <p class="text-gray-400 line-clamp-2 overflow-hidden ${hasCover ? '' : 'text-center'} mb-2">
-                                    ${escapeHtmlAttr(searchCardVersionText(group) || '暂无介绍')}
-                                </p>
-                            </div>
-                            
-                            <div class="flex justify-between items-center mt-1 pt-1 border-t border-gray-800">
-                                ${sourceInfo ? `<div>${sourceInfo}</div>` : '<div></div>'}
-                                <button type="button" class="quick-card-details" onclick="event.stopPropagation(); quickPlaySearchResult(${resultIndex}, true)">${group.length > 1 ? '来源' : '详情'}</button>
-                                <button type="button" class="quick-card-details" onclick="event.stopPropagation(); saveSearchResultForLater(${resultIndex})">稍后看</button>
-                                <!-- 接口名称过长会被挤变形
-                                <div>
-                                    <span class="text-gray-500 flex items-center hover:text-blue-400 transition-colors">
-                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
-                                        </svg>
-                                        播放
-                                    </span>
-                                </div>
-                                -->
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            `;
-        }).join('');
-
-        resultsDiv.innerHTML = safeResults;
+        for (const staleCard of existingByKey.values()) {
+            staleCard.remove?.();
+        }
     } catch (error) {
         console.error('搜索结果渲染失败:', error);
     }
@@ -1177,14 +1435,17 @@ function movieSourceName(sourceCode) {
 
 function normalizeVideoMeta(yearValue = '', typeValue = '') {
     const rawYear = String(yearValue || '').match(/(?:19|20)\d{2}/)?.[0] || '';
-    const rawKind = /片|电影|movie/i.test(String(typeValue || ''))
-        ? 'movie'
-        : /剧|tv|series/i.test(String(typeValue || ''))
-            ? 'tv'
-            : '';
+    const typeText = String(typeValue || '');
+    const rawKind = /纪录|记录|动画|动漫|综艺|晚会|真人秀|番剧/.test(typeText)
+        ? ''
+        : /片|电影|movie/i.test(typeText)
+            ? 'movie'
+            : /剧(?!情)|tv|series/i.test(typeText)
+                ? 'tv'
+                : '';
     if (window.QuickPlay?.logic?.identity) {
         const info = window.QuickPlay.logic.identity({ vod_year: yearValue, type_name: typeValue });
-        return { year: info.year || rawYear, kind: info.kind || rawKind };
+        return { year: info.year || rawYear, kind: info.kind };
     }
     return { year: rawYear, kind: rawKind };
 }
@@ -1929,18 +2190,18 @@ function searchCardVersionText(group) {
     return labels.length > 3 ? `${labels.slice(0, 3).join(' · ')} 等` : labels.join(' · ');
 }
 
-function quickPlaySearchResult(index, details = false) {
-    const group = currentSearchGroups[index];
+function quickPlaySearchResult(keyOrIndex, details = false) {
+    const group = resolveSearchGroup(keyOrIndex);
     if (!group?.length) return;
     const item = group[0];
     if (details && group.length === 1) return showDetails(item.vod_id, item.vod_name, item.source_code);
-    if (details) return showGroupedSearchSources(index);
+    if (details) return showGroupedSearchSources(keyOrIndex);
     const request = QuickPlay.logic.identity(item);
     QuickPlay.open(group.length > 1 ? request : {...request, id: String(item.vod_id), source: item.source_code});
 }
 
-function showGroupedSearchSources(index) {
-    const group = currentSearchGroups[index];
+function showGroupedSearchSources(keyOrIndex) {
+    const group = resolveSearchGroup(keyOrIndex);
     if (!group) return;
     const modal = document.getElementById('modal');
     document.getElementById('modalTitle').textContent = group[0].vod_name || '选择资源';
@@ -1973,8 +2234,8 @@ function showGroupedSearchSources(index) {
     modal.classList.remove('hidden');
 }
 
-function saveSearchResultForLater(index) {
-    const group = currentSearchGroups[index];
+function saveSearchResultForLater(keyOrIndex) {
+    const group = resolveSearchGroup(keyOrIndex);
     if (!group?.length) return;
     const item = group[0];
     LibreExperience.addWatchLater({...QuickPlay.logic.identity(item), ...(group.length === 1 ? {source:item.source_code, id:item.vod_id} : {})});

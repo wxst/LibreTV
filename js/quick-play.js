@@ -2,7 +2,13 @@
 (() => {
     const norm = value => String(value || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
     const year = value => String(value || '').match(/(?:19|20)\d{2}/)?.[0] || '';
-    const kind = value => /片|电影|movie/i.test(value || '') ? 'movie' : /剧|tv|series/i.test(value || '') ? 'tv' : '';
+    const kind = value => {
+        const text = String(value || '');
+        if (/纪录|记录|动画|动漫|综艺|晚会|真人秀|番剧/.test(text)) return '';
+        if (/片|电影|movie/i.test(text)) return 'movie';
+        if (/剧(?!情)|tv|series/i.test(text)) return 'tv';
+        return '';
+    };
     const identity = item => ({ title: item.vod_name || item.title || '', year: year(item.vod_year || item.year), kind: kind(item.type_name || item.kind) });
     function matches(item, request) {
         const info = identity(item);

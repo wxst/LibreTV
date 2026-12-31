@@ -41,10 +41,15 @@
             '.player-episode-drawer:not([hidden])',
             '.cast-panel-backdrop:not([hidden])',
             '#passwordModal:not(.hidden)',
-            '#disclaimerModal',
-            '#modal:not(.hidden)',
+            '#messageBoxModal:not(.hidden)',
+            '#firstRunGuideModal:not(.hidden)',
             '.first-run-guide:not(.hidden)',
-            '[role="dialog"]',
+            '#importUrlModal:not(.hidden)',
+            '#showImportBoxModal:not(.hidden)',
+            '#tagManageModal:not(.hidden)',
+            '#disclaimerModal',
+            '[role="dialog"]:not(#modal)',
+            '#modal:not(.hidden)',
             '#settingsPanel.show',
             '#historyPanel.show'
         ];
@@ -232,7 +237,12 @@
         const cast = document.querySelector('.cast-panel-backdrop:not([hidden])');
         if (cast) { cast.hidden = true; return true; }
         const messageBoxModal = document.getElementById('messageBoxModal');
-        if (messageBoxModal && visible(messageBoxModal)) { messageBoxModal.remove(); return true; }
+        if (messageBoxModal && visible(messageBoxModal)) {
+            const closeBtn = messageBoxModal.querySelector?.('#closeBoxModal');
+            if (closeBtn && typeof closeBtn.click === 'function') closeBtn.click();
+            else messageBoxModal.remove();
+            return true;
+        }
         const passwordModal = document.getElementById('passwordModal');
         if (passwordModal && visible(passwordModal)) {
             if (window.getPasswordModalMode?.() === 'settings') {
@@ -300,5 +310,5 @@
         }
     }
 
-    window.TVMode = { active, detectTv, logic: { nearest } };
+    window.TVMode = { active, detectTv, logic: { nearest, activeLayer } };
 })();
