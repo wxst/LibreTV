@@ -160,6 +160,9 @@ let danmakuCleanup = null; // 弹幕 resize/fullscreen 监听清理器
 let saveHistoryTimer = null; // 延迟保存观看历史计时器
 let playNextTimer = null; // 播完后切换下一集计时器
 let loadingHintTimer = null; // 10秒慢加载提示计时器
+let recommendationsLoadTimer = null; // 推荐加载兜底定时器（避免首片 HLS 抢带宽）
+let recommendationsLoadTriggered = false; // 是否已启动推荐加载
+let recommendationsPlayingCleanup = null; // 首次 playing 监听清理器
 let pageInitialized = false; // 避免重复初始化页面监听
 let episodeDrawer = null; // 播放器内选集面板（全屏可用）
 let nextEpisodeCard = null; // 片尾“下一集”倒计时卡片
@@ -379,19 +382,27 @@ async function resolvePlayableEpisodeFromDetail(videoId, sourceCode, episodeInde
     const apiParams = getDetailApiParamsForSource(sourceCode);
     if (!videoId || !apiParams) return null;
 
-    const requestUrl = `/api/detail?id=${encodeURIComponent(videoId)}${apiParams}&_t=${Date.now()}`;
-    const response = await fetch(requestUrl, {
-        method: 'GET',
-        cache: 'no-cache'
-    });
-    if (response.status === 401) {
-        if (isSameOriginAuthUrl(response.url || requestUrl)) window.handleAuthExpired?.();
+    let data;
+    try {
+        if (typeof window.fetchVodDetail === 'function') {
+            data = await window.fetchVodDetail(sourceCode, videoId, { cacheBust: true, timeoutMs: 8000 });
+        } else {
+            const requestUrl = `/api/detail?id=${encodeURIComponent(videoId)}${apiParams}&_t=${Date.now()}`;
+            const response = await fetch(requestUrl, {
+                method: 'GET',
+                cache: 'no-cache'
+            });
+            if (response.status === 401) {
+                if (isSameOriginAuthUrl(response.url || requestUrl)) window.handleAuthExpired?.();
+                return null;
+            }
+            if (!response.ok) return null;
+            data = await response.json();
+        }
+    } catch {
         return null;
     }
-    if (!response.ok) return null;
-
-    const data = await response.json();
-    if (!data.episodes || data.episodes.length === 0) return null;
+    if (!data?.episodes || data.episodes.length === 0) return null;
 
     const targetIndex = Number.isInteger(episodeIndex) && episodeIndex >= 0 && episodeIndex < data.episodes.length
         ? episodeIndex
@@ -2459,28 +2470,42 @@ async function initializePageContent() {
             // Shared links/new tabs have no session cache: verify episodes against the source detail.
             try {
                 const params = getDetailApiParamsForSource(sourceCode);
-                const detailGuard = window.SourceUtils.linkSignals(null, 6500);
-                try {
-                    const detailUrl = `/api/detail?id=${encodeURIComponent(videoId)}${params}`;
-                    const response = await fetch(detailUrl, { signal: detailGuard.signal });
-                    if (response.status === 401) {
-                        setPlayerLoading(false);
-                        if (isSameOriginAuthUrl(response.url || detailUrl)) window.handleAuthExpired?.();
-                        pageInitialized = false;
-                        return;
-                    }
-                    if (response.ok) {
-                        const detail = await response.json();
-                        if (detail.episodes?.includes(videoUrl)) {
-                            currentEpisodes = detail.episodes;
-                            currentEpisodeNames = detail.episodeNames || [];
-                            window.EpisodeContext?.write({source:sourceCode, id:videoId, episodes:currentEpisodes, episodeNames:currentEpisodeNames});
+                if (!params) {
+                    console.warn('当前片源配置已失效，跳过集数同步');
+                } else {
+                    let detail = null;
+                    if (typeof window.fetchVodDetail === 'function') {
+                        detail = await window.fetchVodDetail(sourceCode, videoId, { timeoutMs: 6500 });
+                    } else {
+                        const detailGuard = window.SourceUtils.linkSignals(null, 6500);
+                        try {
+                            const detailUrl = `/api/detail?id=${encodeURIComponent(videoId)}${params}`;
+                            const response = await fetch(detailUrl, { signal: detailGuard.signal });
+                            if (response.status === 401) {
+                                setPlayerLoading(false);
+                                if (isSameOriginAuthUrl(response.url || detailUrl)) window.handleAuthExpired?.();
+                                pageInitialized = false;
+                                return;
+                            }
+                            if (response.ok) detail = await response.json();
+                        } finally {
+                            detailGuard.dispose();
                         }
                     }
-                } finally {
-                    detailGuard.dispose();
+                    if (detail?.episodes?.includes(videoUrl)) {
+                        currentEpisodes = detail.episodes;
+                        currentEpisodeNames = detail.episodeNames || [];
+                        window.EpisodeContext?.write({source:sourceCode, id:videoId, episodes:currentEpisodes, episodeNames:currentEpisodeNames});
+                    }
                 }
-            } catch (error) { console.warn('无法同步集数，仍可播放当前视频:', error); }
+            } catch (error) {
+                if (error?.status === 401) {
+                    setPlayerLoading(false);
+                    pageInitialized = false;
+                    return;
+                }
+                console.warn('无法同步集数，仍可播放当前视频:', error);
+            }
         }
         if (!currentEpisodes.length && videoUrl) currentEpisodes = [videoUrl];
         index = currentEpisodes.indexOf(videoUrl) >= 0 ? currentEpisodes.indexOf(videoUrl) : 0;
@@ -2543,8 +2568,8 @@ async function initializePageContent() {
     // 更新按钮状态
     updateButtonStates();
 
-    // Metadata and recommendations load independently of video startup.
-    void window.PlayerRecommendations?.load();
+    // Metadata and recommendations wait for first playing (or 3s fallback) to avoid competing with initial HLS segments.
+    scheduleRecommendationsLoad();
 
     // 更新排序按钮状态
     updateOrderButton();
@@ -2557,6 +2582,7 @@ async function initializePageContent() {
 
     // 添加页面离开事件监听，保存播放位置
     window.addEventListener('beforeunload', saveCurrentProgress);
+    window.addEventListener('pagehide', clearDeferredRecommendationsLoad);
 
     // 新增：页面隐藏（切后台/切标签）时也保存
     document.addEventListener('visibilitychange', function () {
@@ -2564,6 +2590,35 @@ async function initializePageContent() {
             saveCurrentProgress();
         }
     });
+}
+
+function clearDeferredRecommendationsLoad() {
+    if (recommendationsLoadTimer) {
+        clearTimeout(recommendationsLoadTimer);
+        recommendationsLoadTimer = null;
+    }
+    if (recommendationsPlayingCleanup) {
+        recommendationsPlayingCleanup();
+        recommendationsPlayingCleanup = null;
+    }
+}
+
+function scheduleRecommendationsLoad() {
+    if (recommendationsLoadTriggered || !window.PlayerRecommendations?.load) return;
+    clearDeferredRecommendationsLoad();
+    const trigger = () => {
+        if (recommendationsLoadTriggered) return;
+        recommendationsLoadTriggered = true;
+        clearDeferredRecommendationsLoad();
+        void window.PlayerRecommendations?.load();
+    };
+    const video = art?.video;
+    if (video && typeof video.addEventListener === 'function') {
+        const onFirstPlaying = () => trigger();
+        video.addEventListener('playing', onFirstPlaying, { once: true });
+        recommendationsPlayingCleanup = () => video.removeEventListener?.('playing', onFirstPlaying);
+    }
+    recommendationsLoadTimer = setTimeout(trigger, 3000);
 }
 
 // 处理键盘快捷键
@@ -2672,6 +2727,7 @@ function handleKeyboardShortcuts(e) {
             break;
         case 'escape':
             if (shortcutHelp?.isOpen) shortcutHelp.close();
+            else if (typeof playerStats !== 'undefined' && playerStats?.isOpen) playerStats.hide();
             else if (episodeDrawer?.isOpen) episodeDrawer.close();
             else return;
             break;
@@ -2992,8 +3048,8 @@ function initPlayer(videoUrl) {
     }
 
     const initSwitchToken = ++episodeSwitchToken;
-    initialAutoplayAttempted = false;
-    userPaused = false;
+    initialAutoplayAttempted = Boolean(window.LibreTVCast?.active);
+    userPaused = Boolean(window.LibreTVCast?.active);
     ignoreNextPauseEvent = false;
     destroyProgressPreview();
     playbackRestoreApplied = false;
@@ -3049,7 +3105,7 @@ function initPlayer(videoUrl) {
         volume: 0.8,
         isLive: false,
         muted: false,
-        autoplay: true,
+        autoplay: !window.LibreTVCast?.active,
         pip: true,
         autoSize: false,
         autoMini: true,
@@ -3114,6 +3170,7 @@ function initPlayer(videoUrl) {
     let lastProgressSaveAt = 0;
     art.video.addEventListener('play', () => {
         if (!art) return;
+        videoHasEnded = false;
         ignoreNextPauseEvent = false;
         userPaused = false;
         initialAutoplayAttempted = true;
@@ -3206,6 +3263,7 @@ function initPlayer(videoUrl) {
         document.removeEventListener('mouseout', handleMouseOut);
         clearTimeout(hideTimer);
         hideTimer = null;
+        clearDeferredRecommendationsLoad();
         clearPlaybackTimers();
     });
 
@@ -3288,6 +3346,7 @@ function initPlayer(videoUrl) {
         videoHasEnded = true;
 
         clearVideoProgress();
+        resetCurrentHistoryProgress();
 
         // 如果自动播放下一集开启，且确实有下一集（用户在倒计时卡片上点了“取消”则不自动连播）
         if (autoplayEnabled && !nextEpisodeCard?.dismissed && currentEpisodeIndex < currentEpisodes.length - 1) {
@@ -3367,12 +3426,31 @@ function filterAdsFromM3U8(m3u8Content, playlistUrl = '', trackStats = true) {
 }
 
 
-// 播放中途的致命错误：网络错误按退避重试加载，媒体错误尝试修复，多次失败后提示用户
+// 播放中途的致命错误：403 立即提示中断，404 限 1 次重试，其余网络/媒体错误按退避恢复
 function recoverMidPlayback(hls, recovery, data) {
     if (hls !== currentHls) return;
+    const statusCode = Number(data?.response?.code || 0);
+    clearTimeout(playbackRecoveryTimer);
+    if (statusCode === 403) {
+        console.warn('播放中途遇到 403，停止重试:', data.details);
+        showPlaybackInterrupted();
+        return;
+    }
+    if (statusCode === 404) {
+        recovery._notFoundRetries = (recovery._notFoundRetries || 0) + 1;
+        if (recovery._notFoundRetries > 1) {
+            console.warn('播放中途 404 重试已达上限:', data.details);
+            showPlaybackInterrupted();
+            return;
+        }
+        console.warn('播放中途遇到 404，尝试单次重试:', data.details);
+        playbackRecoveryTimer = setTimeout(() => {
+            if (currentHls === hls) hls.startLoad();
+        }, 1000);
+        return;
+    }
     const step = recovery.next(data.type);
     console.warn('播放中途出错，尝试恢复:', data.type, data.details, step.action);
-    clearTimeout(playbackRecoveryTimer);
     if (step.action === 'startLoad') {
         playbackRecoveryTimer = setTimeout(() => {
             if (currentHls === hls) hls.startLoad();
@@ -3640,13 +3718,39 @@ function playEpisode(index) {
     currentUrl.searchParams.set('episodeName', currentEpisodeNames[index] || '');
     window.history.replaceState({}, '', currentUrl.toString());
 
+    const castingActive = Boolean(window.LibreTVCast?.active);
+    if (castingActive) {
+        userPaused = true;
+        initialAutoplayAttempted = true;
+    }
+    if (art?.option) {
+        art.option.autoplay = !castingActive;
+    }
+    if (art?.video) {
+        art.video.autoplay = !castingActive;
+        if (castingActive) art.video.removeAttribute?.('autoplay');
+    }
     if (isWebkit || !art) {
         initPlayer(url);
     } else {
         switchEpisodeSource(url);
     }
+    // 正在投屏时，抑制本地自动起播，避免电视与手机同时出声
+    if (castingActive) {
+        userPaused = true;
+        initialAutoplayAttempted = true;
+        runProgrammaticPause(() => {
+            try {
+                if (typeof art?.pause === 'function') art.pause();
+                else art?.video?.pause?.();
+            } catch (e) {}
+        });
+    }
     // 正在投屏时，电视跟着播放新的一集
     if (window.LibreTVCast?.active) window.LibreTVCast.follow(appCastSource());
+    if (typeof recommendationsLoadTriggered !== 'undefined' && !recommendationsLoadTriggered && typeof scheduleRecommendationsLoad === 'function') {
+        scheduleRecommendationsLoad();
+    }
 
     // 更新UI
     updateEpisodeInfo();
@@ -3736,6 +3840,9 @@ function saveToHistory() {
         currentPosition = art.video.currentTime;
         videoDuration = art.video.duration;
     }
+    const isCompleted = (typeof videoHasEnded !== 'undefined' && videoHasEnded)
+        || (Number.isFinite(videoDuration) && videoDuration > 0 && currentPosition >= videoDuration - 2);
+    if (isCompleted) currentPosition = 0;
 
     // Define a show identifier: Prioritize sourceName_id, fallback to first episode URL or current video URL
     let show_identifier_for_video_info;
@@ -3775,6 +3882,7 @@ function saveToHistory() {
         timestamp: Date.now(),
         playbackPosition: currentPosition,
         duration: videoDuration,
+        completed: isCompleted,
         episodeNames: [...currentEpisodeNames],
         episodes: currentEpisodes && currentEpisodes.length > 0 ? [...currentEpisodes] : []
     };
@@ -3807,6 +3915,7 @@ function saveToHistory() {
             // 更新播放进度信息
             existingItem.playbackPosition = videoInfo.playbackPosition;
             existingItem.duration = videoInfo.duration || existingItem.duration;
+            existingItem.completed = isCompleted;
             
             // 更新集数列表（如果新的集数列表与存储的不同，例如集数增加了）
             if (videoInfo.episodes && videoInfo.episodes.length > 0) {
@@ -3915,12 +4024,41 @@ function pruneVideoProgressStorage(maxEntries = VIDEO_PROGRESS_MAX_ENTRIES) {
     }
 }
 
+// 自然播完后同步将历史记录中的播放进度归零并标记已完成
+function resetCurrentHistoryProgress() {
+    try {
+        const historyRaw = localStorage.getItem('viewingHistory');
+        if (!historyRaw) return;
+        const history = JSON.parse(historyRaw);
+        if (!Array.isArray(history)) return;
+        const params = new URLSearchParams(location.search);
+        const source = params.get('source') || '';
+        const id = params.get('id') || '';
+        const idx = history.findIndex(item =>
+            item.title === currentVideoTitle &&
+            item.sourceName === source &&
+            String(item.vod_id || '') === id &&
+            (item.episodeIndex === undefined || item.episodeIndex === currentEpisodeIndex)
+        );
+        if (idx !== -1) {
+            history[idx].playbackPosition = 0;
+            history[idx].completed = true;
+            history[idx].timestamp = Date.now();
+            localStorage.setItem('viewingHistory', JSON.stringify(history));
+        }
+    } catch (e) {
+    }
+}
+
 // 保存当前播放进度
 function saveCurrentProgress() {
     if (!art || !art.video) return;
     const currentTime = art.video.currentTime;
     const duration = art.video.duration;
     if (!duration || currentTime < 1) return;
+    if ((typeof videoHasEnded !== 'undefined' && videoHasEnded) || (Number.isFinite(duration) && duration > 0 && currentTime >= duration - 2)) {
+        return;
+    }
 
     // 在localStorage中保存进度
     const progressKey = `${VIDEO_PROGRESS_PREFIX}${getVideoId()}`;
@@ -3948,11 +4086,13 @@ function saveCurrentProgress() {
                 if (idx !== -1) {
                     // 只在进度有明显变化时才更新，减少写入
                     if (
+                        history[idx].completed ||
                         Math.abs((history[idx].playbackPosition || 0) - currentTime) > 2 ||
                         Math.abs((history[idx].duration || 0) - duration) > 2
                     ) {
                         history[idx].playbackPosition = currentTime;
                         history[idx].duration = duration;
+                        history[idx].completed = false;
                         history[idx].timestamp = Date.now();
                         localStorage.setItem('viewingHistory', JSON.stringify(history));
                     }
@@ -4108,20 +4248,6 @@ function renderResourceInfoBar() {
     // 获取当前视频 source_code
     const urlParams = new URLSearchParams(window.location.search);
     const currentSource = urlParams.get('source') || '';
-    
-    // 显示临时加载状态
-    container.innerHTML = `
-      <div class="resource-info-bar-left flex">
-        <span>加载中...</span>
-        <span class="resource-info-bar-videos">-</span>
-      </div>
-      <button class="resource-switch-btn flex" id="switchResourceBtn" onclick="showSwitchResourceModal()">
-        <span class="resource-switch-icon">
-          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 4v16m0 0l-6-6m6 6l6-6" stroke="#a67c2d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </span>
-        切换资源
-      </button>
-    `;
 
     // 查找当前源名称，从 API_SITES 和 custom_api 中查找即可
     let resourceName = currentSource
@@ -4161,7 +4287,16 @@ function appCastSource() {
 
 function openAppCast() {
     window.LibreTVCast?.open(appCastSource(), () => {
-        // 电视开始播放后，手机上的播放暂停，避免两边同时出声
+        // 电视开始播放后，抑制手机本地自动起播并暂停，避免两边同时出声
+        userPaused = true;
+        initialAutoplayAttempted = true;
+        if (art?.video) {
+            art.video.autoplay = false;
+            art.video.removeAttribute?.('autoplay');
+        }
+        if (art?.option) {
+            art.option.autoplay = false;
+        }
         if (art?.video && !art.video.paused) art.pause();
     });
 }
@@ -4280,65 +4415,117 @@ window.QuickPlay.useSelection = ({ item, detail, index }) => {
     currentEpisodeNames = detail.episodeNames || [];
     currentEpisodeIndex = index;
     currentVideoUrl = detail.episodes[index];
-    document.getElementById('error').style.display = 'none';
+    document.title = currentVideoTitle + ' - LibreTV播放器';
+    const videoTitleEl = document.getElementById('videoTitle');
+    if (videoTitleEl) videoTitleEl.textContent = currentVideoTitle;
+    const errorEl = document.getElementById('error');
+    if (errorEl) errorEl.style.display = 'none';
     initPlayer(currentVideoUrl);
     renderResourceInfoBar();
     updateEpisodeInfo(); renderEpisodes(); updateButtonStates();
+    clearDeferredRecommendationsLoad();
+    recommendationsLoadTriggered = true;
+    void window.PlayerRecommendations?.load(true);
 };
 
 let resourceSwitchProbeController = null;
+let resourceSwitchDetailCache = new Map();
 
 window.cancelResourceSwitchSpeedChecks = () => {
     resourceSwitchProbeController?.abort();
     resourceSwitchProbeController = null;
 };
 
-// 测量一个来源首个可播放媒体片段的实际传输速率。
-async function testVideoSourceSpeed(sourceKey, vodId, signal) {
+function selectEpisodeUrlForSpeedProbe(data, options = {}) {
+    const episodes = Array.isArray(data?.episodes) ? data.episodes : [];
+    const episodeNames = Array.isArray(data?.episodeNames) ? data.episodeNames : [];
+    if (!episodes.length) return '';
+    if (options.isCurrent && Number.isInteger(options.episodeIndex) && options.episodeIndex >= 0 && options.episodeIndex < episodes.length) {
+        if (isDirectPlayableVideoUrl(episodes[options.episodeIndex])) return episodes[options.episodeIndex];
+    }
+    const targetName = String(options.episodeName || '').trim();
+    if (targetName && typeof window.QuickPlay?.logic?.episodeKey === 'function') {
+        const key = window.QuickPlay.logic.episodeKey(targetName);
+        if (key) {
+            const matchedIndex = episodeNames.findIndex(name => window.QuickPlay.logic.episodeKey(name) === key);
+            if (matchedIndex >= 0 && isDirectPlayableVideoUrl(episodes[matchedIndex])) {
+                return episodes[matchedIndex];
+            }
+        }
+    }
+    if (episodes.length === 1 && isDirectPlayableVideoUrl(episodes[0])) {
+        return episodes[0];
+    }
+    if (Number.isInteger(options.episodeIndex) && options.episodeIndex >= 0 && options.episodeIndex < episodes.length) {
+        if (isDirectPlayableVideoUrl(episodes[options.episodeIndex])) return episodes[options.episodeIndex];
+    }
+    return episodes.find(isDirectPlayableVideoUrl) || '';
+}
+
+// 测量一个来源当前集可播放媒体片段的实际传输速率，并缓存 detail 供切源复用。
+async function testVideoSourceSpeed(sourceKey, vodId, signal, options = {}) {
     try {
         // 构建API参数
         const apiParams = getDetailApiParamsForSource(sourceKey);
         if (!apiParams) {
             return { kbps: -1, error: 'API配置无效' };
         }
-        
-        // 添加时间戳防止缓存
-        const timestamp = new Date().getTime();
-        const cacheBuster = `&_t=${timestamp}`;
-        
-        // 获取视频详情
-        const detailGuard = window.SourceUtils.linkSignals(signal, 8000);
-        let data;
-        try {
-            const detailUrl = `/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`;
-            const response = await fetch(detailUrl, {
-                method: 'GET',
-                cache: 'no-cache',
-                signal: detailGuard.signal
-            });
 
-            if (response.status === 401) {
-                if (isSameOriginAuthUrl(response.url || detailUrl)) window.handleAuthExpired?.();
-                return { kbps: -1, error: '需要登录验证' };
-            }
-            if (!response.ok) {
+        let data;
+        if (typeof window.fetchVodDetail === 'function') {
+            try {
+                data = await window.fetchVodDetail(sourceKey, vodId, { signal, timeoutMs: 8000, cacheBust: true });
+            } catch (error) {
+                if (error?.status === 401) {
+                    return { kbps: -1, error: '需要登录验证' };
+                }
+                if (error?.status === 504 || error?.name === 'AbortError' || error?.message === '请求超时') {
+                    return { kbps: -1, error: '测速超时，可试播' };
+                }
                 return { kbps: -1, error: '获取失败' };
             }
+        } else {
+            // 添加时间戳防止缓存
+            const timestamp = new Date().getTime();
+            const cacheBuster = `&_t=${timestamp}`;
+            
+            // 获取视频详情
+            const detailGuard = window.SourceUtils.linkSignals(signal, 8000);
+            try {
+                const detailUrl = `/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`;
+                const response = await fetch(detailUrl, {
+                    method: 'GET',
+                    cache: 'no-cache',
+                    signal: detailGuard.signal
+                });
 
-            data = await response.json();
-        } finally {
-            detailGuard.dispose();
+                if (response.status === 401) {
+                    if (isSameOriginAuthUrl(response.url || detailUrl)) window.handleAuthExpired?.();
+                    return { kbps: -1, error: '需要登录验证' };
+                }
+                if (!response.ok) {
+                    return { kbps: -1, error: '获取失败' };
+                }
+
+                data = await response.json();
+            } finally {
+                detailGuard.dispose();
+            }
         }
         
-        if (!data.episodes || data.episodes.length === 0) {
+        if (!data?.episodes || data.episodes.length === 0) {
             return { kbps: -1, error: '无播放源' };
         }
+        const detailCache = options?.detailCache || resourceSwitchDetailCache;
+        if (detailCache instanceof Map) {
+            detailCache.set(`${sourceKey}:${vodId}`, data);
+        }
         
-        const firstEpisodeUrl = data.episodes.find(isDirectPlayableVideoUrl);
-        if (!firstEpisodeUrl) {
+        const targetEpisodeUrl = selectEpisodeUrlForSpeedProbe(data, options);
+        if (!targetEpisodeUrl) {
             return { kbps: -1, error: '链接无效' };
         }
-        const sample = await window.SourceSpeed.probeEpisodeUrl(firstEpisodeUrl, { signal });
+        const sample = await window.SourceSpeed.probeEpisodeUrl(targetEpisodeUrl, { signal });
         return { ...sample, episodes: data.episodes.length, error: null };
     } catch (error) {
         return { kbps: -1, error: error.name === 'AbortError' || error.message === '测速超时' ? '测速超时，可试播' : '未能测速，可试播' };
@@ -4441,9 +4628,12 @@ async function showSwitchResourceModal() {
     window.cancelResourceSwitchSpeedChecks();
     const probeController = new AbortController();
     resourceSwitchProbeController = probeController;
+    const detailCache = new Map();
+    resourceSwitchDetailCache = detailCache;
     const urlParams = new URLSearchParams(window.location.search);
     const currentSourceCode = urlParams.get('source');
     const currentVideoId = urlParams.get('id');
+    const currentEpisodeName = window.QuickPlay?.historyInfo?.()?.episodeName || currentEpisodeNames[currentEpisodeIndex] || '';
 
     const modal = document.getElementById('modal');
     const modalTitle = document.getElementById('modalTitle');
@@ -4454,15 +4644,17 @@ async function showSwitchResourceModal() {
     modalContent.innerHTML = '<div style="text-align:center;padding:20px;color:#aaa;grid-column:1/-1;">正在加载资源列表...</div>';
     modal.classList.remove('hidden');
 
-    // 搜索
-    const resourceOptions = selectedAPIs.map((curr) => {
+    // 打开弹窗时重读最新源列表，避免设置变更后仍用页面加载时的旧快照
+    const latestSelectedAPIs = readStoredList('selectedAPIs', [...DEFAULT_SELECTED_APIS]);
+    const latestCustomAPIs = readStoredList('customAPIs', []);
+    const resourceOptions = latestSelectedAPIs.map((curr) => {
         if (API_SITES[curr]) {
             return { key: curr, name: API_SITES[curr].name };
         }
         if (curr.startsWith('custom_')) {
             const customIndex = parseInt(curr.slice(7), 10);
-            if (customAPIs[customIndex]) {
-                return { key: curr, name: customAPIs[customIndex].name || '自定义资源' };
+            if (latestCustomAPIs[customIndex]) {
+                return { key: curr, name: latestCustomAPIs[customIndex].name || '自定义资源' };
             }
         }
         return { key: curr, name: '未知资源' };
@@ -4479,6 +4671,7 @@ async function showSwitchResourceModal() {
     const progress = modalContent.querySelector('.resource-switch-progress');
     const request = {title:currentVideoTitle, year:urlParams.get('year') || '', kind:urlParams.get('kind') || ''};
     const seen = new Set();
+    const rowsBySource = new Map();
     const probeQueue = [];
     let running = 0;
     let nextOrder = 0;
@@ -4486,7 +4679,13 @@ async function showSwitchResourceModal() {
         while (running < 3 && probeQueue.length && !probeController.signal.aborted) {
             const {source, result, row} = probeQueue.shift();
             running++;
-            void testVideoSourceSpeed(source, result.vod_id, probeController.signal).then(measured => {
+            const isCurrent = source === currentSourceCode && String(result.vod_id) === String(currentVideoId);
+            void testVideoSourceSpeed(source, result.vod_id, probeController.signal, {
+                isCurrent,
+                episodeIndex: currentEpisodeIndex,
+                episodeName: currentEpisodeName,
+                detailCache
+            }).then(measured => {
                 if (probeController.signal.aborted || resourceSwitchProbeController !== probeController) return;
                 const badge = row.querySelector('[data-speed-badge]');
                 if (badge) badge.innerHTML = formatSpeedDisplay(measured);
@@ -4500,6 +4699,25 @@ async function showSwitchResourceModal() {
                 reorderResourceSwitchRows(list);
             }).finally(() => { running--; pump(); });
         }
+    };
+    const updateCurrentRowVersion = (row, result) => {
+        if (!row || !result) return;
+        const rank = window.LibreExperience?.versionRank(result) ?? 3;
+        const version = window.LibreExperience?.versionLabel(result) || '';
+        row.dataset.versionRank = String(rank);
+        const main = row.querySelector?.('.resource-switch-row-main');
+        if (main && version) {
+            let tag = main.querySelector?.('.resource-version-tag');
+            if (!tag) {
+                tag = document.createElement('span');
+                const countEl = main.querySelector?.('[data-episode-count]');
+                if (countEl && typeof main.insertBefore === 'function') main.insertBefore(tag, countEl);
+                else main.appendChild(tag);
+            }
+            tag.className = `resource-version-tag${rank < 2 ? ' is-low' : ''}`;
+            tag.textContent = version;
+        }
+        reorderResourceSwitchRows(list);
     };
     const addResult = (source, result) => {
         if (seen.has(source) || probeController.signal.aborted) return;
@@ -4527,19 +4745,51 @@ async function showSwitchResourceModal() {
             row.querySelector('.resource-switch-row-meta').appendChild(button);
         }
         if (isCurrent) list.prepend(row); else list.appendChild(row);
+        rowsBySource.set(source, row);
         probeQueue.push({source, result, row});
         pump();
     };
+    const matchesRequest = item => {
+        const info = QuickPlay.logic.identity(item);
+        return QuickPlay.logic.matches(item, request)
+            && (!request.year || info.year === request.year)
+            && (!request.kind || !info.kind || info.kind === request.kind);
+    };
     if (currentSourceCode && currentVideoId) addResult(currentSourceCode, {vod_id:currentVideoId});
     await Promise.allSettled(resourceOptions.map(async opt => {
-        await searchByAPIAndKeyWord(opt.key, currentVideoTitle, batch => {
-            if (probeController.signal.aborted || seen.has(opt.key)) return;
-            const result = batch.find(item => {
-                const info = QuickPlay.logic.identity(item);
-                return QuickPlay.logic.matches(item, request) && (!request.year || info.year === request.year) && (!request.kind || info.kind === request.kind);
+        const sourceController = new AbortController();
+        const onOuterAbort = () => sourceController.abort();
+        probeController.signal.addEventListener('abort', onOuterAbort, { once: true });
+        let matched = false;
+        const handleBatch = batch => {
+            if (matched || probeController.signal.aborted || sourceController.signal.aborted) return;
+            if (!Array.isArray(batch) || !batch.length) return;
+            const isCurrentSource = opt.key === currentSourceCode && Boolean(currentVideoId);
+            if (!isCurrentSource && seen.has(opt.key)) return;
+            const result = isCurrentSource
+                ? batch.find(item => String(item.vod_id) === String(currentVideoId))
+                : batch.find(matchesRequest);
+            if (!result) return;
+            matched = true;
+            if (isCurrentSource && rowsBySource.has(opt.key)) {
+                updateCurrentRowVersion(rowsBySource.get(opt.key), result);
+            } else {
+                addResult(opt.key, result);
+            }
+            sourceController.abort();
+        };
+        try {
+            const found = await searchByAPIAndKeyWord(opt.key, currentVideoTitle, {
+                onBatch: handleBatch,
+                maxPages: 1,
+                signal: sourceController.signal
             });
-            if (result) addResult(opt.key, result);
-        }, probeController.signal);
+            if (!matched && Array.isArray(found) && found.length) {
+                handleBatch(found);
+            }
+        } finally {
+            probeController.signal.removeEventListener('abort', onOuterAbort);
+        }
     }));
     if (probeController.signal.aborted) return;
     progress.textContent = seen.size ? `已找到 ${seen.size} 个来源；测速仅供参考` : '未找到可切换资源，请稍后重试或更换片名搜索。';
@@ -4563,24 +4813,43 @@ async function switchToResource(sourceKey, vodId) {
             hideLoading();
             return;
         }
-        
-        // Add a timestamp to prevent caching
-        const timestamp = new Date().getTime();
-        const cacheBuster = `&_t=${timestamp}`;
-        const detailUrl = `/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`;
-        const response = await fetch(detailUrl);
-        if (response.status === 401) {
-            if (isSameOriginAuthUrl(response.url || detailUrl)) window.handleAuthExpired?.();
-            hideLoading();
-            return;
+
+        const cacheKey = `${sourceKey}:${vodId}`;
+        let data = (typeof resourceSwitchDetailCache !== 'undefined' && resourceSwitchDetailCache instanceof Map)
+            ? resourceSwitchDetailCache.get(cacheKey)
+            : null;
+        if (!data) {
+            if (typeof window !== 'undefined' && typeof window.fetchVodDetail === 'function') {
+                try {
+                    data = await window.fetchVodDetail(sourceKey, vodId, { cacheBust: true, timeoutMs: 8000 });
+                } catch (error) {
+                    if (error?.status === 401) {
+                        hideLoading();
+                        return;
+                    }
+                    showToast(error?.status ? `获取播放资源失败（HTTP ${error.status}）` : '切换资源失败，请稍后重试', 'error');
+                    hideLoading();
+                    return;
+                }
+            } else {
+                // Add a timestamp to prevent caching
+                const timestamp = new Date().getTime();
+                const cacheBuster = `&_t=${timestamp}`;
+                const detailUrl = `/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`;
+                const response = await fetch(detailUrl);
+                if (response.status === 401) {
+                    if (isSameOriginAuthUrl(response.url || detailUrl)) window.handleAuthExpired?.();
+                    hideLoading();
+                    return;
+                }
+                if (!response.ok) {
+                    showToast(`获取播放资源失败（HTTP ${response.status}）`, 'error');
+                    hideLoading();
+                    return;
+                }
+                data = await response.json();
+            }
         }
-        if (!response.ok) {
-            showToast(`获取播放资源失败（HTTP ${response.status}）`, 'error');
-            hideLoading();
-            return;
-        }
-        
-        const data = await response.json();
         
         if (!data.episodes || data.episodes.length === 0) {
             showToast('未找到播放资源', 'error');
@@ -4589,13 +4858,17 @@ async function switchToResource(sourceKey, vodId) {
         }
 
         hideLoading();
-        const targetIndex = await QuickPlay.resolveSwitchIndex(data, { source_code: sourceKey, vod_id: vodId });
+        const currentEpisodeCount = (typeof currentEpisodes !== 'undefined' && Array.isArray(currentEpisodes))
+            ? currentEpisodes.length
+            : 0;
+        const targetIndex = await QuickPlay.resolveSwitchIndex(data, { source_code: sourceKey, vod_id: vodId }, { currentEpisodeCount });
         if (targetIndex < 0) return;
         const normalizeEpisodeName = label => QuickPlay.logic.episodeKey(label);
         const targetEpisodeName = data.episodeNames?.[targetIndex] || '';
         const currentEpisodeName = QuickPlay.historyInfo().episodeName || '';
         const sameEpisode = Boolean(targetEpisodeName && currentEpisodeName &&
             normalizeEpisodeName(targetEpisodeName) === normalizeEpisodeName(currentEpisodeName));
+        const bothSingleEpisode = currentEpisodeCount === 1 && data.episodes.length === 1;
         localStorage.setItem('currentEpisodeNames', JSON.stringify(data.episodeNames || []));
         window.EpisodeContext?.write({source:sourceKey, id:vodId, episodes:data.episodes, episodeNames:data.episodeNames || []});
 
@@ -4625,7 +4898,7 @@ async function switchToResource(sourceKey, vodId) {
         }
         if (inheritedReturnUrl) searchParams.set('returnUrl', inheritedReturnUrl);
         searchParams.set('episodeName', data.episodeNames?.[targetIndex] || '');
-        if (!sameEpisode && currentParams.get('kind') !== 'movie') searchParams.delete('position');
+        if (!sameEpisode && !bothSingleEpisode && currentParams.get('kind') !== 'movie') searchParams.delete('position');
         destination.search = searchParams.toString();
         
         // 保存当前状态到localStorage
