@@ -1,4 +1,16 @@
-// Keep keyboard focus inside active dialogs (static and dynamic) and return it on close.
+// Shared visibility helper exported for other frontend modules.
+const isElementVisible = el => {
+    if (!el || el.hidden) return false;
+    const inlineDisplay = el.style?.display;
+    if (inlineDisplay === 'none') return false;
+    if (inlineDisplay) return true;
+    return !el.classList?.contains?.('hidden');
+};
+if (typeof window !== 'undefined') {
+    window.isElementVisible = isElementVisible;
+}
+
+// Keep keyboard focus inside active dialogs (static and dynamic), manage drawers on Esc/focus, and return focus on close.
 document.addEventListener('DOMContentLoaded', () => {
     const FOCUSABLE_SELECTOR = 'button:not([disabled]),a[href],input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
     const closeByButtonOrRemove = (modal, selector) => {
@@ -57,15 +69,52 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    const DRAWER_CONFIGS = {
+        settingsPanel: {
+            onEscape: () => {
+                if (typeof window.closeSettingsPanel === 'function') {
+                    window.closeSettingsPanel();
+                } else {
+                    const panel = document.getElementById('settingsPanel');
+                    panel?.classList?.remove?.('show');
+                    panel?.setAttribute?.('aria-hidden', 'true');
+                    if (panel) panel.inert = true;
+                }
+            }
+        },
+        historyPanel: {
+            onEscape: () => {
+                if (typeof window.closeHistoryPanel === 'function') {
+                    window.closeHistoryPanel();
+                } else {
+                    const panel = document.getElementById('historyPanel');
+                    panel?.classList?.remove?.('show');
+                    panel?.setAttribute?.('aria-hidden', 'true');
+                    if (panel) panel.inert = true;
+                }
+            }
+        }
+    };
+
     const boundModals = new WeakSet();
     const modalState = new WeakMap();
+    const boundDrawers = new WeakSet();
+    const drawerState = new WeakMap();
 
-    const isModalOpen = modal => {
-        if (!modal?.isConnected) return false;
-        const inlineDisplay = modal.style?.display;
-        if (inlineDisplay === 'none') return false;
-        if (inlineDisplay) return true;
-        return !modal.classList.contains('hidden') && !modal.hidden;
+    const isModalOpen = modal => Boolean(modal?.isConnected) && isElementVisible(modal);
+
+    const isAnyModalOpen = () => {
+        for (const id of Object.keys(MODAL_CONFIGS)) {
+            const modal = document.getElementById(id);
+            if (modal && isModalOpen(modal)) return true;
+        }
+        return false;
+    };
+
+    const isDrawerOpen = panel => {
+        if (!panel?.isConnected) return false;
+        if (panel.hidden || panel.style?.display === 'none') return false;
+        return Boolean(panel.classList?.contains?.('show'));
     };
 
     const applyLabel = (modal, config) => {
@@ -83,7 +132,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    const getFocusable = modal => [...modal.querySelectorAll(FOCUSABLE_SELECTOR)]
+    const getFocusable = container => [...(container?.querySelectorAll?.(FOCUSABLE_SELECTOR) || [])]
         .filter(element => element.getClientRects?.().length);
 
     const syncModalState = modal => {
@@ -100,6 +149,59 @@ document.addEventListener('DOMContentLoaded', () => {
             state.previousFocus = null;
         }
         state.wasOpen = isOpen;
+    };
+
+    const syncDrawerState = panel => {
+        const state = drawerState.get(panel);
+        if (!state) return;
+        const isOpen = isDrawerOpen(panel);
+        if (isOpen && !state.wasOpen) {
+            if (document.activeElement && !panel.contains(document.activeElement)) {
+                state.previousFocus = document.activeElement;
+            }
+            // Clear inert before focusing in case another script toggled .show first.
+            if (panel.inert) {
+                panel.inert = false;
+                panel.removeAttribute?.('inert');
+            }
+            if (!panel.contains(document.activeElement)) {
+                (getFocusable(panel)[0] || panel).focus?.();
+            }
+        } else if (!isOpen && state.wasOpen) {
+            if (!isAnyModalOpen() && state.previousFocus?.isConnected && typeof state.previousFocus.focus === 'function') {
+                state.previousFocus.focus();
+            }
+            state.previousFocus = null;
+        }
+        state.wasOpen = isOpen;
+    };
+
+    const bindDrawer = (panel, config) => {
+        if (!panel || boundDrawers.has(panel)) return;
+        boundDrawers.add(panel);
+        if (panel.getAttribute?.('tabindex') == null) {
+            panel.tabIndex = -1;
+        }
+
+        const state = { previousFocus: null, wasOpen: isDrawerOpen(panel) };
+        drawerState.set(panel, state);
+
+        const attrObserver = new MutationObserver(() => {
+            syncDrawerState(panel);
+        });
+        attrObserver.observe(panel, {
+            attributes: true,
+            attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'inert']
+        });
+        state.observer = attrObserver;
+
+        panel.addEventListener('keydown', event => {
+            if (event.key !== 'Escape') return;
+            if (isAnyModalOpen()) return;
+            if (!isDrawerOpen(panel)) return;
+            event.preventDefault();
+            config.onEscape(panel, event);
+        });
     };
 
     const bindModal = (modal, config) => {
@@ -165,12 +267,33 @@ document.addEventListener('DOMContentLoaded', () => {
             const match = node.id === id ? node : node.querySelector?.(`#${id}`);
             if (match) bindModal(match, config);
         }
+        for (const [id, config] of Object.entries(DRAWER_CONFIGS)) {
+            const match = node.id === id ? node : node.querySelector?.(`#${id}`);
+            if (match) bindDrawer(match, config);
+        }
     };
 
     for (const [id, config] of Object.entries(MODAL_CONFIGS)) {
         const existing = document.getElementById(id);
         if (existing) bindModal(existing, config);
     }
+
+    for (const [id, config] of Object.entries(DRAWER_CONFIGS)) {
+        const existing = document.getElementById(id);
+        if (existing) bindDrawer(existing, config);
+    }
+
+    document.addEventListener?.('keydown', event => {
+        if (event.key !== 'Escape' || event.defaultPrevented || isAnyModalOpen()) return;
+        for (const [id, config] of Object.entries(DRAWER_CONFIGS)) {
+            const panel = document.getElementById(id);
+            if (panel && isDrawerOpen(panel)) {
+                event.preventDefault();
+                config.onEscape(panel, event);
+                return;
+            }
+        }
+    });
 
     if (document.body) {
         const bodyObserver = new MutationObserver(mutations => {
