@@ -2,6 +2,14 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.5 - 2026-12-31
+
+### 修复与优化
+
+- **发布 Android Phone/TV 壳 `1.2.4`（`versionCode 9`）签名 APK**：使用官方发布签名证书重新构建并更新手机版 `download/LibreTV.apk`（`1.2.4`）与电视版 `download/LibreTV-TV.apk`（`1.2.4-tv`）。
+- **`MainActivity` 与下载/导出桥接加固**：`showSetup` 弹窗输入框回车防双提交；接入 `DownloadListener`（含 `CATEGORY_BROWSABLE` 启动与异常兜底）与原生 `LibreTVApp.saveFile` 导出配置桥接，使用单线程 `saveExecutor` 串行化 SAF 与 TV 降级写盘（`resolveUniqueFallbackFile` 目录越界校验与同名自动编号去重），并在 `pendingSaveLock` / `saveClosed` 下收紧 `onDestroy()`/`saveFile()` 竞态、区分取消与重建状态失效提示（`MSG_SAVE_EXPIRED`）；`onReceivedHttpError` 错误页支持返回上一页；`discover()` 补充异常兜底与协议大小写兼容。
+- **Web 配置导出原生桥接与回归测试**：`js/app.js` `saveStringAsFile` 优先调用 `LibreTVApp.saveFile` 原生桥接；新增 `MainActivityBridgeTest.java` 与 `test/v1105-android-bridge.test.mjs` 并同步 `test/v197-cast.test.mjs`。
+
 ## 1.10.4 - 2026-12-31
 
 ### 修复与优化

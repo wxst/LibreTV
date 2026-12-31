@@ -2561,6 +2561,17 @@ async function exportConfig() {
 
 // 将字符串保存为文件
 function saveStringAsFile(content, fileName) {
+    const safeName = String(fileName || 'LibreTV-Settings.json');
+    const mimeType = /\.json$/i.test(safeName) ? 'application/json' : 'text/plain';
+    if (window.LibreTVApp && typeof window.LibreTVApp.saveFile === 'function') {
+        try {
+            if (window.LibreTVApp.saveFile(safeName, mimeType, String(content ?? '')) === true) {
+                return;
+            }
+        } catch {
+            // 桥接调用失败时回退到浏览器 Blob 下载
+        }
+    }
     // 创建Blob对象并指定类型
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     // 生成临时URL
