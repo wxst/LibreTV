@@ -16,16 +16,18 @@ import {
   getSubjectInfo,
   isValidDoubanId,
   listCharts,
-  splitCommaList
+  splitCommaList,
+  validApiYear
 } from './douban.mjs';
 import { loadPoster } from './poster.mjs';
-import { combineSignal } from './http-utils.mjs';
+import { buildQueryPath, combineSignal } from './http-utils.mjs';
 import { loadPlaylist } from './stream.mjs';
 import { guide, openapi } from './docs.mjs';
 
 const MIN_KEY_LENGTH = 16;
 const MAX_EXCLUDE_LENGTH = 400;
 const KINDS = ['电影', '剧集', '动漫', '综艺', '纪录片', '短剧'];
+const SUBJECT_HINT_KINDS = [...BROWSE_KINDS, '剧集'];
 const SORTS = BROWSE_SORTS;
 // 出现在网址里的这些参数一律当作「把 key 写进了网址」
 const KEY_PARAMS = /^(?:x[-_]?)?(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|secret|password|bearer)$/i;
@@ -134,7 +136,7 @@ export const ROUTES = {
       douban_id: { maxLength: 12, description: '豆瓣条目数字编号（4 到 12 位）。与 title 二选一' },
       title: { maxLength: 60, description: '片名，配合 year 更准。与 douban_id 二选一' },
       year,
-      kind: { enum: [...BROWSE_KINDS], description: '可选类别提示' },
+      kind: { enum: SUBJECT_HINT_KINDS, description: '可选类别提示（兼容「剧集」等同于「电视剧」）' },
       family: { enum: ['0', '1'], default: '0', description: '设为 1 时过滤不适合家庭观看的内容' },
       limit: { type: 'integer', min: 1, max: 20, default: 10, description: '最多返回几部' }
     },
@@ -163,7 +165,7 @@ export const ROUTES = {
       douban_id: { maxLength: 12, description: '豆瓣条目数字编号（4 到 12 位）。与 title 二选一' },
       title: { maxLength: 60, description: '片名，配合 year 更准。与 douban_id 二选一' },
       year,
-      kind: { enum: [...BROWSE_KINDS], description: '可选类别提示' }
+      kind: { enum: SUBJECT_HINT_KINDS, description: '可选类别提示（兼容「剧集」等同于「电视剧」）' }
     },
     run: info
   },
@@ -212,11 +214,14 @@ function readParams(route, query, apiKey = '') {
       values[name] = raw;
     }
   }
-  if (values.id && !catalog.parseId(values.id) && !(route.id === 'findByPerson' && isValidDoubanId(values.id))) {
-    throw new ApiError(400, 'invalid_id', '片目编号无效', route.id === 'findByPerson' ? route.params.id.description : id.description);
-  }
-  if (route.id === 'findByPerson' && values.id && !isValidDoubanId(values.id)) {
-    throw new ApiError(400, 'invalid_parameter', '参数 id 应为 4 到 12 位豆瓣影人数字编号');
+  if (values.id) {
+    if (route.id === 'findByPerson') {
+      if (!isValidDoubanId(values.id)) {
+        throw new ApiError(400, 'invalid_parameter', '参数 id 应为 4 到 12 位豆瓣影人数字编号', route.params.id.description);
+      }
+    } else if (!catalog.parseId(values.id)) {
+      throw new ApiError(400, 'invalid_id', '片目编号无效', id.description);
+    }
   }
   if (values.douban_id && !isValidDoubanId(values.douban_id)) throw new ApiError(400, 'invalid_parameter', '参数 douban_id 应为 4 到 12 位数字');
   if (values.exclude) {
@@ -272,8 +277,6 @@ async function fetchItem(value, fetchText, signal) {
 async function detail(params, { fetchText, signal }) {
   return catalog.describeItem(await fetchItem(params.id, fetchText, signal));
 }
-
-const queryPath = (path, params) => `/api/v1${path}?${new URLSearchParams(Object.entries(params).filter(([, value]) => value !== null && value !== undefined && value !== ''))}`;
 
 async function resolveLinesByTitle({ title, year, kind, episode, excluded }, fetchText, signal) {
   const found = await findGroups(title, { year, kind }, fetchText, 1, signal, { excluded }); // 豆瓣和资源站登记的年份常差一年
@@ -511,16 +514,11 @@ function buildNextExclude(excluded, itemId, maxLen = MAX_EXCLUDE_LENGTH) {
   return kept.reverse().join(',');
 }
 
-function validApiYear(rawYear) {
-  const yearNum = /^\d{4}$/.test(String(rawYear || '')) ? Number(rawYear) : 0;
-  return yearNum >= 1900 && yearNum <= 2100 ? yearNum : null;
-}
-
 function buildSwitchLinePath(itemId, info, at, extra, nextExclude) {
   const validYear = validApiYear(info.year);
   const validKind = KINDS.includes(info.kind) ? info.kind : null;
   const fallbackTitle = info.title && info.title.length <= 60 ? info.title : null;
-  return queryPath('/play', {
+  return buildQueryPath('/play', {
     id: itemId,
     index: at + 1,
     ...(fallbackTitle ? { fallback_title: fallbackTitle, fallback_year: validYear, fallback_kind: validKind } : {}),
@@ -535,7 +533,7 @@ function playback({ item, episodes, at, stream, verified }, params, excluded) {
   const hls = /\.m3u8(\?|$)/i.test(url);
   const extra = { max_height: params.max_height };
   const episode = index => episodes[index] && { index: index + 1, name: episodes[index].name || `第${index + 1}集` };
-  const link = index => episodes[index] ? { ...episode(index), play_path: queryPath('/play', { id: itemId, index: index + 1, ...extra }) } : null;
+  const link = index => episodes[index] ? { ...episode(index), play_path: buildQueryPath('/play', { id: itemId, index: index + 1, ...extra }) } : null;
   const { source_ids, ...info } = catalog.summarize([item]);
   const nextExclude = buildNextExclude(excluded, itemId);
   return {
@@ -546,7 +544,7 @@ function playback({ item, episodes, at, stream, verified }, params, excluded) {
     stream: {
       type: hls ? 'hls' : 'file',
       verified,
-      playlist_path: hls ? queryPath('/playlist', { id: itemId, index: at + 1, ...extra }) : null,
+      playlist_path: hls ? buildQueryPath('/playlist', { id: itemId, index: at + 1, ...extra }) : null,
       direct_url: url,
       ads_removed_seconds: stream?.adSeconds ?? null,
       duration_seconds: stream?.seconds ?? null,
@@ -640,7 +638,13 @@ async function similar(params, { fetchText, signal }) {
   try {
     const result = await getSimilar(params, { fetchText, signal });
     if (result?.notFound) {
-      throw new ApiError(404, 'not_found', `豆瓣上没有找到《${params.title}》`, '检查片名或带上 year 重试，也可以先用 browse 或 charts 拿到 douban_id');
+      const msg = params.douban_id
+        ? `豆瓣上没有找到编号 ${params.douban_id} 对应的影片`
+        : `豆瓣上没有找到《${params.title}》`;
+      const hint = params.douban_id
+        ? '检查 douban_id 是否正确，或改用 title 搜索'
+        : '检查片名或带上 year 重试，也可以先用 browse 或 charts 拿到 douban_id';
+      throw new ApiError(404, 'not_found', msg, hint);
     }
     return result;
   } catch (error) {
@@ -656,7 +660,13 @@ async function people(params, { fetchText, signal }) {
   try {
     const result = await getPeopleWorks(params, { fetchText, signal });
     if (result?.notFound) {
-      throw new ApiError(404, 'not_found', `没有找到影人「${params.name}」`, '检查姓名是否准确，或换用完整译名重试');
+      const msg = params.id
+        ? `豆瓣上没有找到编号 ${params.id} 对应的影人`
+        : `没有找到影人「${params.name}」`;
+      const hint = params.id
+        ? '检查影人 id 是否正确，或改用 name 重新查找'
+        : '检查姓名是否准确，或换用完整译名重试';
+      throw new ApiError(404, 'not_found', msg, hint);
     }
     if (result?.ambiguous) {
       throw new ApiError(409, 'needs_choice', `找到 ${result.candidates.length} 位同名或相近影人`, '把候选念给用户确认，再请求选中候选的 people_path', { candidates: result.candidates });
@@ -675,7 +685,13 @@ async function info(params, { fetchText, signal }) {
   try {
     const result = await getSubjectInfo(params, { fetchText, signal });
     if (result?.notFound) {
-      throw new ApiError(404, 'not_found', '没有找到这部片的豆瓣资料', '检查片名或带上 year 重试，也可以传 douban_id');
+      const msg = params.douban_id
+        ? `豆瓣上没有找到编号 ${params.douban_id} 对应的影片资料`
+        : `没有找到《${params.title}》的豆瓣资料`;
+      const hint = params.douban_id
+        ? '检查 douban_id 是否正确，或改用 title 配合 year 重试'
+        : '检查片名或带上 year 重试，也可以传 douban_id';
+      throw new ApiError(404, 'not_found', msg, hint);
     }
     return result;
   } catch (error) {

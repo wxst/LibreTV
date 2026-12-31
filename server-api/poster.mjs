@@ -1,6 +1,6 @@
 // 海报取图与校验模块（零 node:* 依赖，兼容 Cloudflare Workers 与 Node 20+）。
 // 仅按片目 id 或 douban_id 取图，不接受任意网址；严格核对魔数、上限 2 MiB、超时 6 秒。
-import { buildByteLimitedCache, combineSignal } from './http-utils.mjs';
+import { buildByteLimitedCache, combineSignal, createInFlightCoalescer } from './http-utils.mjs';
 import { isValidPublicUrl } from './ssrf.mjs';
 import * as catalog from './catalog.mjs';
 import {
@@ -16,6 +16,8 @@ import {
 
 export const POSTER_MAX_BYTES = 2 * 1024 * 1024;
 export const POSTER_TIMEOUT_MS = 6000;
+const SOURCE_POSTER_TIMEOUT_WITH_FALLBACK_MS = 2200;
+const SOURCE_POSTER_TIMEOUT_SOLO_MS = 4500;
 const POSTER_CACHE_TTL_MS = 30 * 60 * 1000;
 const POSTER_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 const POSTER_CACHE_MAX_ENTRIES = 120;
@@ -26,11 +28,11 @@ const posterCache = buildByteLimitedCache({
   ttlMs: POSTER_CACHE_TTL_MS
 });
 
-let inFlightPosters = new Map();
+const inFlightPosters = createInFlightCoalescer();
 
 export function clearPosterCache() {
   posterCache.clear();
-  inFlightPosters = new Map();
+  inFlightPosters.clear();
 }
 
 export function detectImageMime(bytes) {
@@ -72,12 +74,13 @@ function isDoubanHost(rawUrl) {
 async function fetchSingleImage(rawUrl, { fetchBinary, signal, timeout, maxBytes, referer }) {
   if (!isValidPublicUrl(rawUrl)) return { ok: false, status: 403 };
   const started = Date.now();
+  const { signal: attemptSignal, cleanup } = combineSignal(timeout, signal);
   try {
     const res = await fetchBinary(rawUrl, {
       timeout,
       accept: 'image/webp,image/jpeg,image/png,*/*',
       ...(referer ? { referer } : {}),
-      signal,
+      signal: attemptSignal,
       maxBytes
     });
     const bytes = res?.bytes instanceof Uint8Array
@@ -91,6 +94,8 @@ async function fetchSingleImage(rawUrl, { fetchBinary, signal, timeout, maxBytes
     return { ok: true, bytes, mime, elapsedMs: Date.now() - started };
   } catch (error) {
     return { ok: false, status: Number(error?.status) || 0, elapsedMs: Date.now() - started };
+  } finally {
+    cleanup();
   }
 }
 
@@ -189,9 +194,12 @@ async function fetchPosterUncached({ id, douban_id: doubanId, width }, { fetchTe
     if (!meta) return null;
 
     const urls = Array.isArray(meta.urls) ? meta.urls.slice(0, 2) : [];
-    for (const candidateUrl of urls) {
+    const canFallbackToDouban = Boolean(meta.title && typeof fetchText === 'function');
+    for (let index = 0; index < urls.length; index++) {
+      const candidateUrl = urls[index];
       if (activeSignal?.aborted) return null;
-      const timeout = remaining(4500);
+      const hasMoreAttempts = index < urls.length - 1 || canFallbackToDouban;
+      const timeout = remaining(hasMoreAttempts ? SOURCE_POSTER_TIMEOUT_WITH_FALLBACK_MS : SOURCE_POSTER_TIMEOUT_SOLO_MS);
       if (timeout <= 0) break;
       const img = await fetchValidatedImage(candidateUrl, {
         fetchBinary,
@@ -215,7 +223,9 @@ async function fetchPosterUncached({ id, douban_id: doubanId, width }, { fetchTe
       timeout,
       isDouban: true
     });
-    return fallbackImg ? { ...fallbackImg, source: 'douban_fallback' } : null;
+    return fallbackImg
+      ? { ...fallbackImg, source: 'douban_fallback', doubanId: matched.douban_id, bucket: sizeBucket(width) }
+      : null;
   } finally {
     cleanup();
   }
@@ -223,27 +233,69 @@ async function fetchPosterUncached({ id, douban_id: doubanId, width }, { fetchTe
 
 export async function loadPoster(params, context) {
   const { id, douban_id: doubanId, width } = params || {};
-  const cacheKey = doubanId ? `d:${doubanId}:w${sizeBucket(width)}` : `i:${id}:w${sizeBucket(width)}`;
-  const hit = posterCache.get(cacheKey);
-  if (hit) return buildPosterResponse(hit);
+  const bucket = sizeBucket(width);
+  const scope = [context?.fetchBinary, context?.fetchText];
 
-  const canShare = !context?.signal;
-  let promise = canShare ? inFlightPosters.get(cacheKey) : null;
-  if (!promise) {
-    promise = fetchPosterUncached(params, context).then(result => {
-      if (result) {
-        posterCache.set(cacheKey, result, result.bytes.byteLength);
-      }
-      return result;
-    }).finally(() => {
-      if (inFlightPosters.get(cacheKey) === promise) inFlightPosters.delete(cacheKey);
-    });
-    if (canShare) {
-      inFlightPosters.set(cacheKey, promise);
-      promise.catch(() => {});
-    }
+  if (doubanId) {
+    const cacheKey = `d:${doubanId}:w${bucket}`;
+    const hit = posterCache.get(cacheKey);
+    if (hit) return buildPosterResponse(hit);
+
+    const result = await inFlightPosters.run(
+      scope,
+      cacheKey,
+      reqSignal => fetchPosterUncached(params, { ...context, signal: reqSignal }).then(fetched => {
+        if (fetched) {
+          const cached = { bytes: fetched.bytes, mime: fetched.mime, source: fetched.source };
+          posterCache.set(cacheKey, cached, cached.bytes.byteLength);
+        }
+        return fetched;
+      }),
+      context?.signal
+    );
+    return result ? buildPosterResponse(result) : null;
   }
 
-  const result = await promise;
+  // 资源站直取图不受 width 影响，统一共用 i:${id} 缓存键；仅豆瓣缩放兜底图按尺寸分桶缓存
+  const sharedKey = `i:${id}`;
+  const sizedKey = `i:${id}:w${bucket}`;
+  const hit = posterCache.get(sharedKey) || posterCache.get(sizedKey);
+  if (hit) return buildPosterResponse(hit);
+
+  const result = await inFlightPosters.run(
+    scope,
+    sharedKey,
+    reqSignal => fetchPosterUncached(params, { ...context, signal: reqSignal }).then(fetched => {
+      if (fetched) {
+        const cached = { bytes: fetched.bytes, mime: fetched.mime, source: fetched.source };
+        const storeKey = fetched.source === 'source' ? sharedKey : `i:${id}:w${fetched.bucket || bucket}`;
+        posterCache.set(storeKey, cached, cached.bytes.byteLength);
+      }
+      return fetched;
+    }),
+    context?.signal
+  );
+
+  // 并发不同 width 共用同一次源站探测且回退到豆瓣时，若命中尺寸桶与当前请求不符，按需补拉对应尺寸的豆瓣图
+  if (result && result.source === 'douban_fallback' && result.bucket && result.bucket !== bucket && result.doubanId) {
+    const sizedHit = posterCache.get(sizedKey);
+    if (sizedHit) return buildPosterResponse(sizedHit);
+    const sizedResult = await inFlightPosters.run(
+      scope,
+      sizedKey,
+      reqSignal => fetchPosterUncached(
+        { douban_id: result.doubanId, width },
+        { ...context, signal: reqSignal }
+      ).then(fetched => {
+        if (!fetched) return null;
+        const cached = { bytes: fetched.bytes, mime: fetched.mime, source: 'douban_fallback' };
+        posterCache.set(sizedKey, cached, cached.bytes.byteLength);
+        return cached;
+      }),
+      context?.signal
+    );
+    return sizedResult ? buildPosterResponse(sizedResult) : null;
+  }
+
   return result ? buildPosterResponse(result) : null;
 }
