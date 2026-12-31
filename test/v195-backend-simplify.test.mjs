@@ -645,7 +645,10 @@ test('v1.9.5 #128.10 supports CORS_ORIGIN OPTIONS 204 preflight and all-status A
 
     globalThis.fetch = async url => {
       if (String(url).includes('/oversize')) {
-        return new Response('x', { status: 200, headers: { 'Content-Type': 'text/plain', 'Content-Length': String(3 * 1024 * 1024) } });
+        return new Response('#EXTM3U\n', {
+          status: 200,
+          headers: { 'Content-Type': 'application/vnd.apple.mpegurl', 'Content-Length': String(3 * 1024 * 1024) }
+        });
       }
       if (String(url).includes('/fail')) {
         return new Response('err', { status: 503 });
@@ -801,19 +804,15 @@ test('v1.9.5 #128.11 upgrades Node UA & timeout, adds retry jitter backoff, comp
   assert.equal(headBr.headers['content-length'], String(brRes.buffer.length));
   assert.equal(headBr.buffer.length, 0);
 
-  // Pre-rendered HTML (/) also negotiates compression with per-encoding ETag & 304
+  // Pre-rendered HTML (/) negotiates compression with Cache-Control: no-store and omits ETag/Last-Modified (aligned with CF)
   const homeBr = await rawHttpRequest({ port, path: '/', headers: { 'Accept-Encoding': 'br' } });
   assert.equal(homeBr.status, 200);
   assert.equal(homeBr.headers['content-encoding'], 'br');
   assert.equal(homeBr.headers.vary, 'Accept-Encoding');
-  assert.match(homeBr.headers.etag || '', /-br"$/);
+  assert.equal(homeBr.headers['cache-control'], 'no-store');
+  assert.equal(homeBr.headers.etag, undefined);
+  assert.equal(homeBr.headers['last-modified'], undefined);
   assert.match(zlib.brotliDecompressSync(homeBr.buffer).toString('utf8'), /PASSWORD_PROTECTED = true/);
-  const homeBr304 = await rawHttpRequest({
-    port,
-    path: '/',
-    headers: { 'Accept-Encoding': 'br', 'If-None-Match': homeBr.headers.etag }
-  });
-  assert.equal(homeBr304.status, 304);
 
   // Small text files (< 1024 bytes) & binary images remain uncompressed
   const smallTxt = await rawHttpRequest({

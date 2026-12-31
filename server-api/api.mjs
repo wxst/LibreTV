@@ -194,11 +194,23 @@ async function resolveLinesByTitle({ title, year, kind, episode, excluded }, fet
     const episodes = catalog.episodesOf(item);
     return { item, episodes, at: catalog.findEpisode(episodes, episode) };
   });
-  // 「最新一集」以更新最快的线路为准
-  if (episode === 'latest') candidates.sort((a, b) => b.episodes.length - a.episodes.length);
-  const lines = candidates.filter(line => line.at >= 0 && (episode !== 'latest' || line.episodes.length === candidates[0].episodes.length));
+  // 「最新一集」先剔除 excluded 再计算最大集数基准，避免故障源多 1 集导致误返 404 no_more_lines
+  if (episode === 'latest') {
+    const playable = candidates.filter(line => line.at >= 0);
+    const activePlayable = excluded?.size
+      ? playable.filter(line => !excluded.has(catalog.idOf(line.item)))
+      : playable;
+    const pool = activePlayable.length ? activePlayable : playable;
+    if (!pool.length) {
+      const longest = [...candidates].sort((a, b) => b.episodes.length - a.episodes.length)[0];
+      throw episodeMissing(longest.item, longest.episodes);
+    }
+    const maxLatestEpisodes = pool.reduce((max, line) => Math.max(max, line.episodes.length), 0);
+    return pool.filter(line => line.episodes.length === maxLatestEpisodes);
+  }
+  const lines = candidates.filter(line => line.at >= 0);
   if (!lines.length) {
-    const longest = candidates.sort((a, b) => b.episodes.length - a.episodes.length)[0];
+    const longest = [...candidates].sort((a, b) => b.episodes.length - a.episodes.length)[0];
     throw episodeMissing(longest.item, longest.episodes);
   }
   return lines;

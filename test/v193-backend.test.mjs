@@ -335,13 +335,13 @@ test('v1.9.3 #128.3 enforces isLikelyApiUrl no-store/no-KV, respects upstream Ca
     }
     assert.equal(kvPuts.length, 0, 'API responses must never be written to KV');
 
-    // Non-API responses: respect upstream no-store / no-cache / short max-age / missing CC; never force 86400
+    // Non-API non-M3U8 responses: stream directly (no KV buffering) while still respecting upstream Cache-Control
     const nonApiCases = [
       { url: 'https://cdn.example/a-nostore.txt', cc: 'no-store', expectCc: 'no-store', expectKv: false },
       { url: 'https://cdn.example/a-nocache.txt', cc: 'public, no-cache', expectCc: 'private, no-cache', expectKv: false },
       { url: 'https://cdn.example/a-short.txt', cc: 'public, max-age=30', expectCc: 'private, max-age=30', expectKv: false },
-      { url: 'https://cdn.example/a-none.txt', cc: null, expectCc: 'private, no-cache', expectKv: true, expectTtl: 86400 },
-      { url: 'https://cdn.example/a-300.txt', cc: 'public, max-age=300', expectCc: 'private, max-age=300', expectKv: true, expectTtl: 300 }
+      { url: 'https://cdn.example/a-none.txt', cc: null, expectCc: 'private, no-cache', expectKv: false },
+      { url: 'https://cdn.example/a-300.txt', cc: 'public, max-age=300', expectCc: 'private, max-age=300', expectKv: false }
     ];
 
     for (const tc of nonApiCases) {
@@ -355,21 +355,24 @@ test('v1.9.3 #128.3 enforces isLikelyApiUrl no-store/no-KV, respects upstream Ca
       });
       const res = await cfProxy({
         request: new Request(`https://tv.example/proxy/${encodeURIComponent(tc.url)}`, { headers: { Cookie: cfCookie } }),
-        env: { ...env, CACHE_TTL: '10' }, // verifies invalid <60 fallback to 86400 for non-M3U8 without CC
+        env: { ...env, CACHE_TTL: '10' },
         waitUntil
       });
       await Promise.all(pending.splice(0));
       assert.equal(res.status, 200);
       assert.equal(res.headers.get('cache-control'), tc.expectCc, `${tc.url} Cache-Control mismatch`);
-      if (tc.expectKv) {
-        assert.equal(kvPuts.length, prevPutCount + 1, `${tc.url} should write to KV`);
-        assert.equal(kvPuts.at(-1).opts.expirationTtl, tc.expectTtl, `${tc.url} KV TTL mismatch`);
-      } else {
-        assert.equal(kvPuts.length, prevPutCount, `${tc.url} must not write to KV`);
-      }
+      assert.equal(await res.text(), 'hello');
+      assert.equal(kvPuts.length, prevPutCount, `${tc.url} non-M3U8 passthrough must not write to KV`);
     }
 
-    // Re-reading cached a-300.txt from KV preserves private, max-age=300 (never overwrites with 86400)
+    // Re-reading a pre-cached non-M3U8 entry from KV still preserves private, max-age=300 (never overwrites with 86400)
+    const { sha256Hex } = await import('../server-api/auth.mjs');
+    kvStore.set(`proxy_raw:${await sha256Hex('https://cdn.example/a-300.txt')}`, JSON.stringify({
+      body: 'hello',
+      finalUrl: 'https://cdn.example/a-300.txt',
+      cacheControl: 'public, max-age=300',
+      headers: JSON.stringify({ 'content-type': 'text/plain' })
+    }));
     let upstreamHitOnCached = 0;
     globalThis.fetch = async () => { upstreamHitOnCached++; return new Response('fresh'); };
     const cached300 = await cfProxy({

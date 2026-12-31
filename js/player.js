@@ -191,9 +191,19 @@ let sideEpisodeList = null; // 宽屏时播放器右侧的选集栏
 let playbackNotice = null; // 播放中途断流时的提示（重试 / 切换资源）
 let playbackRecovery = null; // 当前 HLS 实例的中途错误恢复计划
 let playbackRecoveryTimer = null;
+let episodeSwitchToken = 0; // 单调递增的切集序号，防止快切竞态
+let initialAutoplayAttempted = false; // 首播自动起播是否已尝试
+let userPaused = false; // 用户是否主动暂停了当前视频
+let programmaticPauseDepth = 0; // 程序性暂停（切集/销毁）不计为用户暂停
+let ignoreNextPauseEvent = false; // 兼容 video.pause() 异步派发 pause 事件
 const modalHome = { parent: null, nextSibling: null };
 const isWebkit = (typeof window.webkitConvertPointFromNodeToPage === 'function')
-const LONG_PRESS_EXCLUDED_SELECTOR = 'button, input, a, .art-state, .art-controls, .art-setting, .art-settings, .player-top-actions, .player-episode-drawer, .player-next-card, .player-shortcut-help, .player-stats-panel, .art-info, .player-interrupted-notice, .mobile-fullscreen-header, .mobile-fullscreen-footer';
+const LONG_PRESS_EXCLUDED_SELECTOR = [
+    'button',
+    'input',
+    'a',
+    window.PlayerEnhancements?.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR || '#modal, .player-fullscreen-modal, .mobile-fullscreen-header, .mobile-fullscreen-footer, .player-interrupted-notice, .player-episode-drawer, .player-next-card, .player-shortcut-help, .player-stats-panel, .danmaku-panel, .player-top-actions, .art-state, .art-controls, .art-setting, .art-settings, .art-info, [data-video-interactive="true"]'
+].join(', ');
 const PLAYER_SURFACE_INTERACTIVE_SELECTOR = [
     '.art-state',
     '.art-mini-state',
@@ -216,7 +226,13 @@ const PLAYER_SURFACE_INTERACTIVE_SELECTOR = [
     '.danmaku-panel',
     '.progress-preview',
     '.player-top-actions',
+    '#modal',
+    '.player-fullscreen-modal',
+    '.mobile-fullscreen-header',
+    '.mobile-fullscreen-footer',
+    '.player-interrupted-notice',
     '[data-video-interactive="true"]',
+    ...(window.PlayerEnhancements?.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR ? [window.PlayerEnhancements.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR] : []),
     'button',
     'a',
     'input',
@@ -504,15 +520,51 @@ function showAutoplayMutedNotice() {
         }
     };
     function restoreSound(event) {
-        if (event.type === 'keydown' && event.key === 'Escape') return;
+        if (event.type === 'keydown') {
+            const key = typeof event.key === 'string' ? event.key : '';
+            if (key === 'Escape' || key === 'Tab' || key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta' || event.ctrlKey || event.metaKey || event.altKey) {
+                return;
+            }
+            if (typeof isTypingTarget === 'function' && isTypingTarget(event.target)) {
+                return;
+            }
+            if (art && art.video) {
+                art.muted = false;
+                art.video.muted = false;
+            }
+            // 按 M 解除静音时拦截冒泡，避免 handleKeyboardShortcuts 再次翻回静音
+            if (key.toLowerCase() === 'm') {
+                event.preventDefault();
+                event.stopPropagation?.();
+                event.stopImmediatePropagation?.();
+                if (typeof showShortcutHint === 'function') {
+                    showShortcutHint('已取消静音', 'down');
+                }
+            }
+            cleanup();
+            return;
+        }
+
+        const target = event.target;
+        const unmuteBtn = target?.closest?.('.autoplay-unmute');
+        if (!unmuteBtn) {
+            if (target?.closest?.('.lt-player-topbar, .player-header-fixed, .player-header, #homeButton, #goBack, .lt-player-search, .lt-player-search-toggle, #playerSearchInput, #modal, #passwordModal, footer')) {
+                return;
+            }
+            const playerHost = host || document.getElementById('player');
+            if (!playerHost || !playerHost.contains(target)) {
+                return;
+            }
+        }
         if (art && art.video) {
             art.muted = false;
             art.video.muted = false;
         }
         // 点的是这个按钮：只开声音，不要再触发画面上的暂停 / 显示控制栏
-        if (button && event.target?.closest?.('.autoplay-unmute')) {
+        if (button && unmuteBtn) {
             event.preventDefault();
-            event.stopImmediatePropagation();
+            event.stopPropagation?.();
+            event.stopImmediatePropagation?.();
         }
         cleanup();
     }
@@ -2628,12 +2680,274 @@ function showShortcutHint(text, direction) {
     }, 2000);
 }
 
+function runProgrammaticPause(fn, video = art?.video) {
+    if (video && video.paused === false) {
+        ignoreNextPauseEvent = true;
+    }
+    programmaticPauseDepth += 1;
+    try {
+        return fn();
+    } finally {
+        programmaticPauseDepth = Math.max(0, programmaticPauseDepth - 1);
+    }
+}
+
+function loadM3u8IntoVideo(video, url, hlsConfig, switchToken) {
+    if (!video || switchToken !== episodeSwitchToken) return;
+    if (typeof Hls === 'undefined' || (typeof Hls.isSupported === 'function' && !Hls.isSupported())) {
+        if (typeof video.canPlayType === 'function' && video.canPlayType('application/vnd.apple.mpegurl')) {
+            prepareVideoForNativeCast(video, url);
+            video.src = url;
+            video.load();
+            if (!initialAutoplayAttempted && !userPaused) {
+                initialAutoplayAttempted = true;
+                tryStartPlayback();
+            }
+            return;
+        }
+
+        showError(classifyPlaybackError(null, { browserUnsupported: true, url }));
+        return;
+    }
+
+    // 清理之前的HLS实例及其绑定在 video 上的监听器
+    destroyCurrentHls();
+    if (switchToken !== episodeSwitchToken) return;
+
+    // 创建新的HLS实例
+    const hls = new Hls(hlsConfig);
+    currentHls = hls;
+    const tracker = window.PlayerStats?.createTracker() || null;
+    statsTracker = tracker;
+    updateHlsQualityControl();
+
+    // 跟踪是否已经显示错误
+    let errorDisplayed = false;
+    // 跟踪是否有错误发生
+    let errorCount = 0;
+    const createRecovery = options => (typeof window.PlayerEnhancements?.createPlaybackRecovery === 'function'
+        ? window.PlayerEnhancements.createPlaybackRecovery(options)
+        : { next: () => ({ action: 'giveUp' }), progress() {}, reset() {} });
+    const recovery = createRecovery();
+    const startupRecovery = createRecovery({ maxNetworkRetries: 2, maxMediaRecoveries: 3 });
+    playbackRecovery = recovery;
+    playbackNotice?.hide();
+    // 跟踪视频是否开始播放
+    let playbackStarted = false;
+    // 跟踪视频是否出现bufferAppendError
+    let bufferAppendErrorCount = 0;
+
+    const onHlsPlaying = function () {
+        if (currentHls !== hls || switchToken !== episodeSwitchToken) return;
+        playbackStarted = true;
+        playbackNotice?.hide();
+        if (loadingHintTimer) {
+            clearTimeout(loadingHintTimer);
+            loadingHintTimer = null;
+        }
+        const loadingEl = document.getElementById('player-loading');
+        if (loadingEl) loadingEl.style.display = 'none';
+        const errorEl = document.getElementById('error');
+        if (errorEl) errorEl.style.display = 'none';
+    };
+    const onHlsTimeUpdate = function () {
+        if (currentHls !== hls || switchToken !== episodeSwitchToken) return;
+        if (video.currentTime > 1) {
+            // 视频进度超过1秒，隐藏错误（如果存在）
+            const errorEl = document.getElementById('error');
+            if (errorEl) errorEl.style.display = 'none';
+        }
+    };
+    video.addEventListener('playing', onHlsPlaying);
+    video.addEventListener('timeupdate', onHlsTimeUpdate);
+    hlsVideoListenersCleanup = () => {
+        video.removeEventListener('playing', onHlsPlaying);
+        video.removeEventListener('timeupdate', onHlsTimeUpdate);
+    };
+
+    hls.loadSource(url);
+    hls.attachMedia(video);
+
+    prepareVideoForNativeCast(video, url);
+
+    hls.on(Hls.Events.MANIFEST_PARSED, function () {
+        if (currentHls !== hls || switchToken !== episodeSwitchToken) return;
+        updateHlsQualityControl();
+        if (!initialAutoplayAttempted && !userPaused) {
+            initialAutoplayAttempted = true;
+            tryStartPlayback();
+        }
+    });
+
+    hls.on(Hls.Events.ERROR, function (event, data) {
+        if (currentHls !== hls) return;
+        if (data?.response?.code === 401) {
+            const failedUrl = data?.context?.url || data?.networkDetails?.responseURL || data?.frag?.url || url;
+            if (isSameOriginAuthUrl(failedUrl)) {
+                const loadingEl = document.getElementById('player-loading');
+                if (loadingEl) loadingEl.style.display = 'none';
+                window.handleAuthExpired?.();
+                return;
+            }
+        }
+
+        // 开播后的致命错误：hls.js 已停止加载，必须主动恢复，否则会一直转圈
+        if (data.fatal && playbackStarted) {
+            recoverMidPlayback(hls, recovery, data);
+            return;
+        }
+
+        // 处理非致命 bufferAppendError
+        if (!data.fatal && data.details === 'bufferAppendError') {
+            bufferAppendErrorCount++;
+            // 如果视频已经开始播放，则忽略这个错误
+            if (playbackStarted) {
+                return;
+            }
+
+            // 如果出现多次bufferAppendError但视频未播放，尝试恢复
+            if (bufferAppendErrorCount >= 3) {
+                hls.recoverMediaError();
+            }
+        }
+
+        // 如果是致命错误，且视频未播放
+        if (data.fatal && !playbackStarted) {
+            errorCount++;
+            const classifiedError = classifyPlaybackError(data, { url });
+            const statusCode = data?.response?.code;
+            if (errorDisplayed) return;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && (statusCode === 401 || statusCode === 403 || statusCode === 404)) {
+                errorDisplayed = true;
+                showError(classifiedError);
+                return;
+            }
+            const recoveryType = data.type === Hls.ErrorTypes.NETWORK_ERROR
+                ? 'networkError'
+                : data.type === Hls.ErrorTypes.MEDIA_ERROR
+                    ? 'mediaError'
+                    : data.type;
+            const step = typeof startupRecovery?.next === 'function'
+                ? startupRecovery.next(recoveryType)
+                : { action: 'giveUp' };
+            if (step.action === 'startLoad') {
+                clearTimeout(hlsNetworkRetryTimer);
+                hlsNetworkRetryTimer = setTimeout(() => {
+                    hlsNetworkRetryTimer = null;
+                    if (currentHls === hls && !playbackStarted && !errorDisplayed) {
+                        hls.startLoad();
+                    }
+                }, step.delay);
+            } else if (step.action === 'recoverMedia') {
+                hls.recoverMediaError();
+            } else if (step.action === 'swapAudioCodec') {
+                hls.swapAudioCodec();
+                hls.recoverMediaError();
+            } else {
+                errorDisplayed = true;
+                showError(classifiedError);
+            }
+        }
+    });
+
+                // 监听分段加载事件
+    hls.on(Hls.Events.FRAG_LOADED, function (event, data) {
+        if (currentHls !== hls || switchToken !== episodeSwitchToken) return;
+        recovery.progress();
+        tracker?.fragment(window.PlayerStats.fragmentStats(data));
+        // 分片可能在另一个域名上，记下来供“路由器直连规则”使用
+        window.SourceHosts?.learnUrl(data?.frag?.url);
+        const loadingEl = document.getElementById('player-loading');
+        if (loadingEl) loadingEl.style.display = 'none';
+    });
+
+    // 监听级别加载事件
+    hls.on(Hls.Events.LEVEL_LOADED, function () {
+        if (currentHls !== hls || switchToken !== episodeSwitchToken) return;
+        updateHlsQualityControl();
+        // 播放列表到了才知道有没有插播广告段：弹幕时间重新对一下
+        if (danmakuState.result) showDanmaku();
+        const loadingEl = document.getElementById('player-loading');
+        if (loadingEl) loadingEl.style.display = 'none';
+    });
+
+    hls.on(Hls.Events.LEVEL_SWITCHED, function () {
+        if (currentHls !== hls || switchToken !== episodeSwitchToken) return;
+        updateHlsQualityControl();
+    });
+
+    hls.on(Hls.Events.BUFFER_CODECS, function (event, data) {
+        if (currentHls !== hls || switchToken !== episodeSwitchToken) return;
+        tracker?.codecs(data);
+    });
+}
+
+function switchEpisodeSource(url) {
+    if (!art?.video) {
+        initPlayer(url);
+        return false;
+    }
+    const switchToken = ++episodeSwitchToken;
+    const video = art.video;
+    const nextType = isM3u8StreamUrl(url) ? 'm3u8' : 'auto';
+    const previousSrc = video.currentSrc || video.src || '';
+
+    runProgrammaticPause(() => {
+        try {
+            if (typeof art.pause === 'function') art.pause();
+            else video.pause?.();
+        } catch (e) {}
+        destroyCurrentHls();
+    }, video);
+    if (/^blob:/i.test(previousSrc)) {
+        try { URL.revokeObjectURL(previousSrc); } catch (e) {}
+    }
+
+    const nativeCastSource = video.querySelector?.('source[data-native-cast]');
+    if (nativeCastSource) {
+        try { nativeCastSource.remove(); } catch (e) {}
+    }
+    if (art.type !== nextType) {
+        art.type = nextType;
+    }
+    if (art.option) {
+        art.option.url = url;
+    }
+    if (art.notice) {
+        art.notice.show = '';
+    }
+    if (art.loading) {
+        art.loading.show = true;
+    }
+
+    if (nextType === 'm3u8') {
+        try {
+            video.removeAttribute?.('src');
+            video.load?.();
+        } catch (e) {}
+        if (switchToken !== episodeSwitchToken) return false;
+        loadM3u8IntoVideo(video, url, buildHlsConfig(), switchToken);
+    } else {
+        try {
+            video.removeAttribute?.('src');
+            video.src = url;
+            video.load?.();
+        } catch (e) {}
+    }
+    armLoadingHintTimer();
+    return true;
+}
+
 // 初始化播放器
 function initPlayer(videoUrl) {
     if (!videoUrl) {
         return
     }
 
+    const initSwitchToken = ++episodeSwitchToken;
+    initialAutoplayAttempted = false;
+    userPaused = false;
+    ignoreNextPauseEvent = false;
     destroyProgressPreview();
     playbackRestoreApplied = false;
     if (autoplayMutedNoticeCleanup) {
@@ -2671,7 +2985,9 @@ function initPlayer(videoUrl) {
         }
         cleanupCastAvailability();
         restoreModalHome();
-        art.destroy();
+        runProgrammaticPause(() => {
+            art.destroy();
+        });
         art = null;
     }
 
@@ -2707,6 +3023,7 @@ function initPlayer(videoUrl) {
         autoPlayback: false,
         airplay: false,
         hotkey: false,
+        gesture: false,
         theme: '#8b5cf6',
         lang: navigator.language.toLowerCase(),
         icons: {
@@ -2719,172 +3036,7 @@ function initPlayer(videoUrl) {
         },
         customType: {
             m3u8: function (video, url) {
-                if (typeof Hls === 'undefined' || (typeof Hls.isSupported === 'function' && !Hls.isSupported())) {
-                    if (typeof video.canPlayType === 'function' && video.canPlayType('application/vnd.apple.mpegurl')) {
-                        prepareVideoForNativeCast(video, url);
-                        video.src = url;
-                        video.load();
-                        tryStartPlayback();
-                        return;
-                    }
-
-                    showError(classifyPlaybackError(null, { browserUnsupported: true, url }));
-                    return;
-                }
-
-                // 清理之前的HLS实例及其绑定在 video 上的监听器
-                destroyCurrentHls();
-
-                // 创建新的HLS实例
-                const hls = new Hls(hlsConfig);
-                currentHls = hls;
-                const tracker = window.PlayerStats?.createTracker() || null;
-                statsTracker = tracker;
-                updateHlsQualityControl();
-
-                // 跟踪是否已经显示错误
-                let errorDisplayed = false;
-                // 跟踪是否有错误发生
-                let errorCount = 0;
-                const createRecovery = options => (typeof window.PlayerEnhancements?.createPlaybackRecovery === 'function'
-                    ? window.PlayerEnhancements.createPlaybackRecovery(options)
-                    : { next: () => ({ action: 'giveUp' }), progress() {}, reset() {} });
-                const recovery = createRecovery();
-                const startupRecovery = createRecovery({ maxNetworkRetries: 2, maxMediaRecoveries: 3 });
-                playbackRecovery = recovery;
-                playbackNotice?.hide();
-                // 跟踪视频是否开始播放
-                let playbackStarted = false;
-                // 跟踪视频是否出现bufferAppendError
-                let bufferAppendErrorCount = 0;
-
-                const onHlsPlaying = function () {
-                    playbackStarted = true;
-                    playbackNotice?.hide();
-                    if (loadingHintTimer) {
-                        clearTimeout(loadingHintTimer);
-                        loadingHintTimer = null;
-                    }
-                    document.getElementById('player-loading').style.display = 'none';
-                    document.getElementById('error').style.display = 'none';
-                };
-                const onHlsTimeUpdate = function () {
-                    if (video.currentTime > 1) {
-                        // 视频进度超过1秒，隐藏错误（如果存在）
-                        document.getElementById('error').style.display = 'none';
-                    }
-                };
-                video.addEventListener('playing', onHlsPlaying);
-                video.addEventListener('timeupdate', onHlsTimeUpdate);
-                hlsVideoListenersCleanup = () => {
-                    video.removeEventListener('playing', onHlsPlaying);
-                    video.removeEventListener('timeupdate', onHlsTimeUpdate);
-                };
-
-                hls.loadSource(url);
-                hls.attachMedia(video);
-
-                prepareVideoForNativeCast(video, url);
-
-                hls.on(Hls.Events.MANIFEST_PARSED, function () {
-                    updateHlsQualityControl();
-                    tryStartPlayback();
-                });
-
-                hls.on(Hls.Events.ERROR, function (event, data) {
-                    if (data?.response?.code === 401) {
-                        const failedUrl = data?.context?.url || data?.networkDetails?.responseURL || data?.frag?.url || url;
-                        if (isSameOriginAuthUrl(failedUrl)) {
-                            const loadingEl = document.getElementById('player-loading');
-                            if (loadingEl) loadingEl.style.display = 'none';
-                            window.handleAuthExpired?.();
-                            return;
-                        }
-                    }
-
-                    // 开播后的致命错误：hls.js 已停止加载，必须主动恢复，否则会一直转圈
-                    if (data.fatal && playbackStarted) {
-                        recoverMidPlayback(hls, recovery, data);
-                        return;
-                    }
-
-                    // 处理非致命 bufferAppendError
-                    if (!data.fatal && data.details === 'bufferAppendError') {
-                        bufferAppendErrorCount++;
-                        // 如果视频已经开始播放，则忽略这个错误
-                        if (playbackStarted) {
-                            return;
-                        }
-
-                        // 如果出现多次bufferAppendError但视频未播放，尝试恢复
-                        if (bufferAppendErrorCount >= 3) {
-                            hls.recoverMediaError();
-                        }
-                    }
-
-                    // 如果是致命错误，且视频未播放
-                    if (data.fatal && !playbackStarted) {
-                        errorCount++;
-                        const classifiedError = classifyPlaybackError(data, { url });
-                        const statusCode = data?.response?.code;
-                        if (errorDisplayed) return;
-                        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && (statusCode === 401 || statusCode === 403 || statusCode === 404)) {
-                            errorDisplayed = true;
-                            showError(classifiedError);
-                            return;
-                        }
-                        const recoveryType = data.type === Hls.ErrorTypes.NETWORK_ERROR
-                            ? 'networkError'
-                            : data.type === Hls.ErrorTypes.MEDIA_ERROR
-                                ? 'mediaError'
-                                : data.type;
-                        const step = typeof startupRecovery?.next === 'function'
-                            ? startupRecovery.next(recoveryType)
-                            : { action: 'giveUp' };
-                        if (step.action === 'startLoad') {
-                            clearTimeout(hlsNetworkRetryTimer);
-                            hlsNetworkRetryTimer = setTimeout(() => {
-                                hlsNetworkRetryTimer = null;
-                                if (currentHls === hls && !playbackStarted && !errorDisplayed) {
-                                    hls.startLoad();
-                                }
-                            }, step.delay);
-                        } else if (step.action === 'recoverMedia') {
-                            hls.recoverMediaError();
-                        } else if (step.action === 'swapAudioCodec') {
-                            hls.swapAudioCodec();
-                            hls.recoverMediaError();
-                        } else {
-                            errorDisplayed = true;
-                            showError(classifiedError);
-                        }
-                    }
-                });
-
-                // 监听分段加载事件
-                hls.on(Hls.Events.FRAG_LOADED, function (event, data) {
-                    recovery.progress();
-                    tracker?.fragment(window.PlayerStats.fragmentStats(data));
-                    // 分片可能在另一个域名上，记下来供“路由器直连规则”使用
-                    window.SourceHosts?.learnUrl(data?.frag?.url);
-                    document.getElementById('player-loading').style.display = 'none';
-                });
-
-                // 监听级别加载事件
-                hls.on(Hls.Events.LEVEL_LOADED, function () {
-                    updateHlsQualityControl();
-                    // 播放列表到了才知道有没有插播广告段：弹幕时间重新对一下
-                    if (danmakuState.result) showDanmaku();
-                    document.getElementById('player-loading').style.display = 'none';
-                });
-
-                hls.on(Hls.Events.LEVEL_SWITCHED, function () {
-                    updateHlsQualityControl();
-                });
-
-                hls.on(Hls.Events.BUFFER_CODECS, function (event, data) {
-                    tracker?.codecs(data);
-                });
+                loadM3u8IntoVideo(video, url, hlsConfig, initSwitchToken);
             }
         }
     });
@@ -2913,6 +3065,24 @@ function initPlayer(videoUrl) {
     });
     art.video.addEventListener('timeupdate', handlePlaybackProgress);
     let lastProgressSaveAt = 0;
+    art.video.addEventListener('play', () => {
+        if (!art) return;
+        ignoreNextPauseEvent = false;
+        userPaused = false;
+        initialAutoplayAttempted = true;
+    });
+    art.video.addEventListener('pause', () => {
+        if (!art) return;
+        if (programmaticPauseDepth > 0) return;
+        if (ignoreNextPauseEvent) {
+            ignoreNextPauseEvent = false;
+            return;
+        }
+        if (videoHasEnded) return;
+        if (initialAutoplayAttempted || (art.video && art.video.currentTime > 0)) {
+            userPaused = true;
+        }
+    });
     art.video.addEventListener('pause', saveCurrentProgress);
     art.video.addEventListener('timeupdate', () => {
         const now = Date.now();
@@ -3007,6 +3177,7 @@ function initPlayer(videoUrl) {
     art.on('video:loadedmetadata', function() {
         skipState.ready = true;
         loadDanmakuForCurrentEpisode();
+        ignoreNextPauseEvent = false;
         applyPreferredPlaybackRate();
         if (isPlayerFullscreenActive()) maybeLockLandscapeOrientation();
         if (loadingHintTimer) {
@@ -3022,7 +3193,10 @@ function initPlayer(videoUrl) {
         setupPlayerSurfaceToggle();
         setupPlayerControlDensity();
         setupProgressPreview();
-        tryStartPlayback();
+        if (!initialAutoplayAttempted && !userPaused) {
+            initialAutoplayAttempted = true;
+            tryStartPlayback();
+        }
 
         // 视频加载成功后，在稍微延迟后将其添加到观看历史
         if (saveHistoryTimer) clearTimeout(saveHistoryTimer);
@@ -3037,7 +3211,10 @@ function initPlayer(videoUrl) {
 
     art.on('video:canplay', function() {
         restorePlaybackPosition();
-        tryStartPlayback();
+        if (!initialAutoplayAttempted && !userPaused) {
+            initialAutoplayAttempted = true;
+            tryStartPlayback();
+        }
     });
 
     // 错误处理
@@ -3397,6 +3574,8 @@ function playEpisode(index) {
     videoHasEnded = false; // 重置视频结束标志
     playbackRestoreApplied = false;
     preferredRateApplied = false;
+    initialAutoplayAttempted = false;
+    userPaused = false;
     if (autoplayMutedNoticeCleanup) {
         autoplayMutedNoticeCleanup();
         autoplayMutedNoticeCleanup = null;
@@ -3420,14 +3599,7 @@ function playEpisode(index) {
     if (isWebkit || !art) {
         initPlayer(url);
     } else {
-        destroyCurrentHls();
-        const nextType = isM3u8StreamUrl(url) ? 'm3u8' : 'auto';
-        if (art.type !== nextType) {
-            art.type = nextType;
-        }
-        art.switch = url;
-        armLoadingHintTimer();
-        tryStartPlayback();
+        switchEpisodeSource(url);
     }
     // 正在投屏时，电视跟着播放新的一集
     if (window.LibreTVCast?.active) window.LibreTVCast.follow(appCastSource());
@@ -3787,11 +3959,8 @@ function setupLongPressSpeedControl() {
             art.video.playbackRate = 3.0;
             isLongPress = true;
             showSpeedHint(3.0);
-
-            // 只在确认为长按时阻止默认行为
-            e.preventDefault();
         }, 500);
-    }, { passive: false });
+    }, { passive: true });
 
     // 触摸结束事件
     playerElement.addEventListener('touchend', function (e) {

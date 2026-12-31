@@ -487,7 +487,7 @@ test('v1.9.3 source-health choose() preserves unprobed groups and manual preempt
 });
 
 // ---------------------------------------------------------------------------
-// 4. Non-WebKit art.switch episode switch cleans notice/danmaku and rearms 10s hint timer
+// 4. Non-WebKit episode switch cleans notice/danmaku and rearms 10s hint timer
 // ---------------------------------------------------------------------------
 test('v1.9.3 playEpisode on non-WebKit hides notice, clears/aborts danmaku, ignores stale onPartial, and rearms loadingHintTimer', async () => {
   const playerSrc = await read('js/player.js');
@@ -495,10 +495,16 @@ test('v1.9.3 playEpisode on non-WebKit hides notice, clears/aborts danmaku, igno
   const armEnd = playerSrc.indexOf('\nlet hlsNetworkRetryTimer', armStart);
   const clearDmStart = playerSrc.indexOf('function clearDanmaku()');
   const clearDmEnd = playerSrc.indexOf('\nasync function showDanmaku', clearDmStart);
+  const pauseStart = playerSrc.indexOf('function runProgrammaticPause(');
+  const pauseEnd = playerSrc.indexOf('\nfunction loadM3u8IntoVideo(', pauseStart);
+  const switchStart = playerSrc.indexOf('function switchEpisodeSource(url)');
+  const switchEnd = playerSrc.indexOf('\n// 初始化播放器', switchStart);
   const playStart = playerSrc.indexOf('function playEpisode(index)');
   const playEnd = playerSrc.indexOf('\n// 播放上一集', playStart);
   assert.ok(armStart > 0 && armEnd > armStart);
   assert.ok(clearDmStart > 0 && clearDmEnd > clearDmStart);
+  assert.ok(pauseStart > 0 && pauseEnd > pauseStart);
+  assert.ok(switchStart > 0 && switchEnd > switchStart);
   assert.ok(playStart > 0 && playEnd > playStart);
 
   const loadingEl = { style: { display: 'none' }, innerHTML: '' };
@@ -508,19 +514,28 @@ test('v1.9.3 playEpisode on non-WebKit hides notice, clears/aborts danmaku, igno
   let pluginLoads = 0;
   let pluginHides = 0;
   let showDanmakuCalls = 0;
+  let switchSetterCalled = false;
   const oldController = new AbortController();
   const loc = { href: 'https://tv.example/player.html?url=https%3A%2F%2Fcdn.example%2F1.m3u8&index=0' };
 
   const artMock = {
     type: 'm3u8',
-    video: { paused: true, currentTime: 0 },
-    switch: ''
+    option: { url: 'https://cdn.example/1.m3u8' },
+    notice: { show: '' },
+    loading: { show: false },
+    video: { paused: true, currentTime: 0, src: 'https://cdn.example/1.m3u8', removeAttribute() { this.src = ''; }, load() {} },
+    set switch(_v) { switchSetterCalled = true; }
   };
   const sandbox = {
     URL,
     AbortController,
     isWebkit: false,
     art: artMock,
+    episodeSwitchToken: 0,
+    initialAutoplayAttempted: false,
+    userPaused: false,
+    programmaticPauseDepth: 0,
+    ignoreNextPauseEvent: false,
     currentEpisodes: ['https://cdn.example/1.m3u8', 'https://cdn.example/2.mp4'],
     currentEpisodeNames: ['第1集', '第2集'],
     currentEpisodeIndex: 0,
@@ -588,6 +603,8 @@ test('v1.9.3 playEpisode on non-WebKit hides notice, clears/aborts danmaku, igno
   vm.createContext(sandbox);
   vm.runInContext(playerSrc.slice(armStart, armEnd), sandbox);
   vm.runInContext(playerSrc.slice(clearDmStart, clearDmEnd), sandbox);
+  vm.runInContext(playerSrc.slice(pauseStart, pauseEnd), sandbox);
+  vm.runInContext(playerSrc.slice(switchStart, switchEnd), sandbox);
   vm.runInContext(playerSrc.slice(playStart, playEnd), sandbox);
 
   sandbox.playEpisode(1);
@@ -600,12 +617,14 @@ test('v1.9.3 playEpisode on non-WebKit hides notice, clears/aborts danmaku, igno
   assert.equal(pluginLoads, 1, 'danmakuPlugin.load() must clear queue');
   assert.equal(pluginHides, 1, 'danmakuPlugin.hide() must hide stale comments');
   assert.equal(artMock.type, 'auto');
-  assert.equal(artMock.switch, 'https://cdn.example/2.mp4');
+  assert.equal(switchSetterCalled, false, 'non-WebKit switch must not use art.switch setter');
+  assert.equal(artMock.option.url, 'https://cdn.example/2.mp4');
+  assert.equal(artMock.video.src, 'https://cdn.example/2.mp4');
   assert.equal(showDanmakuCalls, 0);
 
   // Loading hint timer must be re-armed for 10s
   const hintTimer = timers.find(t => t.delay === 10000 && !t.cleared);
-  assert.ok(hintTimer, '10s loadingHintTimer must be re-armed on art.switch');
+  assert.ok(hintTimer, '10s loadingHintTimer must be re-armed on switchEpisodeSource');
   loadingEl.style.display = 'flex';
   hintTimer.fn();
   assert.match(loadingEl.innerHTML, /视频加载时间较长/);

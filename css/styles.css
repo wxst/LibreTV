@@ -815,6 +815,10 @@ body.tv-mode .touch-visible-action:focus-visible {
     z-index: 70;
 }
 
+#passwordModal {
+    z-index: 80;
+}
+
 .first-run-guide-content {
     max-width: 34rem;
 }

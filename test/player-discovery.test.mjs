@@ -176,7 +176,11 @@ test('phone fullscreen has one progress bar: 更多 opens the settings instead o
   assert.match(layer, /\.art-setting, \.art-settings, \.player-top-actions/, 'gestures stay off the settings panel');
   const css = await read('css/player.css');
   assert.doesNotMatch(css, /native-controls/);
-  assert.match(css, /\.art-video-player\.mobile-fullscreen-interaction \.art-controls,\n\.art-video-player\.mobile-fullscreen-interaction \.art-bottom,/);
+  assert.match(
+    css,
+    /\.art-video-player\.mobile-fullscreen-interaction \.art-controls,\n\.art-video-player\.mobile-fullscreen-interaction \.art-bottom,\n\.art-video-player\.mobile-fullscreen-interaction \.art-state\s*\{\s*display:\s*none\s*!important;\s*\}/
+  );
+  assert.match(css, /\.art-video-player\.art-mask-show \.art-state\s*\{\s*cursor:\s*pointer;\s*\}/);
   assert.match(css, /\.art-video-player\.mobile-fullscreen-interaction \.art-settings \{/);
   // A phone held sideways keeps the whole player, controls included, on screen.
   assert.match(css, /@media \(orientation: landscape\) and \(max-height: 520px\) \{[\s\S]*?max-width: calc\(\(100dvh - 104px\) \* 16 \/ 9\)/);

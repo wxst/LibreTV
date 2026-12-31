@@ -69,8 +69,8 @@ test('douban recommend items map to cards', async () => {
   assert.equal(page.total, 500);
   assert.equal(page.received, 3);
   assert.deepEqual(plain(page.subjects), [
-    { id: '36', title: '狂乱：安魂曲', rate: '9.3', cover: 'https://img9.doubanio.com/a.jpg', url: 'https://movie.douban.com/subject/36/', year: '2026', meta: '2026 · 美国' },
-    { id: '37', title: '新剧', rate: '', cover: 'https://img3.doubanio.com/b.jpg', url: 'https://movie.douban.com/subject/37/', year: '2026', meta: '2026 · 中国大陆' }
+    { id: '36', title: '狂乱：安魂曲', type: 'movie', rate: '9.3', cover: 'https://img9.doubanio.com/a.jpg', url: 'https://movie.douban.com/subject/36/', year: '2026', meta: '2026 · 美国' },
+    { id: '37', title: '新剧', type: 'tv', rate: '', cover: 'https://img3.doubanio.com/b.jpg', url: 'https://movie.douban.com/subject/37/', year: '2026', meta: '2026 · 中国大陆' }
   ]);
   assert.equal(filter.describe('movie', { genre: '', region: '欧美', year: '2026', sort: 'S' }), '欧美 · 2026 · 高分优先');
 
@@ -134,8 +134,10 @@ test('search results filter and sort without losing their original index', async
   assert.equal(options.hasRatings, true);
 
   const app = await read('js/app.js');
-  // Cards keep pointing at currentSearchGroups by their original index.
-  assert.match(app, /entries\.map\(\(\{ group, index: resultIndex, rating \}\)/);
+  // Cards keep pointing at currentSearchGroups by their stable data-group-key.
+  assert.match(app, /data-group-key/);
+  assert.match(app, /currentSearchGroupsByKey/);
+  assert.match(app, /quickPlaySearchResult\(card\.dataset\?\.groupKey/);
   const html = await read('index.html');
   assert.ok(html.indexOf('js/search-filter.js') < html.indexOf('js/app.js'));
   assert.match(html, /id="searchFilterBar"/);

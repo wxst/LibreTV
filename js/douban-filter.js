@@ -149,6 +149,7 @@
                 return {
                     id: String(item.id),
                     title: String(item.title),
+                    type: item.type,
                     rate: rating > 0 ? rating.toFixed(1) : '',
                     cover: item.pic?.normal || item.pic?.large || '',
                     url: `https://movie.douban.com/subject/${encodeURIComponent(item.id)}/`,

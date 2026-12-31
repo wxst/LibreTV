@@ -558,8 +558,9 @@ test('v1.8.2 CF proxy enforces 2 MiB text cap (413), KV no-store/private skip, 2
     }
     assert.equal(fetchCalls, 0);
 
-    // 6c) Bounded text reader returns 413 for > 2 MiB chunked text stream
+    // 6c) Bounded text reader returns 413 for > 2 MiB chunked M3U8 text stream
     const encoder = new TextEncoder();
+    const firstChunk = encoder.encode('#EXTM3U\n' + 'x'.repeat(256 * 1024));
     const chunk = encoder.encode('x'.repeat(256 * 1024));
     let cancelled = false;
     globalThis.fetch = async () => {
@@ -571,14 +572,14 @@ test('v1.8.2 CF proxy enforces 2 MiB text cap (413), KV no-store/private skip, 2
             return;
           }
           sent++;
-          controller.enqueue(chunk);
+          controller.enqueue(sent === 1 ? firstChunk : chunk);
         },
         cancel() { cancelled = true; }
       });
-      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/plain' } });
+      return new Response(body, { status: 200, headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
     };
     const res413 = await onRequest({
-      request: new Request('https://tv.example/proxy/https%3A%2F%2Fcdn.example%2Fhuge.txt', {
+      request: new Request('https://tv.example/proxy/https%3A%2F%2Fcdn.example%2Fhuge.m3u8', {
         headers: { Cookie: cookieHeader }
       }),
       env: envBase

@@ -34,6 +34,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -50,8 +51,13 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * LibreTV 安卓外壳：全屏 WebView 打开用户自己部署的 LibreTV 网站，并补上浏览器做不到的事：
@@ -61,15 +67,25 @@ public class MainActivity extends Activity {
     private static final String PREFS = "libretv";
     private static final String KEY_SITE = "site_url";
     private static final int FILE_CHOOSER_REQUEST = 41;
+    private static final long BACK_EVAL_TIMEOUT_MS = 1000L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService discoverExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-discover"));
+    private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-control"));
+    private final ExecutorService stopExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-stop"));
+    private final Object discoverLock = new Object();
+    private final AtomicInteger discoverGeneration = new AtomicInteger();
+    private Future<?> activeDiscover;
+    private final AtomicLong controlOrder = new AtomicLong();
+    private final ConcurrentHashMap<String, Long> latestDeviceOrder = new ConcurrentHashMap<>();
     private final DlnaClient dlna = new DlnaClient();
 
     private FrameLayout root;
     private WebView webView;
     private AlertDialog errorDialog;
     private boolean pendingBack;
+    private int backRequestSeq;
+    private Runnable pendingBackTimeout;
     private View fullscreenView;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private ValueCallback<Uri[]> fileCallback;
@@ -106,7 +122,7 @@ public class MainActivity extends Activity {
 
     private void showSetup(String error) {
         dismissErrorDialog();
-        pendingBack = false;
+        clearPendingBack();
         exitFullscreen();
         currentUrl = null;
         if (webView != null) {
@@ -345,7 +361,7 @@ public class MainActivity extends Activity {
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     private void openSite() {
         dismissErrorDialog();
-        pendingBack = false;
+        clearPendingBack();
         root.removeAllViews();
         webView = new WebView(this);
         webView.setBackgroundColor(Color.parseColor("#07070d"));
@@ -427,6 +443,7 @@ public class MainActivity extends Activity {
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             if (view == webView) {
                 currentUrl = url;
+                clearPendingBack();
                 dismissErrorDialog();
             }
         }
@@ -457,26 +474,43 @@ public class MainActivity extends Activity {
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
             if (view != webView || request == null || !request.isForMainFrame() || isFinishing() || isDestroyed()) return;
-            dismissErrorDialog();
             Uri failedUri = request.getUrl();
             String failedUrl = failedUri != null ? failedUri.toString() : siteUrl;
             CharSequence description = error != null && error.getDescription() != null ? error.getDescription() : "";
-            errorDialog = new AlertDialog.Builder(MainActivity.this)
-                    .setTitle(R.string.error_open_site_title)
-                    .setMessage(getString(R.string.error_open_site_message, failedUrl, description))
-                    .setPositiveButton(R.string.action_retry, (d, w) -> {
-                        if (isWebViewActive() && view == webView) view.reload();
-                    })
-                    .setNegativeButton(R.string.action_change_site, (d, w) -> {
-                        if (!isFinishing() && !isDestroyed()) showSetup(null);
-                    })
-                    .setCancelable(false)
-                    .create();
-            errorDialog.setOnDismissListener(d -> {
-                if (errorDialog == d) errorDialog = null;
-            });
-            errorDialog.show();
+            showSiteErrorDialog(view, failedUrl, description);
         }
+
+        @Override
+        public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
+            if (view != webView || request == null || !request.isForMainFrame() || errorResponse == null
+                    || isFinishing() || isDestroyed()) return;
+            int statusCode = errorResponse.getStatusCode();
+            if (statusCode < 400) return;
+            Uri failedUri = request.getUrl();
+            String failedUrl = failedUri != null ? failedUri.toString() : siteUrl;
+            String reason = errorResponse.getReasonPhrase();
+            String detail = "HTTP " + statusCode + (reason != null && !reason.trim().isEmpty() ? " " + reason.trim() : "");
+            showSiteErrorDialog(view, failedUrl, detail);
+        }
+    }
+
+    private void showSiteErrorDialog(WebView view, String failedUrl, CharSequence description) {
+        dismissErrorDialog();
+        errorDialog = new AlertDialog.Builder(MainActivity.this)
+                .setTitle(R.string.error_open_site_title)
+                .setMessage(getString(R.string.error_open_site_message, failedUrl, description))
+                .setPositiveButton(R.string.action_retry, (d, w) -> {
+                    if (isWebViewActive() && view == webView) view.reload();
+                })
+                .setNegativeButton(R.string.action_change_site, (d, w) -> {
+                    if (!isFinishing() && !isDestroyed()) showSetup(null);
+                })
+                .setCancelable(false)
+                .create();
+        errorDialog.setOnDismissListener(d -> {
+            if (errorDialog == d) errorDialog = null;
+        });
+        errorDialog.show();
     }
 
     private final class Chrome extends WebChromeClient {
@@ -571,6 +605,15 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
     }
 
+    private void clearPendingBack() {
+        backRequestSeq++;
+        pendingBack = false;
+        if (pendingBackTimeout != null) {
+            main.removeCallbacks(pendingBackTimeout);
+            pendingBackTimeout = null;
+        }
+    }
+
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
@@ -582,15 +625,26 @@ public class MainActivity extends Activity {
             if (isWebViewActive()) {
                 if (pendingBack) return true;
                 pendingBack = true;
+                final int seq = ++backRequestSeq;
                 final WebView target = webView;
+                final Runnable timeout = () -> {
+                    if (seq != backRequestSeq) return;
+                    clearPendingBack();
+                };
+                pendingBackTimeout = timeout;
+                main.postDelayed(timeout, BACK_EVAL_TIMEOUT_MS);
                 // 先让网页处理（关闭选集、设置面板，退出网页全屏），网页没处理再后退或退出 App
-                target.evaluateJavascript("(function(){try{return window.LibreTVBack&&window.LibreTVBack()===true}catch(e){return false}})()", handled -> {
-                    if (target != webView) return;
-                    pendingBack = false;
-                    if ("true".equals(handled) || isFinishing() || isDestroyed()) return;
-                    if (isWebViewActive() && target.canGoBack()) target.goBack();
-                    else finish();
-                });
+                try {
+                    target.evaluateJavascript("(function(){try{return window.LibreTVBack&&window.LibreTVBack()===true}catch(e){return false}})()", handled -> {
+                        if (seq != backRequestSeq) return;
+                        clearPendingBack();
+                        if (target != webView || "true".equals(handled) || isFinishing() || isDestroyed()) return;
+                        if (isWebViewActive() && target.canGoBack()) target.goBack();
+                        else finish();
+                    });
+                } catch (Throwable ignored) {
+                    if (seq == backRequestSeq) clearPendingBack();
+                }
                 return true;
             }
         }
@@ -612,6 +666,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        clearPendingBack();
         if (webView != null) webView.onPause();
         flushCookies();
         super.onPause();
@@ -621,7 +676,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         flushCookies();
         dismissErrorDialog();
-        pendingBack = false;
+        clearPendingBack();
         if (fileCallback != null) {
             fileCallback.onReceiveValue(null);
             fileCallback = null;
@@ -629,8 +684,17 @@ public class MainActivity extends Activity {
         exitFullscreen();
         currentUrl = null;
         main.removeCallbacksAndMessages(null);
+        discoverGeneration.incrementAndGet();
+        synchronized (discoverLock) {
+            if (activeDiscover != null) {
+                activeDiscover.cancel(true);
+                activeDiscover = null;
+            }
+        }
         dlna.close();
-        worker.shutdownNow();
+        discoverExecutor.shutdownNow();
+        controlExecutor.shutdownNow();
+        stopExecutor.shutdownNow();
         if (webView != null) {
             if (root != null) root.removeView(webView);
             webView.destroy();
@@ -692,69 +756,119 @@ public class MainActivity extends Activity {
                 callPage("onDevices", result);
                 return;
             }
-            worker.execute(() -> {
-                JSONObject result = new JSONObject();
-                WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-                WifiManager.MulticastLock lock = wifi == null ? null : wifi.createMulticastLock("libretv-dlna");
-                try {
-                    if (lock != null) {
-                        lock.setReferenceCounted(false);
-                        lock.acquire();
-                    }
-                    List<DlnaClient.Device> devices = dlna.search(4000);
-                    JSONArray list = new JSONArray();
-                    for (DlnaClient.Device device : devices) {
-                        list.put(new JSONObject().put("id", device.id).put("name", device.name).put("model", device.model));
-                    }
-                    result.put("devices", list);
-                } catch (Exception e) {
-                    try {
-                        result.put("devices", new JSONArray()).put("error", getString(R.string.error_dlna_discover_failed, e.getMessage()));
-                    } catch (Exception ignored) {
-                    }
-                } finally {
-                    if (lock != null && lock.isHeld()) lock.release();
+            int generation = discoverGeneration.incrementAndGet();
+            synchronized (discoverLock) {
+                if (activeDiscover != null) {
+                    activeDiscover.cancel(true);
+                    activeDiscover = null;
                 }
-                callPage("onDevices", result);
-            });
+                try {
+                    activeDiscover = discoverExecutor.submit(() -> {
+                        if (generation != discoverGeneration.get() || Thread.currentThread().isInterrupted()) return;
+                        JSONObject result = new JSONObject();
+                        WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                        WifiManager.MulticastLock lock = wifi == null ? null : wifi.createMulticastLock("libretv-dlna");
+                        try {
+                            if (lock != null) {
+                                lock.setReferenceCounted(false);
+                                lock.acquire();
+                            }
+                            List<DlnaClient.Device> devices = dlna.search(4000,
+                                    () -> generation != discoverGeneration.get() || Thread.currentThread().isInterrupted());
+                            if (generation != discoverGeneration.get() || Thread.currentThread().isInterrupted()) return;
+                            JSONArray list = new JSONArray();
+                            for (DlnaClient.Device device : devices) {
+                                list.put(new JSONObject().put("id", device.id).put("name", device.name).put("model", device.model));
+                            }
+                            result.put("devices", list);
+                        } catch (Exception e) {
+                            if (generation != discoverGeneration.get() || Thread.currentThread().isInterrupted()) return;
+                            try {
+                                result.put("devices", new JSONArray()).put("error", getString(R.string.error_dlna_discover_failed, e.getMessage()));
+                            } catch (Exception ignored) {
+                            }
+                        } finally {
+                            if (lock != null && lock.isHeld()) lock.release();
+                        }
+                        if (generation == discoverGeneration.get() && !Thread.currentThread().isInterrupted()) {
+                            callPage("onDevices", result);
+                        }
+                    });
+                } catch (RejectedExecutionException ignored) {
+                }
+            }
         }
 
-        /** 投屏；action 为 play / pause / resume / stop / seek，结果回调 LibreTVCast.onResult({ action, ok, error }) */
+        /** 投屏（兼容旧版 5 参数签名）；结果回调 LibreTVCast.onResult({ action, deviceId, ok, error }) */
         @JavascriptInterface
         public void control(String deviceId, String action, String url, String title, double seconds) {
+            dispatchControl(deviceId, action, url, title, seconds, null);
+        }
+
+        /** 投屏（带请求序号）；结果回调 LibreTVCast.onResult({ action, deviceId, seq, ok, error }) */
+        @JavascriptInterface
+        public void control(String deviceId, String action, String url, String title, double seconds, int seq) {
+            dispatchControl(deviceId, action, url, title, seconds, seq);
+        }
+
+        private JSONObject baseResult(String deviceId, String action, Integer seq) {
+            JSONObject result = new JSONObject();
+            try {
+                result.put("action", action == null ? "" : action);
+                result.put("deviceId", deviceId == null ? "" : deviceId);
+                if (seq != null) result.put("seq", seq.intValue());
+            } catch (Exception ignored) {
+            }
+            return result;
+        }
+
+        private void dispatchControl(String deviceId, String action, String url, String title, double seconds, Integer seq) {
             if (!isBridgeOriginAllowed()) return;
             if (BuildConfig.IS_TV) {
-                JSONObject result = new JSONObject();
+                JSONObject result = baseResult(deviceId, action, seq);
                 try {
-                    result.put("action", action).put("ok", false).put("error", getString(R.string.error_tv_dlna_unsupported));
+                    result.put("ok", false).put("error", getString(R.string.error_tv_dlna_unsupported));
                 } catch (Exception ignored) {
                 }
                 callPage("onResult", result);
                 return;
             }
-            worker.execute(() -> {
-                JSONObject result = new JSONObject();
-                try {
-                    result.put("action", action);
-                    DlnaClient.Device device = dlna.find(deviceId);
-                    if (device == null) throw new IllegalStateException(getString(R.string.error_dlna_device_not_found));
-                    switch (action) {
-                        case "play": dlna.play(device, url, title, seconds); break;
-                        case "pause": dlna.pause(device); break;
-                        case "resume": dlna.resume(device); break;
-                        case "stop": dlna.stop(device); break;
-                        case "seek": dlna.seek(device, seconds); break;
-                        default: throw new IllegalArgumentException(getString(R.string.error_dlna_unknown_action, action));
-                    }
-                    result.put("ok", true);
-                } catch (Exception e) {
+            String safeDeviceId = deviceId == null ? "" : deviceId;
+            String safeAction = action == null ? "" : action;
+            long order = controlOrder.incrementAndGet();
+            latestDeviceOrder.put(safeDeviceId, order);
+            ExecutorService executor = "stop".equals(safeAction) ? stopExecutor : controlExecutor;
+            try {
+                executor.execute(() -> {
+                    JSONObject result = baseResult(safeDeviceId, safeAction, seq);
                     try {
-                        result.put("ok", false).put("error", e.getMessage() == null ? e.toString() : e.getMessage());
-                    } catch (Exception ignored) {
+                        Long latest = latestDeviceOrder.get(safeDeviceId);
+                        if (latest != null && order < latest) {
+                            result.put("ok", false).put("error", "cancelled");
+                            callPage("onResult", result);
+                            return;
+                        }
+                        DlnaClient.Device device = dlna.find(safeDeviceId);
+                        if (device == null) throw new IllegalStateException(getString(R.string.error_dlna_device_not_found));
+                        switch (safeAction) {
+                            case "play": dlna.play(device, url, title, seconds); break;
+                            case "pause": dlna.pause(device); break;
+                            case "resume": dlna.resume(device); break;
+                            case "stop": dlna.stop(device); break;
+                            case "seek": dlna.seek(device, seconds); break;
+                            default: throw new IllegalArgumentException(getString(R.string.error_dlna_unknown_action, safeAction));
+                        }
+                        result.put("ok", true);
+                    } catch (Exception e) {
+                        try {
+                            result.put("ok", false).put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                        } catch (Exception ignored) {
+                        }
                     }
-                }
-                callPage("onResult", result);
-            });
+                    callPage("onResult", result);
+                });
+            } catch (RejectedExecutionException ignored) {
+            }
         }
     }
 }

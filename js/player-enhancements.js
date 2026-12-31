@@ -5,6 +5,25 @@
     const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
     const NEXT_CARD_MAX_SECONDS = 10;
     const NEXT_CARD_MIN_DURATION = 30;
+    const PLAYER_INTERACTIVE_EXCLUDED_SELECTOR = [
+        '#modal',
+        '.player-fullscreen-modal',
+        '.mobile-fullscreen-header',
+        '.mobile-fullscreen-footer',
+        '.player-interrupted-notice',
+        '.player-episode-drawer',
+        '.player-next-card',
+        '.player-shortcut-help',
+        '.player-stats-panel',
+        '.danmaku-panel',
+        '.player-top-actions',
+        '.art-state',
+        '.art-controls',
+        '.art-setting',
+        '.art-settings',
+        '.art-info',
+        '[data-video-interactive="true"]'
+    ].join(', ');
 
     function getBaseOrigin() {
         return (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
@@ -713,6 +732,7 @@
 
     window.PlayerEnhancements = {
         PLAYBACK_RATES,
+        PLAYER_INTERACTIVE_EXCLUDED_SELECTOR,
         isM3u8Url,
         parseProxyUrl,
         episodeLabel,

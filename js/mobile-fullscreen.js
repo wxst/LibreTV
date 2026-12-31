@@ -109,8 +109,16 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
         return { x: touch.clientX - rect.left, y: touch.clientY - rect.top, width: rect.width, height: rect.height };
     }
 
+    function isExcludedTouchTarget(target) {
+        if (!target?.closest) return false;
+        const shared = window.PlayerEnhancements?.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR;
+        if (shared && target.closest(shared)) return true;
+        if (target.closest('#modal, .player-fullscreen-modal, .mobile-fullscreen-header, .mobile-fullscreen-footer, .player-interrupted-notice, [data-video-interactive="true"]')) return true;
+        return Boolean(target.closest('button, input, .art-controls, .art-setting, .art-settings, .player-top-actions, .player-episode-drawer, .player-next-card, .player-shortcut-help, .player-stats-panel, .danmaku-panel'));
+    }
+
     function onStart(event) {
-        if (!active || event.touches.length !== 1 || event.target.closest('button, input, .art-controls, .art-setting, .art-settings, .player-top-actions, .player-episode-drawer, .player-next-card, .player-shortcut-help, .player-stats-panel, .danmaku-panel')) return;
+        if (!active || event.touches.length !== 1 || isExcludedTouchTarget(event.target)) return;
         const point = localPoint(event.touches[0]);
         const left = point.x < point.width / 2;
         gesture = {

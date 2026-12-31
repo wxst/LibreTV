@@ -1322,17 +1322,18 @@ test('release metadata is bumped for this update', async () => {
 
   const changelog = await readProjectFile('CHANGELOG.md');
 
-  assert.equal(packageJson.version, '1.9.6');
+  assert.equal(packageJson.version, '1.9.7');
   assert.equal(packageJson.engines?.node, '>=20');
-  assert.equal(lockJson.version, '1.9.6');
-  assert.equal(lockJson.packages[''].version, '1.9.6');
-  assert.match(config, /version:\s*'1\.9\.6'/);
-  assert.match(serviceWorker, /const APP_VERSION = '202612311230'/);
-  assert.equal(versionTxt, '202612311230');
+  assert.equal(lockJson.version, '1.9.7');
+  assert.equal(lockJson.packages[''].version, '1.9.7');
+  assert.match(config, /version:\s*'1\.9\.7'/);
+  assert.match(serviceWorker, /const APP_VERSION = '202612311700'/);
+  assert.equal(versionTxt, '202612311700');
   assert.match(serviceWorker, /'\/js\/player-recommendations\.js'/);
   assert.match(serviceWorker, /'\/js\/mobile-fullscreen\.js'/);
   assert.match(serviceWorker, /'\/css\/theme\.css'/);
   assert.match(serviceWorker, /'\/js\/source-speed\.js'/);
+  assert.match(changelog, /## 1\.9\.7 - 2026-12-31[\s\S]*?switchEpisodeSource/);
   assert.match(changelog, /## 1\.9\.6 - 2026-12-31[\s\S]*?\.art-state/);
   assert.match(changelog, /## 1\.9\.5 - 2026-12-30[\s\S]*?node-api-adapter\.mjs/);
   assert.match(changelog, /## 1\.9\.4 - 2026-12-30[\s\S]*?hls-rewrite\.mjs/);

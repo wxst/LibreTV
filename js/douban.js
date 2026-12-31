@@ -291,12 +291,17 @@ function isDoubanDefaultPoster(url) {
     return /doubanio\.com\/f\/|\/pics\/subject\/|_default/.test(String(url || ''));
 }
 
+function resolveDoubanItemKind(item) {
+    if (item?.type === 'tv' || item?.type === 'movie') return item.type;
+    return doubanMovieTvCurrentSwitch === 'tv' ? 'tv' : 'movie';
+}
+
 function checkDoubanCardAvailability(card, item, container) {
     if (!window.SourceAvailability) return;
     const request = {
         title: item.title,
         year: item.year || '',
-        kind: doubanMovieTvCurrentSwitch,
+        kind: resolveDoubanItemKind(item),
         isWanted: () => card.isConnected
     };
     window.SourceAvailability.check(request).then(available => {
@@ -342,7 +347,9 @@ function hasRealDoubanCards(container) {
 function initDouban() {
     // 密码验证通过后会再次调用：只刷新显示状态，避免重复绑定事件和重复加载封面
     if (doubanInitialized) {
-        updateDoubanVisibility();
+        if (!hasActiveSearchEntryForDouban()) {
+            updateDoubanVisibility();
+        }
         return;
     }
     doubanInitialized = true;
@@ -368,14 +375,14 @@ function initDouban() {
             updateDoubanVisibility();
         });
         
-        // 等待密码状态检查完成后再做首次数据拉取，避免未登录触发 401 错误卡片
+        // 等待密码状态检查完成后再做首次数据拉取，避免未登录触发 401 错误卡片或搜索入口闪烁
         if (typeof window.waitForPasswordReady === 'function') {
             window.waitForPasswordReady().then(() => {
-                if (!isDoubanAuthBlocked()) {
+                if (!isDoubanAuthBlocked() && !hasActiveSearchEntryForDouban()) {
                     updateDoubanVisibility();
                 }
             });
-        } else {
+        } else if (!hasActiveSearchEntryForDouban()) {
             updateDoubanVisibility();
         }
 
@@ -804,10 +811,10 @@ function renderDoubanCards(data, container, options = {}) {
             
             card.querySelectorAll('[data-quick-entry]').forEach(entry => entry.addEventListener('click', event => {
                 if (event.target.closest('a')) return;
-                QuickPlay.open({ title: item.title, year: item.year || '', kind: doubanMovieTvCurrentSwitch === 'tv' ? 'tv' : 'movie' });
+                QuickPlay.open({ title: item.title, year: item.year || '', kind: resolveDoubanItemKind(item) });
             }));
             card.querySelector('[data-watch-later]')?.addEventListener('click', () => {
-                LibreExperience.addWatchLater({title:item.title,year:item.year || '',kind:doubanMovieTvCurrentSwitch === 'tv' ? 'tv' : 'movie'});
+                LibreExperience.addWatchLater({title:item.title,year:item.year || '',kind:resolveDoubanItemKind(item)});
                 showToast('已加入稍后看', 'success');
             });
             card.dataset.doubanCard = 'true';
@@ -842,12 +849,27 @@ function resetToHome() {
 
 // 加载豆瓣首页内容
 document.addEventListener('DOMContentLoaded', initDouban);
+function hasActiveSearchEntryForDouban() {
+    if (typeof window.hasActiveSearchQuery === 'function') {
+        return window.hasActiveSearchQuery();
+    }
+    const isSearching = document.getElementById('resultsArea') &&
+        !document.getElementById('resultsArea').classList.contains('hidden');
+    if (isSearching) return true;
+    try {
+        const loc = window.location;
+        const pathname = String(loc?.pathname || '');
+        if (pathname.startsWith('/s=') && decodeURIComponent(pathname.slice(3)).trim()) return true;
+        const params = new URLSearchParams(String(loc?.search || ''));
+        if (String(params.get('s') || '').trim()) return true;
+    } catch { /* ignore invalid URL */ }
+    return Boolean(String(document.getElementById('searchInput')?.value || '').trim());
+}
+
 document.addEventListener('passwordVerified', function() {
     const resultsContainer = document.getElementById('douban-results');
     const isEnabled = localStorage.getItem('doubanEnabled') === 'true';
-    const isSearching = document.getElementById('resultsArea') &&
-        !document.getElementById('resultsArea').classList.contains('hidden');
-    if (isEnabled && !isSearching && resultsContainer && !hasRealDoubanCards(resultsContainer)) {
+    if (isEnabled && !hasActiveSearchEntryForDouban() && resultsContainer && !hasRealDoubanCards(resultsContainer)) {
         resultsContainer.innerHTML = '';
         updateDoubanVisibility();
     }

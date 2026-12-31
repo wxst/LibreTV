@@ -266,8 +266,8 @@ export function parseMasterVariants(content, baseUrl) {
     if (!url) continue;
     variants.push({
       url,
-      height: Number(/[:,]RESOLUTION=\d+x(\d+)/i.exec(line)?.[1]) || null,
-      bandwidth: Number(/[:,]BANDWIDTH=(\d+)/i.exec(line)?.[1]) || 0
+      height: Number(/[:,]\s*RESOLUTION=\d+x(\d+)/i.exec(line)?.[1]) || null,
+      bandwidth: Number(/[:,]\s*BANDWIDTH=(\d+)/i.exec(line)?.[1]) || 0
     });
   }
 
