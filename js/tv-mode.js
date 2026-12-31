@@ -20,7 +20,7 @@
     const active = detectTv(ua, location.search, stored);
     if (active) document.documentElement.classList.add('tv-mode');
 
-    const CLICKABLE = '[onclick], .card-hover, [role="button"], .art-setting-item, .douban-card, .history-item, .search-card';
+    const CLICKABLE = '[onclick], .card-hover, [role="button"], .art-setting-item, .douban-card, [data-douban-card], .history-item, .search-card';
     const FOCUSABLE = 'a[href], button:not([disabled]), input:not([type="hidden"]):not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])';
 
     const player = () => (typeof art !== 'undefined' && art) ? art : null;
@@ -232,7 +232,14 @@
         const p = player();
         if (p?.setting?.show) { p.setting.show = false; return true; }
         const danmakuPanel = document.querySelector('.danmaku-panel:not([hidden])');
-        if (danmakuPanel) { danmakuPanel.hidden = true; return true; }
+        if (danmakuPanel) {
+            if (typeof window.closeDanmakuPanel === 'function') {
+                window.closeDanmakuPanel();
+            } else {
+                danmakuPanel.hidden = true;
+            }
+            return true;
+        }
         if (typeof episodeDrawer !== 'undefined' && episodeDrawer?.isOpen) { episodeDrawer.close(); return true; }
         const cast = document.querySelector('.cast-panel-backdrop:not([hidden])');
         if (cast) { cast.hidden = true; return true; }
@@ -250,9 +257,19 @@
             }
             return true;
         }
-        for (const id of ['importUrlModal', 'showImportBoxModal', 'tagManageModal']) {
+        for (const [id, closeSelector] of [
+            ['importUrlModal', '#closeUrlModal'],
+            ['showImportBoxModal', '#closeBoxModal'],
+            ['tagManageModal', '#closeTagModal']
+        ]) {
             const overlay = document.getElementById(id);
-            if (overlay && visible(overlay)) { overlay.remove(); return true; }
+            if (overlay && visible(overlay)) {
+                overlay._cancelImport?.();
+                const closeBtn = overlay.querySelector?.(closeSelector);
+                if (closeBtn && typeof closeBtn.click === 'function') closeBtn.click();
+                else overlay.remove();
+                return true;
+            }
         }
         const firstRunGuide = document.querySelector('.first-run-guide');
         if (firstRunGuide && visible(firstRunGuide)) {

@@ -573,7 +573,7 @@ function renderWatchLater() {
 }
 window.renderWatchLater = renderWatchLater;
 document.addEventListener('DOMContentLoaded', renderWatchLater);
-window.addEventListener('storage', event => { if (event.key === 'watchLaterV1') renderWatchLater(); });
+window.addEventListener('storage', event => { if (event.key === null || event.key === 'watchLaterV1') renderWatchLater(); });
 
 function renderContinueWatching(records = getViewingHistory()) {
     const section = document.getElementById('continueWatching');
@@ -609,7 +609,7 @@ function renderContinueWatching(records = getViewingHistory()) {
 }
 window.renderContinueWatching = renderContinueWatching;
 document.addEventListener('DOMContentLoaded', () => renderContinueWatching());
-window.addEventListener('storage', event => { if (event.key === 'viewingHistory') renderContinueWatching(); });
+window.addEventListener('storage', event => { if (event.key === null || event.key === 'viewingHistory') renderContinueWatching(); });
 
 // 加载观看历史并渲染
 function loadViewingHistory() {
@@ -1130,11 +1130,11 @@ function clearLocalStorage() {
         <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
             <button id="closeBoxModal" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl">&times;</button>
 
-            <h3 class="text-xl font-bold text-red-500 mb-4">警告</h3>
+            <h3 class="text-xl font-bold text-red-500 mb-4">清除全部本地数据</h3>
 
             <div class="mb-0">
-                <div class="text-sm font-medium text-gray-300">确定要清除页面缓存吗？</div>
-                <div class="text-sm font-medium text-gray-300 mb-4">此功能会删除你的观看记录、自定义 API 接口和 Cookie，<span class="text-red-500 font-bold">此操作不可恢复！</span></div>
+                <div class="text-sm font-medium text-gray-300 mb-2">确定要清除本站全部本地数据吗？</div>
+                <div class="text-sm font-medium text-gray-300 mb-4">此操作会清空自定义源、观看历史、稍后看、标签与本地设置（含设置密码），并退出当前登录状态；<span class="text-red-500 font-bold">此操作不可恢复！</span>如只需退出当前会话，请点击「退出登录」。</div>
                 <div class="flex justify-end space-x-2">
                     <button id="confirmBoxModal" class="ml-2 bg-gray-600 hover:bg-gray-700 text-white px-4 py-1 rounded">确定</button>
                     <button id="cancelBoxModal" class="ml-2 bg-pink-600 hover:bg-pink-700 text-white px-4 py-1 rounded">取消</button>
@@ -1186,7 +1186,7 @@ function clearLocalStorage() {
                 <h3 class="text-xl font-bold text-white mb-4">提示</h3>
 
                 <div class="mb-4">
-                    <div class="text-sm font-medium text-gray-300 mb-4">页面缓存和Cookie已清除，<span id="countdown">3</span> 秒后自动刷新本页面。</div>
+                    <div class="text-sm font-medium text-gray-300 mb-4">全部本地数据已清除，<span id="countdown">3</span> 秒后自动刷新本页面。</div>
                 </div>
             </div>`;
 
@@ -1221,6 +1221,84 @@ function clearLocalStorage() {
     });
 }
 
+let activeImportReloadTimer = null;
+
+// 导入完成后的 3 秒自动刷新倒计时弹窗（支持取消自动刷新）
+function showImportReloadCountdown(message, onReload = () => window.location.reload()) {
+    if (activeImportReloadTimer !== null) {
+        clearInterval(activeImportReloadTimer);
+        activeImportReloadTimer = null;
+    }
+
+    let modal = document.getElementById('messageBoxModal');
+    if (modal && modal.parentNode) {
+        modal.parentNode.removeChild(modal);
+    }
+
+    modal = document.createElement('div');
+    modal.id = 'messageBoxModal';
+    modal.className = 'fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-[70]';
+
+    const safeMessage = escapeHtmlAttr(String(message ?? '配置文件导入成功'));
+    modal.innerHTML = `
+        <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
+            <button id="closeBoxModal" type="button" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl" aria-label="取消自动刷新">&times;</button>
+
+            <h3 class="text-xl font-bold text-white mb-4">导入成功</h3>
+
+            <div class="mb-4">
+                <div class="text-sm font-medium text-gray-300 mb-4">${safeMessage}，<span id="countdown">3</span> 秒后自动刷新本页面。</div>
+                <div class="flex justify-end">
+                    <button id="cancelBoxModal" type="button" class="bg-[#444] hover:bg-[#555] text-white px-4 py-1.5 rounded text-sm">取消</button>
+                </div>
+            </div>
+        </div>`;
+
+    document.body.appendChild(modal);
+
+    let countdown = 3;
+    let cancelled = false;
+    const countdownElement = document.getElementById('countdown');
+
+    const countdownInterval = setInterval(() => {
+        if (cancelled) return;
+        countdown--;
+        if (countdown > 0) {
+            if (countdownElement) countdownElement.textContent = String(countdown);
+        } else {
+            clearInterval(countdownInterval);
+            if (activeImportReloadTimer === countdownInterval) {
+                activeImportReloadTimer = null;
+            }
+            if (modal.parentNode) modal.parentNode.removeChild(modal);
+            onReload();
+        }
+    }, 1000);
+    activeImportReloadTimer = countdownInterval;
+
+    const cancelReload = () => {
+        if (cancelled) return;
+        cancelled = true;
+        clearInterval(countdownInterval);
+        if (activeImportReloadTimer === countdownInterval) {
+            activeImportReloadTimer = null;
+        }
+        if (modal.parentNode) modal.parentNode.removeChild(modal);
+        showToast('已取消自动刷新，可稍后手动刷新页面使配置完全生效', 'info');
+    };
+
+    document.getElementById('closeBoxModal')?.addEventListener('click', cancelReload);
+    document.getElementById('cancelBoxModal')?.addEventListener('click', cancelReload);
+    modal.addEventListener('click', function (e) {
+        if (e.target === modal) {
+            cancelReload();
+        }
+    });
+
+    return { cancel: cancelReload };
+}
+window.showImportReloadCountdown = showImportReloadCountdown;
+
 // 显示配置文件导入页面
 function showImportBox(fun) {
     // 确保模态框在页面上只有一个实例
@@ -1236,7 +1314,7 @@ function showImportBox(fun) {
 
     modal.innerHTML = `
         <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
-            <button id="closeBoxModal" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl">&times;</button>
+            <button id="closeBoxModal" type="button" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl" aria-label="关闭导入弹窗">&times;</button>
 
             <div class="m-4">
                 <div id="dropZone" class="w-full py-9 bg-[#111] rounded-2xl border border-gray-300 gap-3 grid border-dashed">
@@ -1251,11 +1329,9 @@ function showImportBox(fun) {
                     <div class="grid gap-2">
                         <h4 class="text-center text-white text-sm font-medium leading-snug">将配置文件拖到此处，或手动选择文件</h4>
                     <div class="flex items-center justify-center gap-2">
-                        <label>
-                            <input type="file" id="ChooseFile" accept=".json,application/json" hidden />
-                            <div class="flex w-28 h-9 px-2 flex-col bg-pink-600 rounded-full shadow text-white text-xs font-semibold leading-4 items-center justify-center cursor-pointer focus:outline-none">选择文件</div>
-                        </label>
-                        <button onclick="importConfigFromUrl()" class="flex w-28 h-9 px-2 flex-col bg-blue-600 rounded-full shadow text-white text-xs font-semibold leading-4 items-center justify-center cursor-pointer focus:outline-none">从URL导入</button>
+                        <input type="file" id="ChooseFile" accept=".json,application/json" class="sr-only" tabindex="-1" aria-hidden="true" />
+                        <button type="button" id="chooseFileBtn" class="flex w-28 h-9 px-2 flex-col bg-pink-600 rounded-full shadow text-white text-xs font-semibold leading-4 items-center justify-center cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-300">选择文件</button>
+                        <button type="button" onclick="importConfigFromUrl()" class="flex w-28 h-9 px-2 flex-col bg-blue-600 rounded-full shadow text-white text-xs font-semibold leading-4 items-center justify-center cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-300">从URL导入</button>
                     </div>
                     </div>
                 </div>
@@ -1282,6 +1358,13 @@ function showImportBox(fun) {
     // 添加事件监听器 - 拖拽文件
     const dropZone = document.getElementById('dropZone');
     const fileInput = document.getElementById('ChooseFile');
+    const chooseFileBtn = document.getElementById('chooseFileBtn');
+
+    if (chooseFileBtn) {
+        chooseFileBtn.addEventListener('click', () => {
+            fileInput?.click();
+        });
+    }
 
     const handleFile = async (file) => {
         if (!file) return;

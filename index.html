@@ -157,7 +157,7 @@
                 <div class="flex flex-col mb-3 pb-3 border-b border-white/5 relative">
                     <div class="flex items-center justify-between">
                         <div>
-                            <label class="text-sm font-medium text-gray-200">黄色内容过滤</label>
+                            <label for="yellowFilterToggle" class="text-sm font-medium text-gray-200 cursor-pointer">黄色内容过滤</label>
                             <p class="text-xs text-gray-500 mt-1 filter-description">过滤"伦理片"等黄色内容</p>
                         </div>
                         <div class="relative inline-block w-12 align-middle select-none">
@@ -172,7 +172,7 @@
                 <!-- 广告过滤开关 -->
                 <div class="flex items-center justify-between mb-3 pb-3 border-b border-white/5">
                     <div>
-                        <label class="text-sm font-medium text-gray-200">分片广告过滤</label>
+                        <label for="adFilterToggle" class="text-sm font-medium text-gray-200 cursor-pointer">分片广告过滤</label>
                         <p class="text-xs text-gray-500 mt-1">关闭可减少旧版浏览器卡顿</p>
                     </div>
                     <div class="relative inline-block w-12 align-middle select-none">
@@ -185,7 +185,7 @@
                 <!-- 豆瓣热门开关 -->
                 <div class="flex items-center justify-between">
                     <div>
-                        <label class="text-sm font-medium text-gray-200">豆瓣热门推荐</label>
+                        <label for="doubanToggle" class="text-sm font-medium text-gray-200 cursor-pointer">豆瓣热门推荐</label>
                         <p class="text-xs text-gray-500 mt-1">首页显示豆瓣热门影视内容</p>
                     </div>
                     <div class="relative inline-block w-12 align-middle select-none">
@@ -229,7 +229,7 @@
                 <button onclick="showFirstRunGuide(true)" class="lt-btn lt-btn-block mb-2">首次使用指南</button>
                 <button onclick="window.location.href='diagnostics.html'" class="lt-btn lt-btn-block mb-2">诊断页（密码、代理、资源站详细检测）</button>
                 <button onclick="logoutPassword()" class="lt-btn lt-btn-block mb-2">退出登录</button>
-                <button onclick="clearLocalStorage()" class="lt-btn lt-btn-block lt-btn-danger">清除Cookie</button>
+                <button onclick="clearLocalStorage()" class="lt-btn lt-btn-block lt-btn-danger">清除全部本地数据</button>
             </div>
         </div>
     </div>

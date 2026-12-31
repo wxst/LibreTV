@@ -237,23 +237,14 @@ function addVersionInfoToFooter() {
         // 添加当前版本信息
         versionElement.innerHTML = `版本: ${formatVersionLabel(result.currentFormatted)}`;
         
-        // 如果有更新，添加更新提示
+        // 如果有更新，添加更新提示（语义化原生链接，支持键盘与 TV 遥控器激活）
         if (result.hasUpdate === true) {
-            versionElement.innerHTML += ` <span class="inline-flex items-center bg-red-600 text-white text-xs px-2 py-0.5 rounded-md ml-1 cursor-pointer animate-pulse font-medium">
-                <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            versionElement.innerHTML += ` <a href="https://github.com/wxst/LibreTV/releases" target="_blank" rel="noopener noreferrer" class="inline-flex items-center bg-red-600 text-white text-xs px-2 py-0.5 rounded-md ml-1 cursor-pointer animate-pulse font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-300">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
                 </svg>
                 发现新版
-            </span>`;
-            
-            setTimeout(() => {
-                const updateBtn = versionElement.querySelector('span');
-                if (updateBtn) {
-                    updateBtn.addEventListener('click', () => {
-                        window.open('https://github.com/wxst/LibreTV/releases', '_blank', 'noopener,noreferrer');
-                    });
-                }
-            }, 100);
+            </a>`;
         } else if (result.hasUpdate === false) {
             // 如果没有更新，显示当前版本为最新版本
             versionElement.innerHTML = `版本: ${formatVersionLabel(result.currentFormatted)} <span class="text-green-500">(最新版本)</span>`;

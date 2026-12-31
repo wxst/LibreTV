@@ -1129,6 +1129,34 @@ html body #doubanToggle:checked + .toggle-bg {
 
 html body #doubanToggle:checked ~ .toggle-dot { transform: translateX(1.5rem); }
 
+html body #yellowFilterToggle:hover + .toggle-bg,
+html body #adFilterToggle:hover + .toggle-bg,
+html body #doubanToggle:hover + .toggle-bg {
+    box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.32);
+}
+
+html body #yellowFilterToggle:focus + .toggle-bg,
+html body #yellowFilterToggle:focus-visible + .toggle-bg,
+html body #adFilterToggle:focus + .toggle-bg,
+html body #adFilterToggle:focus-visible + .toggle-bg,
+html body #doubanToggle:focus + .toggle-bg,
+html body #doubanToggle:focus-visible + .toggle-bg {
+    outline: 2px solid rgba(139, 92, 246, 0.9);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.32);
+}
+
+html.tv-mode #yellowFilterToggle:focus + .toggle-bg,
+html.tv-mode #yellowFilterToggle:focus-visible + .toggle-bg,
+html.tv-mode #adFilterToggle:focus + .toggle-bg,
+html.tv-mode #adFilterToggle:focus-visible + .toggle-bg,
+html.tv-mode #doubanToggle:focus + .toggle-bg,
+html.tv-mode #doubanToggle:focus-visible + .toggle-bg {
+    outline: 3px solid #a78bfa !important;
+    outline-offset: 3px;
+    box-shadow: 0 0 0 7px rgba(139, 92, 246, 0.35) !important;
+}
+
 /* 复选框 */
 html body .form-checkbox {
     width: 15px;
@@ -1829,6 +1857,7 @@ html.tv-mode :focus {
 }
 html.tv-mode .card-hover:focus,
 html.tv-mode .douban-card:focus,
+html.tv-mode [data-douban-card]:focus,
 html.tv-mode .player-episode-drawer button:focus {
     transform: scale(1.05);
     transition: transform 0.15s ease;
