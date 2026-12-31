@@ -44,14 +44,66 @@ if [ -d "$APP/releases" ]; then
   ls -1dt "$APP/releases"/* 2>/dev/null | tail -n +4 | xargs -r rm -rf
 fi
 
-# 没传的设置沿用原来的；API_KEY 只在第一次生成
-old() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" | head -1 || true; }
+# 没传的设置沿用原来的；API_KEY 只在第一次生成；保留其他自定义配置行、注释与空行
+old() {
+  local val
+  [ -f "$CONF" ] || return 0
+  val="$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=[[:space:]]*//p" "$CONF" | head -1 | tr -d '\r' || true)"
+  if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
+    val="${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$val"
+}
+
+merge_env_file() {
+  local conf_file="$1" out_file="$2" api_key="$3" host="$4" port="$5"
+  local saw_api_key=0 saw_host=0 saw_port=0 line key
+  {
+    if [ -f "$conf_file" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
+          key="${BASH_REMATCH[2]}"
+          case "$key" in
+            API_KEY)
+              if [ "$saw_api_key" -eq 0 ]; then
+                printf 'API_KEY=%s\n' "$api_key"
+                saw_api_key=1
+              fi
+              continue
+              ;;
+            HOST)
+              if [ "$saw_host" -eq 0 ]; then
+                printf 'HOST=%s\n' "$host"
+                saw_host=1
+              fi
+              continue
+              ;;
+            PORT)
+              if [ "$saw_port" -eq 0 ]; then
+                printf 'PORT=%s\n' "$port"
+                saw_port=1
+              fi
+              continue
+              ;;
+          esac
+        fi
+        printf '%s\n' "$line"
+      done < "$conf_file"
+    fi
+    [ "$saw_api_key" -eq 1 ] || printf 'API_KEY=%s\n' "$api_key"
+    [ "$saw_host" -eq 1 ] || printf 'HOST=%s\n' "$host"
+    [ "$saw_port" -eq 1 ] || printf 'PORT=%s\n' "$port"
+  } > "$out_file"
+}
+
 api_key="$(old API_KEY)"
 [ -n "$api_key" ] || api_key="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
 host="${host:-$(old HOST)}"; host="${host:-127.0.0.1}"
 port="${port:-$(old PORT)}"; port="${port:-8787}"
 umask 077
-printf 'API_KEY=%s\nHOST=%s\nPORT=%s\n' "$api_key" "$host" "$port" > "$CONF.new"
+merge_env_file "$CONF" "$CONF.new" "$api_key" "$host" "$port"
+chmod 600 "$CONF.new"
 mv "$CONF.new" "$CONF"
 
 cat > "$SERVICE" <<UNIT
@@ -95,6 +147,13 @@ for _ in $(seq 20); do
   sleep 1
 done
 systemctl is-active --quiet libretv-api || { journalctl -u libretv-api -n 20 --no-pager; exit 1; }
+filters_code="$(printf 'header = "X-API-Key: %s"\n' "$api_key" | curl -s -K - -o /dev/null -w '%{http_code}' -m 5 "http://$check_host:$port/api/v1/filters" || true)"
+if [ "$filters_code" = "200" ]; then
+  echo "✓ /api/v1/filters：HTTP 200"
+else
+  echo "✗ /api/v1/filters：HTTP ${filters_code:-none}（预期 200）" >&2
+  exit 1
+fi
 check() {
   printf 'header = "Authorization: Bearer %s"\n' "$api_key" | curl -sS -K - -m 25 -G "http://$check_host:$port/api/v1/play" --data-urlencode "title=$1" || true
 }

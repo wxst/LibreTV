@@ -4,6 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const configSource = await readFile(new URL('../js/config.js', import.meta.url), 'utf8');
+const migrationVersionMatch = configSource.match(/const\s+DEFAULT_API_MIGRATION_VERSION\s*=\s*['"]([^'"]+)['"]/);
+if (!migrationVersionMatch) {
+ throw new Error('Missing DEFAULT_API_MIGRATION_VERSION in js/config.js');
+}
+const defaultApiMigrationVersion = migrationVersionMatch[1];
 const mediaDir = await mkdtemp(join(tmpdir(), 'libretv-media-'));
 execFileSync('ffmpeg', ['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=size=640x360:rate=25','-f','lavfi','-i','sine=frequency=440:sample_rate=44100','-t','40','-c:v','libx264','-preset','ultrafast','-g','50','-c:a','aac','-f','hls','-hls_time','2','-hls_list_size','0',join(mediaDir,'index.m3u8')]);
 const base = process.env.LIBRETV_BASE_URL || 'http://127.0.0.1:8080';
@@ -14,11 +20,11 @@ async function scenario({mobile=false, series=false, history=false, ambiguous=fa
  const loginRes=await context.request.post(new URL('/api/auth/login',base).toString(),{data:{password}});
  assert.equal(loginRes.ok(),true,`login failed with HTTP ${loginRes.status()}`);
  const title=ambiguous?'同名测试':series?'体验测试剧集':'体验测试电影';
- await context.addInitScript(({history,title,series,unmapped,allfail})=>{
+ await context.addInitScript(({history,title,series,unmapped,allfail,migrationVersion})=>{
   localStorage.setItem('hasSeenDisclaimer','true');localStorage.setItem('firstRunGuideSeen','true');localStorage.setItem('doubanEnabled','false');
-  localStorage.setItem('selectedAPIs',JSON.stringify(allfail?['ysgc','jszy','wujin','maoyan']:['ysgc','jszy']));localStorage.setItem('hasInitializedDefaults','true');localStorage.setItem('defaultApiMigrationVersion','20260511-sources-v2');
+  localStorage.setItem('selectedAPIs',JSON.stringify(allfail?['ysgc','jszy','wujin','maoyan']:['ysgc','jszy']));localStorage.setItem('hasInitializedDefaults','true');localStorage.setItem('defaultApiMigrationVersion',migrationVersion);
   if(history && !localStorage.getItem('viewingHistory'))localStorage.setItem('viewingHistory',JSON.stringify([{title,movieYear:'2026',movieKind:series?'tv':'movie',sourceName:'jszy',vod_id:unmapped?'retired':series?'series1':'movie1',episodeIndex:1,episodeName:unmapped?'':'第02集',playbackPosition:15,timestamp:Date.now()}]));
- },{history,title,series,unmapped,allfail});
+ },{history,title,series,unmapped,allfail,migrationVersion:defaultApiMigrationVersion});
  const page=await context.newPage();page.setDefaultTimeout(30000);const errors=[];page.on('pageerror',e=>errors.push(e.message));
  let searches=0, details=0;
  await context.route('**/test-media/**',async route=>{
