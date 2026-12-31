@@ -733,6 +733,7 @@ test('v1.8.2 js/player.js preserves target episode progress, counts fatal errors
       recovery: {},
       startupRecovery: enhSandbox.window.PlayerEnhancements.createPlaybackRecovery({ maxNetworkRetries: 2, maxMediaRecoveries: 3 }),
       document: { getElementById: id => (id === 'player-loading' ? loadingEl : null) },
+      setPlayerLoading: visible => { loadingEl.style.display = visible ? 'flex' : 'none'; },
       window: { location: { origin: 'https://tv.example' }, handleAuthExpired: () => { authExpiredCalls++; } },
       classifyPlaybackError: data => data.details || 'err',
       showError: err => shownErrors.push(err),

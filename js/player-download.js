@@ -10,14 +10,48 @@
 
     const isM3u8 = url => window.PlayerUrlUtils.isM3u8Url(url);
 
+    function getBaseOrigin() {
+        if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+            return window.location.origin;
+        }
+        if (typeof location !== 'undefined' && location?.origin && location.origin !== 'null') {
+            return location.origin;
+        }
+        return '';
+    }
+
+    function parseProxyUrl(rawUrl) {
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
+            return window.SourceUtils.parseProxyUrl(rawUrl);
+        }
+        const raw = String(rawUrl || '').trim();
+        if (!raw) return null;
+        const origin = getBaseOrigin();
+        const parseBase = origin || 'http://libretv.local';
+        let parsed;
+        try {
+            parsed = new URL(raw, parseBase);
+        } catch {
+            return null;
+        }
+        if (!parsed.pathname.startsWith('/proxy/')) return null;
+        if (/^https?:\/\//i.test(raw) && origin && parsed.origin !== origin) return null;
+        if (/^https?:\/\//i.test(raw) && !origin) return null;
+        const encoded = parsed.pathname.slice('/proxy/'.length);
+        if (!encoded) return null;
+        try {
+            const targetUrl = decodeURIComponent(encoded);
+            if (!targetUrl) return null;
+            return { proxyUrl: origin ? parsed.href : (parsed.pathname + parsed.search + parsed.hash), targetUrl, search: parsed.search, hash: parsed.hash };
+        } catch {
+            return null;
+        }
+    }
+
     function isSameOriginAuthUrl(rawUrl) {
         const value = String(rawUrl || '').trim();
         if (!value) return false;
-        const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
-            ? location.origin
-            : (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
-                ? window.location.origin
-                : '');
+        const origin = getBaseOrigin();
         if (!origin) return false;
         try {
             const parsed = new URL(value, origin);
@@ -32,7 +66,38 @@
     }
 
     function resolveUrl(uri, base) {
-        try { return new URL(uri, base).href; } catch { return uri; }
+        const rawUri = String(uri || '').trim();
+        if (!rawUri) return '';
+        const rawBase = String(base || '').trim();
+        const origin = getBaseOrigin();
+        const proxyPrefix = origin ? `${origin}/proxy/` : '/proxy/';
+
+        // Already a same-origin /proxy/... URL: normalize against origin and never double-wrap.
+        const proxiedUri = parseProxyUrl(rawUri);
+        if (proxiedUri) {
+            return origin ? new URL(rawUri, origin).href : (proxiedUri.proxyUrl || rawUri);
+        }
+
+        // If the playlist base is proxied, unwrap the upstream URL to resolve relative URIs, then re-wrap.
+        const proxiedBase = parseProxyUrl(rawBase);
+        if (proxiedBase) {
+            try {
+                const resolved = new URL(rawUri, proxiedBase.targetUrl);
+                if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+                    return `${proxyPrefix}${encodeURIComponent(resolved.href)}`;
+                }
+                return resolved.href;
+            } catch {
+                return rawUri;
+            }
+        }
+
+        try {
+            const resolvedBase = origin && rawBase ? new URL(rawBase, origin).href : rawBase;
+            return new URL(rawUri, resolvedBase).href;
+        } catch {
+            return rawUri;
+        }
     }
 
     // KEY="value",OTHER=1 → { KEY: 'value', OTHER: '1' }
@@ -143,7 +208,10 @@
             const script = document.createElement('script');
             script.src = src;
             script.onload = () => resolve();
-            script.onerror = () => reject(new Error('转换组件加载失败'));
+            script.onerror = () => {
+                script.remove?.();
+                reject(new Error('转换组件加载失败'));
+            };
             document.head.appendChild(script);
         });
     }
@@ -289,6 +357,7 @@
         const signal = controller.signal;
         const keys = new Map();
         let writer = null;
+        let activeWriting = Promise.resolve();
 
         async function decrypt(bytes, segment) {
             if (!segment.key) return bytes;
@@ -339,7 +408,8 @@
                 for (;;) {
                     const { done, value } = await reader.read();
                     if (done) break;
-                    await writer.write(value);
+                    activeWriting = Promise.resolve().then(() => writer.write(value));
+                    await activeWriting;
                     bytes += value.byteLength;
                     report(0, 0, total ? bytes / total : 0);
                 }
@@ -401,6 +471,7 @@
             const writeReady = () => {
                 writing = writing.then(async () => {
                     while (ready.has(nextWrite)) {
+                        if (signal.aborted) break;
                         const data = ready.get(nextWrite);
                         ready.delete(nextWrite);
                         const segment = segments[nextWrite];
@@ -409,24 +480,31 @@
                             const chunks = remuxer.convert(data, { restartAt });
                             // Nothing came out of the first segment: mux.js cannot read this stream (e.g. H.265).
                             if (nextWrite === 0 && !remuxer.started) throw Object.assign(new Error('这个视频的编码无法转成 MP4'), { canSaveAsTs: true });
-                            for (const chunk of chunks) await writer.write(chunk);
+                            for (const chunk of chunks) {
+                                if (signal.aborted) break;
+                                await writer.write(chunk);
+                            }
                         } else {
                             if (segment.map) {
                                 const currentMapId = mapIdOf(segment);
                                 if (currentMapId && currentMapId !== writtenMapId) {
                                     const initData = await fetchMap(segment);
+                                    if (signal.aborted) break;
                                     await writer.write(initData);
                                     writtenMapId = currentMapId;
                                 }
                             }
+                            if (signal.aborted) break;
                             await writer.write(data);
                         }
+                        if (signal.aborted) break;
                         doneSeconds += segment.duration || 1;
                         nextWrite++;
                         report(nextWrite, segments.length, doneSeconds / totalSeconds);
                     }
                     wakeFetchers();
                 });
+                activeWriting = writing;
                 return writing;
             };
 
@@ -460,9 +538,10 @@
             return { name, bytes, streamed: writer.streamed, segments: segments.length };
         }
 
-        const promise = run().catch(error => {
+        const promise = run().catch(async error => {
             controller.abort();
-            writer?.abort();
+            await activeWriting.catch(() => {});
+            await Promise.resolve(writer?.abort?.()).catch(() => {});
             throw error;
         });
         return { promise, cancel: () => controller.abort(new DOMException('已取消', 'AbortError')) };
@@ -561,6 +640,6 @@
     window.PlayerDownload = {
         start,
         get running() { return Boolean(job); },
-        logic: { parsePlaylist, pickVariant, ivFor, safeFileName, parseAttributes, formatBytes, formatDuration, createJob, createRemuxer }
+        logic: { resolveUrl, loadScript, parsePlaylist, pickVariant, ivFor, safeFileName, parseAttributes, formatBytes, formatDuration, createJob, createRemuxer }
     };
 })();

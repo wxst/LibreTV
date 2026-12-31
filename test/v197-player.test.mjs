@@ -376,6 +376,10 @@ test('V02: non-WebKit playEpisode avoids art.switch, uses monotonic token, prese
     document: {
       getElementById: id => (id === 'player-loading' ? loadingEl : id === 'error' ? errorEl : null)
     },
+    setPlayerLoading: (visible, msg) => {
+      loadingEl.style.display = visible ? 'flex' : 'none';
+      if (visible && typeof msg === 'string') loadingEl.innerHTML = `<div>${msg}</div>`;
+    },
     setTimeout: () => 1,
     clearTimeout() {}
   };
@@ -755,6 +759,7 @@ test('V04: canplay honors initialAutoplayAttempted/userPaused and restoreSound a
     isPlayerFullscreenActive: () => false,
     restorePlaybackPosition() {},
     tryStartPlayback() { startPlayCalls += 1; return Promise.resolve(true); },
+    setPlayerLoading() {},
     saveToHistory() {},
     startProgressSaveInterval() {},
     setupLongPressSpeedControl() {},
@@ -922,6 +927,10 @@ test('V02+V04: switching a playing HLS episode pauses before destroyCurrentHls s
       getElementById: id => (id === 'player-loading' ? loadingEl : id === 'error' ? errorEl : null),
       addEventListener() {},
       removeEventListener() {}
+    },
+    setPlayerLoading: (visible, msg) => {
+      loadingEl.style.display = visible ? 'flex' : 'none';
+      if (visible && typeof msg === 'string') loadingEl.innerHTML = `<div>${msg}</div>`;
     },
     window: {
       location: { href: 'https://tv.example/player.html?url=https%3A%2F%2Fcdn.example%2Fep1.m3u8&index=0' },

@@ -68,6 +68,7 @@ function loadPlayerHlsHandler(playerSrc, enhSrc, {
     recovery: enhSandbox.window.PlayerEnhancements.createPlaybackRecovery(),
     startupRecovery: enhSandbox.window.PlayerEnhancements.createPlaybackRecovery({ maxNetworkRetries: 2, maxMediaRecoveries: 3 }),
     document: { getElementById: id => (id === 'player-loading' ? loadingEl : null) },
+    setPlayerLoading: visible => { loadingEl.style.display = visible ? 'flex' : 'none'; },
     window: { location: { origin }, handleAuthExpired: () => { authExpiredCalls++; } },
     classifyPlaybackError: (data, ctx) => ({ details: data.details || data.type, code: data?.response?.code, url: ctx.url }),
     showError: err => shownErrors.push(err),
@@ -592,6 +593,11 @@ test('v1.9.3 playEpisode on non-WebKit hides notice, clears/aborts danmaku, igno
     },
     document: {
       getElementById: id => (id === 'player-loading' ? loadingEl : id === 'error' ? errorEl : null)
+    },
+    escapeHtmlAttr: s => String(s),
+    setPlayerLoading: (visible, msg) => {
+      loadingEl.style.display = visible ? 'flex' : 'none';
+      if (visible && typeof msg === 'string') loadingEl.innerHTML = `<div class="loading-spinner"></div><div>${msg}</div>`;
     },
     setTimeout: (fn, delay) => {
       const entry = { fn, delay, cleared: false };
