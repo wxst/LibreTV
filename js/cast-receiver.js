@@ -1,4 +1,5 @@
 (function () {
+    const HEAD_PROBE_TIMEOUT_MS = 5000;
     let castHls = null;
     let castRetryTimer = null;
     let castMetadataCleanup = null;
@@ -223,16 +224,36 @@
 
         const recovery = createCastRecovery();
         let positionRestored = false;
+        let resumePosition = Number.isFinite(requestedPosition) && requestedPosition > 0 ? requestedPosition : 0;
+        let abortHeadProbe = null;
+
+        const captureResumePosition = () => {
+            const current = Number(video.currentTime || 0);
+            if (Number.isFinite(current) && current > 0) {
+                resumePosition = current;
+            }
+        };
+
+        const cancelHeadProbe = () => {
+            if (abortHeadProbe) {
+                const abort = abortHeadProbe;
+                abortHeadProbe = null;
+                abort();
+            }
+        };
 
         const retryNonHls = () => {
             if (!isCurrent()) return;
+            captureResumePosition();
             const step = recovery.next('networkError');
             if (step.action === 'startLoad') {
                 setCastStatus('网络波动，正在尝试恢复投屏...');
+                positionRestored = false;
                 if (castRetryTimer !== null) clearTimeout(castRetryTimer);
                 castRetryTimer = setTimeout(() => {
                     castRetryTimer = null;
                     if (!isCurrent()) return;
+                    positionRestored = false;
                     video.src = url;
                     video.load();
                 }, step.delay);
@@ -243,19 +264,56 @@
 
         const onError = () => {
             if (!isCurrent()) return;
+            captureResumePosition();
             if (parseProxyPath(url)) {
-                fetch(url, { method: 'HEAD', credentials: 'same-origin' })
+                cancelHeadProbe();
+                const headController = typeof AbortController === 'function' ? new AbortController() : null;
+                let headTimer = null;
+                let headSettled = false;
+                const clearHeadTimer = () => {
+                    if (headTimer !== null && typeof clearTimeout === 'function') {
+                        clearTimeout(headTimer);
+                        headTimer = null;
+                    }
+                };
+                const finishHeadProbe = () => {
+                    clearHeadTimer();
+                    if (abortHeadProbe === abortCurrentHead) abortHeadProbe = null;
+                };
+                const abortCurrentHead = () => {
+                    headSettled = true;
+                    clearHeadTimer();
+                    headController?.abort();
+                };
+                abortHeadProbe = abortCurrentHead;
+                if (headController && typeof setTimeout === 'function') {
+                    headTimer = setTimeout(() => {
+                        headTimer = null;
+                        headController.abort();
+                    }, HEAD_PROBE_TIMEOUT_MS);
+                }
+                const fetchOptions = headController
+                    ? { method: 'HEAD', credentials: 'same-origin', signal: headController.signal }
+                    : { method: 'HEAD', credentials: 'same-origin' };
+                fetch(url, fetchOptions)
                     .then(response => {
+                        if (headSettled) return;
+                        headSettled = true;
+                        finishHeadProbe();
                         if (!isCurrent()) return;
                         if (response.status === 401) {
                             setCastStatus('投屏访问需要登录验证，请先在主页面重新登录后重试');
                         } else if (response.status === 403 || response.status === 404) {
                             setCastStatus('投屏播放失败，请返回原页面更换资源');
                         } else {
+                            // Keep 405 (HEAD disallowed) and transient statuses on the retry path.
                             retryNonHls();
                         }
                     })
                     .catch(() => {
+                        if (headSettled) return;
+                        headSettled = true;
+                        finishHeadProbe();
                         if (!isCurrent()) return;
                         retryNonHls();
                     });
@@ -264,21 +322,47 @@
             }
         };
 
+        const applyNonHlsSeek = (markDoneOnFallback = false) => {
+            if (positionRestored || !isCurrent()) return;
+            const target = clampCastPosition(resumePosition, video.duration);
+            if (target <= 0) {
+                positionRestored = true;
+                return;
+            }
+            restoreCastPosition(video, resumePosition);
+            const applied = Number(video.currentTime || 0);
+            if (applied > 0 || markDoneOnFallback || Math.abs(applied - target) <= 2) {
+                positionRestored = true;
+            }
+        };
+
+        const onTimeUpdate = () => {
+            if (!isCurrent() || !positionRestored) return;
+            captureResumePosition();
+        };
+
         const onLoadedMetadata = () => {
             if (!isCurrent()) return;
-            if (!positionRestored) {
-                positionRestored = true;
-                restoreCastPosition(video, requestedPosition);
-            }
+            applyNonHlsSeek(false);
             recovery.progress();
             tryStartCastPlayback(video, generation);
         };
 
+        const onCanPlay = () => {
+            if (!isCurrent()) return;
+            applyNonHlsSeek(true);
+        };
+
         video.addEventListener('error', onError);
         video.addEventListener('loadedmetadata', onLoadedMetadata);
+        video.addEventListener('canplay', onCanPlay);
+        video.addEventListener('timeupdate', onTimeUpdate);
         castSourceCleanup = () => {
+            cancelHeadProbe();
             video.removeEventListener?.('error', onError);
             video.removeEventListener?.('loadedmetadata', onLoadedMetadata);
+            video.removeEventListener?.('canplay', onCanPlay);
+            video.removeEventListener?.('timeupdate', onTimeUpdate);
         };
         video.src = url;
         video.load();
