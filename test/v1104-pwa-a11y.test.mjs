@@ -263,6 +263,61 @@ test('v1.10.4 modal-accessibility exports isElementVisible and manages settings/
   docTarget.dispatchEvent({ type: 'keydown', key: 'Escape', defaultPrevented: false, preventDefault() {} });
   assert.equal(historyClosed, 1);
   assert.equal(document.activeElement, triggerBtn);
+
+  // Switching directly from historyPanel -> settingsPanel must not steal focus or pollute previousFocus
+  historyPanel.classList.add('show');
+  historyPanel.setAttribute('aria-hidden', 'false');
+  observers.filter(o => o.target === historyPanel).forEach(o => o.trigger());
+  assert.equal(document.activeElement, historyCloseBtn);
+
+  settingsPanel.classList.add('show');
+  settingsPanel.setAttribute('aria-hidden', 'false');
+  observers.filter(o => o.target === settingsPanel).forEach(o => o.trigger());
+  assert.equal(document.activeElement, closeSettingsBtn);
+
+  // Closing historyPanel afterwards must NOT steal focus away from open settingsPanel
+  historyPanel.classList.remove('show');
+  historyPanel.setAttribute('aria-hidden', 'true');
+  historyPanel.inert = true;
+  observers.filter(o => o.target === historyPanel).forEach(o => o.trigger());
+  assert.equal(document.activeElement, closeSettingsBtn);
+
+  // Closing settingsPanel restores focus to original triggerBtn (inherited from historyPanel)
+  settingsPanel.classList.remove('show');
+  settingsPanel.setAttribute('aria-hidden', 'true');
+  settingsPanel.inert = true;
+  observers.filter(o => o.target === settingsPanel).forEach(o => o.trigger());
+  assert.equal(document.activeElement, triggerBtn);
+});
+
+test('v1.10.4 ui.js and modal-accessibility.js load together in the same global context without SyntaxError', async () => {
+  const [uiSource, a11ySource] = await Promise.all([
+    read('js/ui.js'),
+    read('js/modal-accessibility.js')
+  ]);
+  const docTarget = createEventTarget();
+  const window = { addEventListener() {} };
+  const sandbox = {
+    window,
+    document: {
+      body: { nodeType: 1 },
+      addEventListener: docTarget.addEventListener.bind(docTarget),
+      removeEventListener: docTarget.removeEventListener.bind(docTarget),
+      dispatchEvent: docTarget.dispatchEvent.bind(docTarget),
+      getElementById: () => null,
+      querySelectorAll: () => []
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    console: { log() {}, warn() {}, error() {} }
+  };
+  vm.createContext(sandbox);
+  assert.doesNotThrow(() => {
+    vm.runInContext(uiSource, sandbox);
+    vm.runInContext(a11ySource, sandbox);
+  });
+  assert.equal(typeof window.isElementVisible, 'function');
+  assert.equal(window.isElementVisible({ hidden: false, style: {}, classList: createClassList() }), true);
 });
 
 test('v1.10.4 password.js exports window.whenAuthReady(fn) and fires once when auth allows', async () => {
@@ -296,7 +351,8 @@ test('v1.10.4 password.js exports window.whenAuthReady(fn) and fires once when a
   assert.equal(typeof window.whenAuthReady, 'function');
 
   let calls = 0;
-  window.whenAuthReady(() => { calls += 1; });
+  let waitedState = null;
+  window.whenAuthReady(state => { calls += 1; waitedState = state; });
 
   // Simulate initPasswordProtection resolving unauthenticated
   await window.initPasswordProtection();
@@ -306,21 +362,24 @@ test('v1.10.4 password.js exports window.whenAuthReady(fn) and fires once when a
   docTarget.dispatchEvent({ type: 'authReady', detail: { allowed: false } });
   assert.equal(calls, 0);
 
-  // authReady with allowed: true invokes once; subsequent passwordVerified must not double-fire
+  // authReady with allowed: true invokes once with waited: true; subsequent passwordVerified must not double-fire
   docTarget.dispatchEvent({ type: 'authReady', detail: { allowed: true } });
   docTarget.dispatchEvent({ type: 'passwordVerified' });
   assert.equal(calls, 1);
+  assert.equal(waitedState?.waited, true);
 
-  // Already-ready case invokes immediately after ready promise
+  // Already-ready case invokes immediately after ready promise with waited: false
   sandbox.fetch = async () => ({
     ok: true,
     json: async () => ({ configured: true, authenticated: true })
   });
   await window.initPasswordProtection();
   let immediateCalls = 0;
-  window.whenAuthReady(() => { immediateCalls += 1; });
+  let immediateState = null;
+  window.whenAuthReady(state => { immediateCalls += 1; immediateState = state; });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(immediateCalls, 1);
+  assert.equal(immediateState?.waited, false);
 });
 
 test('v1.10.4 index-page, onboarding, ios-install, and version-check reuse window.whenAuthReady / window.isElementVisible', async () => {

@@ -300,10 +300,9 @@ async function syncStealthStatusFromSession() {
 function initVersionCheck() {
     if (isStealthModeEnabled()) return;
     if (typeof window !== 'undefined' && typeof window.whenAuthReady === 'function') {
-        const hadAuthGate = shouldSkipRemoteVersionCheck();
-        window.whenAuthReady(() => {
+        window.whenAuthReady(state => {
             if (isStealthModeEnabled()) return;
-            if (!hadAuthGate) {
+            if (!state?.waited) {
                 if (!shouldSkipRemoteVersionCheck()) addVersionInfoToFooter();
                 return;
             }

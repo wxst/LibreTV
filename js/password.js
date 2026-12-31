@@ -46,6 +46,7 @@ function isAuthReady() {
 function whenAuthReady(callback) {
     if (typeof callback !== 'function') return;
     let called = false;
+    let waited = false;
     const invoke = () => {
         if (called) return;
         called = true;
@@ -53,7 +54,7 @@ function whenAuthReady(callback) {
             document.removeEventListener('passwordVerified', onVerified);
             document.removeEventListener('authReady', onAuthReady);
         }
-        callback();
+        callback({ waited });
     };
     const onVerified = () => invoke();
     const onAuthReady = event => {
@@ -65,6 +66,7 @@ function whenAuthReady(callback) {
             invoke();
             return;
         }
+        waited = true;
         if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
             document.addEventListener('passwordVerified', onVerified);
             document.addEventListener('authReady', onAuthReady);

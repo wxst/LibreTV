@@ -1,17 +1,18 @@
-// Shared visibility helper exported for other frontend modules.
-const isElementVisible = el => {
-    if (!el || el.hidden) return false;
-    const inlineDisplay = el.style?.display;
-    if (inlineDisplay === 'none') return false;
-    if (inlineDisplay) return true;
-    return !el.classList?.contains?.('hidden');
-};
-if (typeof window !== 'undefined') {
-    window.isElementVisible = isElementVisible;
-}
+(() => {
+    // Shared visibility helper exported for other frontend modules without polluting global lexical scope.
+    const isElementVisible = el => {
+        if (!el || el.hidden) return false;
+        const inlineDisplay = el.style?.display;
+        if (inlineDisplay === 'none') return false;
+        if (inlineDisplay) return true;
+        return !el.classList?.contains?.('hidden');
+    };
+    if (typeof window !== 'undefined') {
+        window.isElementVisible = isElementVisible;
+    }
 
-// Keep keyboard focus inside active dialogs (static and dynamic), manage drawers on Esc/focus, and return focus on close.
-document.addEventListener('DOMContentLoaded', () => {
+    // Keep keyboard focus inside active dialogs (static and dynamic), manage drawers on Esc/focus, and return focus on close.
+    document.addEventListener('DOMContentLoaded', () => {
     const FOCUSABLE_SELECTOR = 'button:not([disabled]),a[href],input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
     const closeByButtonOrRemove = (modal, selector) => {
         const closeBtn = modal.querySelector(selector);
@@ -117,6 +118,14 @@ document.addEventListener('DOMContentLoaded', () => {
         return Boolean(panel.classList?.contains?.('show'));
     };
 
+    const isAnyDrawerOpen = excludePanel => {
+        for (const id of Object.keys(DRAWER_CONFIGS)) {
+            const drawer = document.getElementById(id);
+            if (drawer && drawer !== excludePanel && isDrawerOpen(drawer)) return true;
+        }
+        return false;
+    };
+
     const applyLabel = (modal, config) => {
         if (config.labelId && document.getElementById(config.labelId)) {
             modal.setAttribute('aria-labelledby', config.labelId);
@@ -156,8 +165,19 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!state) return;
         const isOpen = isDrawerOpen(panel);
         if (isOpen && !state.wasOpen) {
-            if (document.activeElement && !panel.contains(document.activeElement)) {
-                state.previousFocus = document.activeElement;
+            const active = document.activeElement;
+            if (active && !panel.contains(active)) {
+                let inheritedFocus = null;
+                for (const id of Object.keys(DRAWER_CONFIGS)) {
+                    const other = document.getElementById(id);
+                    if (!other || other === panel || !other.contains(active)) continue;
+                    const otherState = drawerState.get(other);
+                    if (otherState?.previousFocus?.isConnected) {
+                        inheritedFocus = otherState.previousFocus;
+                    }
+                    break;
+                }
+                state.previousFocus = inheritedFocus || active;
             }
             // Clear inert before focusing in case another script toggled .show first.
             if (panel.inert) {
@@ -168,7 +188,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 (getFocusable(panel)[0] || panel).focus?.();
             }
         } else if (!isOpen && state.wasOpen) {
-            if (!isAnyModalOpen() && state.previousFocus?.isConnected && typeof state.previousFocus.focus === 'function') {
+            if (!isAnyModalOpen() && !isAnyDrawerOpen(panel) && state.previousFocus?.isConnected && typeof state.previousFocus.focus === 'function') {
                 state.previousFocus.focus();
             }
             state.previousFocus = null;
@@ -319,4 +339,5 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         bodyObserver.observe(document.body, { childList: true });
     }
-});
+    });
+})();
