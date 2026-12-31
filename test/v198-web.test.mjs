@@ -881,8 +881,8 @@ test('V30 accessibility: toggle labels/focus rings, douban-card selector parity,
 
   for (const id of ['yellowFilterToggle', 'adFilterToggle', 'doubanToggle']) {
     assert.match(indexHtml, new RegExp(`<label\\s+for="${id}"`), `missing label[for="${id}"]`);
-    assert.match(stylesCss, new RegExp(`#${id}:focus-visible\\s*\\+\\s*\\.toggle-bg`), `styles.css missing focus-visible ring for #${id}`);
-    assert.match(stylesCss, new RegExp(`#${id}:focus\\s*\\+\\s*\\.toggle-bg`), `styles.css missing focus ring for #${id}`);
+    assert.equal(stylesCss.includes(`#${id}:focus`), false, `styles.css should not duplicate focus ring for #${id}`);
+    assert.match(themeCss, new RegExp(`#${id}:focus\\s*\\+\\s*\\.toggle-bg`), `theme.css missing focus ring for #${id}`);
     assert.match(themeCss, new RegExp(`#${id}:focus-visible\\s*\\+\\s*\\.toggle-bg`), `theme.css missing focus-visible ring for #${id}`);
     assert.match(themeCss, new RegExp(`html\\.tv-mode #${id}:focus-visible\\s*\\+\\s*\\.toggle-bg`), `theme.css missing tv-mode focus ring for #${id}`);
   }

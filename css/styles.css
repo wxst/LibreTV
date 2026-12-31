@@ -190,53 +190,6 @@ body {
     to { opacity: 0; }
 }
 
-#modal.show {
-    animation: fadeIn 0.3s forwards;
-}
-
-#modal.hide {
-    animation: fadeOut 0.3s forwards;
-}
-
-#yellowFilterToggle:checked + .toggle-bg,
-#adFilterToggle:checked + .toggle-bg,
-#doubanToggle:checked + .toggle-bg {
-    background-color: var(--primary-color);
-}
-
-#yellowFilterToggle:checked ~ .toggle-dot,
-#adFilterToggle:checked ~ .toggle-dot,
-#doubanToggle:checked ~ .toggle-dot {
-    transform: translateX(1.5rem);
-    box-shadow: 0 2px 4px rgba(0, 204, 255, 0.3);
-}
-
-#yellowFilterToggle:hover + .toggle-bg,
-#adFilterToggle:hover + .toggle-bg,
-#doubanToggle:hover + .toggle-bg {
-    box-shadow: 0 0 0 2px rgba(0, 204, 255, 0.3);
-}
-
-#yellowFilterToggle:focus + .toggle-bg,
-#yellowFilterToggle:focus-visible + .toggle-bg,
-#adFilterToggle:focus + .toggle-bg,
-#adFilterToggle:focus-visible + .toggle-bg,
-#doubanToggle:focus + .toggle-bg,
-#doubanToggle:focus-visible + .toggle-bg {
-    outline: 2px solid rgba(139, 92, 246, 0.85);
-    outline-offset: 2px;
-    box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.32);
-}
-
-.toggle-dot {
-    transition: transform 0.3s ease-in-out;
-    box-shadow: 0 2px 4px rgba(0,0,0,0.2);
-}
-
-.toggle-bg {
-    transition: background-color 0.3s ease-in-out;
-}
-
 /* 添加API复选框样式 */
 .form-checkbox {
     appearance: none;
@@ -337,49 +290,6 @@ body {
     margin-right: 4px;
 }
 
-/* 过滤器禁用样式 */
-.filter-disabled {
-    opacity: 0.5;
-    pointer-events: none;
-    cursor: not-allowed;
-    position: relative;
-}
-
-.filter-disabled::after {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background-color: rgba(0,0,0,0.3);
-    border-radius: 0.5rem;
-    z-index: 5;
-}
-
-.filter-disabled > * {
-    opacity: 1;
-    z-index: 6;
-}
-
-.filter-disabled .filter-description {
-    color: #ff7b9d !important;
-    font-style: italic;
-    font-weight: 500;
-    text-shadow: 0 0 2px rgba(0,0,0,0.8);
-}
-
-.filter-disabled .toggle-bg {
-    background-color: #444 !important;
-    opacity: 0.8;
-}
-
-.filter-disabled .toggle-dot {
-    transform: translateX(0) !important;
-    background-color: #777;
-    opacity: 0.9;
-}
-
 /* API组标题样式 */
 .api-group-title {
     grid-column: span 2;
@@ -394,28 +304,6 @@ body {
 
 .api-group-title.adult {
     color: #ff6b8b;
-}
-
-/* 警告提示样式改进 */
-.filter-tooltip {
-    background-color: rgba(255, 61, 87, 0.1);
-    border: 1px solid rgba(255, 61, 87, 0.2);
-    border-radius: 0.25rem;
-    padding: 0.5rem;
-    margin-top: 0.5rem;
-    display: flex;
-    align-items: center;
-    font-size: 0.75rem;
-    line-height: 1.25;
-    position: relative;
-    z-index: 10;
-}
-
-.filter-tooltip svg {
-    flex-shrink: 0;
-    width: 14px;
-    height: 14px;
-    margin-right: 0.35rem;
 }
 
 /* 历史记录面板样式 */
@@ -556,27 +444,6 @@ body.tv-mode .touch-visible-action:focus-visible {
     font-size: 10px;
     color: #888;
     text-align: right;
-}
-
-/* 添加恢复播放提示样式 */
-.position-restore-hint {
-    position: absolute;
-    bottom: 60px;
-    left: 50%;
-    transform: translateX(-50%) translateY(20px);
-    background-color: rgba(0, 0, 0, 0.7);
-    color: white;
-    padding: 8px 16px;
-    border-radius: 4px;
-    font-size: 14px;
-    z-index: 100;
-    opacity: 0;
-    transition: all 0.3s ease;
-}
-
-.position-restore-hint.show {
-    opacity: 1;
-    transform: translateX(-50%) translateY(0);
 }
 
 /* 播放器顶部header移动端优化 */

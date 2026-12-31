@@ -11,6 +11,9 @@ function hasSeenFirstRunGuide() {
 }
 
 function isOnboardingModalVisible(modal) {
+    if (typeof window.isElementVisible === 'function') {
+        return window.isElementVisible(modal);
+    }
     if (!modal || modal.hidden) return false;
     const inlineDisplay = modal.style?.display;
     if (inlineDisplay === 'none') return false;
@@ -95,6 +98,9 @@ let firstRunGuideScheduled = false;
 let waitingForDisclaimer = false;
 
 function isOnboardingAuthBlocked() {
+    if (typeof window.isAuthReady === 'function') {
+        return !window.isAuthReady();
+    }
     if (typeof window.isAuthReadyForApp === 'function') {
         return !window.isAuthReadyForApp();
     }
