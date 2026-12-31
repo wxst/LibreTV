@@ -27,6 +27,11 @@ key 写在网址里一律返回 401，即使请求头也是对的。
 | 讲什么的、谁演的 | \`/api/v1/detail?id=…\` |
 | 放个高分喜剧片 | \`/api/v1/browse?kind=电影&genre=喜剧&sort=score&min_rating=8.0\`，挑一部后请求它的 \`play_path\` |
 | 适合家里孩子看的高分动画 | \`/api/v1/browse?kind=动漫&min_rating=8.0&family=1&playable=1\` |
+| 看 Top250 / 正在热映 / 热门动画等榜单 | 先 \`/api/v1/charts\` 列榜单，再 \`/api/v1/charts?name=top250&limit=10\` |
+| 找和某部片类似的 | \`/api/v1/similar?douban_id=…\` 或 \`/api/v1/similar?title=肖申克的救赎&year=1994\` |
+| 找某个导演/演员的作品 | \`/api/v1/people?name=宫崎骏&role=导演&sort=score\`（同名返 409 \`candidates\`，让用户选后请求 \`people_path\`） |
+| 查某部片完整资料（不依赖片源） | \`/api/v1/info?douban_id=…\` 或 \`/api/v1/info?title=…&year=…\` |
+| 查看当前可用筛选项 | \`/api/v1/filters\`（可带 \`kind=电影\`） |
 | 显示电影海报 | 带请求头访问返回值里的 \`poster_path\`（即 \`/api/v1/poster?id=…\` 或 \`/api/v1/poster?douban_id=…\`，可加 \`&width=160..600\`） |
 
 网址里的中文要做 URL 编码。用户想看就直接用 play，不必先 search。
@@ -51,7 +56,7 @@ play 的 \`stream\` 里有两个地址：
 
 | code | 该怎么做 |
 |---|---|
-| \`needs_choice\`（409） | 把 \`choices\` 里的片名、年份、类别念给用户选，再用选中的 id 请求 play。只有用户的话已经能确定是哪一部时才替他选 |
+| \`needs_choice\`（409） | \`play\` 把 \`choices\` 念给用户选再用 \`id\` 请求；\`people\` 把 \`candidates\` 念给用户确认再请求对应 \`people_path\` |
 | \`not_found\`（404） | 换个说法再试一次；还没有就告诉用户没找到 |
 | \`episode_not_found\`（404） | 告诉用户目前有几集（\`episode_count\`、\`latest\`） |
 | \`no_more_lines\`（404） | 所有线路都试过了，告诉用户暂时放不了 |
@@ -63,7 +68,7 @@ play 的 \`stream\` 里有两个地址：
 
 ## 注意
 
-- 搜索只认片名，不认演员、导演或剧情。用户描述剧情时，先自己判断是哪部片。
+- \`search\` 只认片名，不认演员、导演或剧情。要按演员/导演找片，用 \`/api/v1/people\`。
 - \`rating\` 为 null 是没有评分，不是 0 分。
 - browse 的结果来自豆瓣，默认不保证有片源；加 \`playable=1\` 可只返回确实搜得到片源的条目（超时会返回已确认部分并标 \`partial: true\`）。play 返回 not_found 时换下一部。
 - \`/api/v1/poster\` 仅收 \`id\` 或 \`douban_id\`，由服务端代理取图（校验真实图片文件头 jpeg/png/webp、2 MB 上限、6 秒超时、SSRF 防护含跳转）；资源站图片取不到时按片名和年份严格匹配豆瓣海报兜底，对不准则返回 404 \`poster_unavailable\`。
@@ -100,7 +105,8 @@ export function openapi(routes) {
           500: errorResponse('服务器内部错误'),
           503: errorResponse('API 未开启（未配置有效 API_KEY）'),
           ...(Object.keys(route.params).length ? { 400: errorResponse('参数有误'), 404: errorResponse('没有找到'), 502: errorResponse('资源站没有响应') } : {}),
-          ...(route.id === 'getPlayback' ? { 409: errorResponse('同名或相近的片有多部，见 error.choices') } : {})
+          ...(route.id === 'getPlayback' ? { 409: errorResponse('同名或相近的片有多部，见 error.choices') } : {}),
+          ...(route.id === 'findByPerson' ? { 409: errorResponse('存在同名或相近影人，见 error.candidates') } : {})
         }
       }
     };
@@ -116,7 +122,7 @@ export function openapi(routes) {
       schemas: {
         Error: {
           type: 'object', required: ['error'],
-          properties: { error: { type: 'object', required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' }, hint: { type: 'string' }, choices: { type: 'array', items: { type: 'object' } } } } }
+          properties: { error: { type: 'object', required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' }, hint: { type: 'string' }, choices: { type: 'array', items: { type: 'object' } }, candidates: { type: 'array', items: { type: 'object' } } } } }
         }
       }
     }

@@ -5,10 +5,17 @@ import * as catalog from './catalog.mjs';
 import {
   BROWSE_KINDS,
   BROWSE_SORTS,
+  CHART_NAMES,
   browseDouban,
   getAllowedGenresForKind,
   getAllowedRegionsForKind,
+  getChart,
+  getFilters,
+  getPeopleWorks,
+  getSimilar,
+  getSubjectInfo,
   isValidDoubanId,
+  listCharts,
   splitCommaList
 } from './douban.mjs';
 import { loadPoster } from './poster.mjs';
@@ -108,6 +115,65 @@ export const ROUTES = {
       page: { type: 'integer', min: 1, max: 20, default: 1, description: '第几页' }
     },
     run: browse
+  },
+  '/charts': {
+    id: 'getCharts',
+    summary: '豆瓣榜单（Top250、正在热映、实时热门电影、近期热门剧集、热门综艺、热门动画、热门纪录片等）；不传 name 时列出全部榜单',
+    params: {
+      name: { enum: [...CHART_NAMES], description: '榜单代号；省略时返回所有可用榜单列表' },
+      family: { enum: ['0', '1'], default: '0', description: '设为 1 时过滤恐怖、惊悚、犯罪等及已知成人向作品' },
+      limit: { type: 'integer', min: 1, max: 24, default: 10, description: '每页几部' },
+      page: { type: 'integer', min: 1, max: 20, default: 1, description: '第几页' }
+    },
+    run: charts
+  },
+  '/similar': {
+    id: 'getSimilar',
+    summary: '和某部片类似的作品推荐（豆瓣数据）。传 douban_id，或 title（可带 year、kind）',
+    params: {
+      douban_id: { maxLength: 12, description: '豆瓣条目数字编号（4 到 12 位）。与 title 二选一' },
+      title: { maxLength: 60, description: '片名，配合 year 更准。与 douban_id 二选一' },
+      year,
+      kind: { enum: [...BROWSE_KINDS], description: '可选类别提示' },
+      family: { enum: ['0', '1'], default: '0', description: '设为 1 时过滤不适合家庭观看的内容' },
+      limit: { type: 'integer', min: 1, max: 20, default: 10, description: '最多返回几部' }
+    },
+    run: similar
+  },
+  '/people': {
+    id: 'findByPerson',
+    summary: '按演员或导演查找作品（豆瓣数据）。同名影人会返回 409 candidates，不会乱猜',
+    params: {
+      name: { maxLength: 40, description: '演员或导演姓名。与 id 二选一' },
+      id: { maxLength: 12, description: '豆瓣影人编号（来自 409 candidates 的 id 或 people_path）。与 name 二选一' },
+      role: { enum: ['演员', '导演'], description: '按角色筛选' },
+      kind: { enum: [...BROWSE_KINDS], description: '按类别筛选' },
+      sort: { enum: Object.keys(SORTS), default: 'mixed', description: 'mixed 综合，hot 热度优先，new 年份最新，score 高分优先' },
+      min_rating: { type: 'number', min: 0, max: 10, description: '最低豆瓣评分（0 到 10，可带小数）' },
+      family: { enum: ['0', '1'], default: '0', description: '设为 1 时过滤不适合家庭观看的内容' },
+      limit: { type: 'integer', min: 1, max: 24, default: 10, description: '每页几部' },
+      page: { type: 'integer', min: 1, max: 10, default: 1, description: '第几页' }
+    },
+    run: people
+  },
+  '/info': {
+    id: 'getSubjectInfo',
+    summary: '片子资料（豆瓣简介、类型、导演、演员、片长、别名、评分与人数、海报），不依赖有没有片源',
+    params: {
+      douban_id: { maxLength: 12, description: '豆瓣条目数字编号（4 到 12 位）。与 title 二选一' },
+      title: { maxLength: 60, description: '片名，配合 year 更准。与 douban_id 二选一' },
+      year,
+      kind: { enum: [...BROWSE_KINDS], description: '可选类别提示' }
+    },
+    run: info
+  },
+  '/filters': {
+    id: 'getFilters',
+    summary: '返回各类别当前可用的类型、地区、年代、排序、家庭过滤排除类型与榜单清单',
+    params: {
+      kind: { enum: [...BROWSE_KINDS], description: '可选，只看某一类别的筛选项' }
+    },
+    run: filters
   }
 };
 
@@ -146,7 +212,12 @@ function readParams(route, query, apiKey = '') {
       values[name] = raw;
     }
   }
-  if (values.id && !catalog.parseId(values.id)) throw new ApiError(400, 'invalid_id', '片目编号无效', id.description);
+  if (values.id && !catalog.parseId(values.id) && !(route.id === 'findByPerson' && isValidDoubanId(values.id))) {
+    throw new ApiError(400, 'invalid_id', '片目编号无效', route.id === 'findByPerson' ? route.params.id.description : id.description);
+  }
+  if (route.id === 'findByPerson' && values.id && !isValidDoubanId(values.id)) {
+    throw new ApiError(400, 'invalid_parameter', '参数 id 应为 4 到 12 位豆瓣影人数字编号');
+  }
   if (values.douban_id && !isValidDoubanId(values.douban_id)) throw new ApiError(400, 'invalid_parameter', '参数 douban_id 应为 4 到 12 位数字');
   if (values.exclude) {
     const invalid = values.exclude.split(',').map(value => value.trim()).filter(Boolean).find(value => !catalog.parseId(value));
@@ -548,6 +619,73 @@ async function browse(params, { fetchText, signal }) {
     if (error instanceof ApiError) throw error;
     throw doubanUpstream(error);
   }
+}
+
+async function charts(params, { fetchText, signal }) {
+  if (!params.name) return listCharts();
+  try {
+    const result = await getChart(params, { fetchText, signal });
+    if (!result) throw new ApiError(400, 'invalid_parameter', `不支持榜单「${params.name}」`, `可选：${CHART_NAMES.join('、')}`);
+    return result;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw doubanUpstream(error);
+  }
+}
+
+async function similar(params, { fetchText, signal }) {
+  if (Boolean(params.douban_id) === Boolean(params.title)) {
+    throw new ApiError(400, 'invalid_parameter', 'douban_id 和 title 要给且只能给一个');
+  }
+  try {
+    const result = await getSimilar(params, { fetchText, signal });
+    if (result?.notFound) {
+      throw new ApiError(404, 'not_found', `豆瓣上没有找到《${params.title}》`, '检查片名或带上 year 重试，也可以先用 browse 或 charts 拿到 douban_id');
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw doubanUpstream(error);
+  }
+}
+
+async function people(params, { fetchText, signal }) {
+  if (Boolean(params.name) === Boolean(params.id)) {
+    throw new ApiError(400, 'invalid_parameter', 'name 和 id 要给且只能给一个');
+  }
+  try {
+    const result = await getPeopleWorks(params, { fetchText, signal });
+    if (result?.notFound) {
+      throw new ApiError(404, 'not_found', `没有找到影人「${params.name}」`, '检查姓名是否准确，或换用完整译名重试');
+    }
+    if (result?.ambiguous) {
+      throw new ApiError(409, 'needs_choice', `找到 ${result.candidates.length} 位同名或相近影人`, '把候选念给用户确认，再请求选中候选的 people_path', { candidates: result.candidates });
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw doubanUpstream(error);
+  }
+}
+
+async function info(params, { fetchText, signal }) {
+  if (Boolean(params.douban_id) === Boolean(params.title)) {
+    throw new ApiError(400, 'invalid_parameter', 'douban_id 和 title 要给且只能给一个');
+  }
+  try {
+    const result = await getSubjectInfo(params, { fetchText, signal });
+    if (result?.notFound) {
+      throw new ApiError(404, 'not_found', '没有找到这部片的豆瓣资料', '检查片名或带上 year 重试，也可以传 douban_id');
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw doubanUpstream(error);
+  }
+}
+
+function filters(params) {
+  return getFilters(params);
 }
 
 async function digest(value) {

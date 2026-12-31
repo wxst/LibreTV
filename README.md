@@ -277,6 +277,11 @@ curl -H "Authorization: Bearer 你的key" -G "https://你的网站/api/v1/play" 
 | `/api/v1/detail` | 简介、演员、评分、分集列表和 `poster_path` |
 | `/api/v1/poster` | 服务端代理海报图片（仅收 `id` 或 `douban_id`，可选 `width=160..600`，校验图片头/2MB/6s/SSRF） |
 | `/api/v1/browse` | 热门、分类、评分区间、多类型/排除类型、家庭友好（`family=1`）与仅可播（`playable=1`）推荐 |
+| `/api/v1/charts` | 豆瓣榜单（Top250、正在热映、实时热门电影、近期热门剧集、热门综艺、热门动画、热门纪录片等） |
+| `/api/v1/similar` | 相似片推荐（传 `douban_id` 或 `title` + `year`） |
+| `/api/v1/people` | 按演员/导演查作品（同名返回 `409 candidates`） |
+| `/api/v1/info` | 片子资料（简介、别名、片长、导演、演员、评分与人数、海报，不依赖片源） |
+| `/api/v1/filters` | 返回各 `kind` 可用类型、地区、年代、排序及榜单清单 |
 | `/api/v1/playlist` | 去掉广告的播放列表 |
 | `/api/v1/guide` | 给 agent 看的使用说明，直接放进提示词即可 |
 | `/api/v1/openapi.json` | OpenAPI 描述，可直接生成工具 |
