@@ -2,6 +2,16 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.4 - 2026-12-31
+
+### 修复与优化
+
+- **抽屉无障碍与双抽屉切换、稍后看实时刷新与搜索筛选栏防重建**：`index.html`、`css/styles.css` 与 `js/ui.js` 为 `#settingsPanel` / `#historyPanel` 接入 `inert` 与关闭态延迟 `visibility: hidden`（移除 `#historyPanel` 冲突的 `transition-transform duration-300` 防止截断滑出动画），`js/modal-accessibility.js` 包裹 IIFE 并新增 `DRAWER_CONFIGS` 与 `isAnyDrawerOpen()` 支持 Esc 关闭、打开聚焦、关闭归还焦点及双抽屉直切时继承 `previousFocus`；`js/douban.js` 与 `js/app.js` 在加入「稍后看」后立即刷新 `window.renderWatchLater?.()`，搜索筛选栏结构签名剔除高频 `count` 改为原地更新计数。
+- **设置面板折叠、自定义源全量重映射、黄滤重筛与未完结源状态**：`index.html` 将自定义 API、路由器直连规则、设置密码收敛为默认折叠的原生 `<details>`（`<summary tabindex="0">` 保证 TV 遥控器可达）；`js/app.js` 修复 `selectAllAPIs(false)` 同步清空自定义源勾选、`removeCustomApi()` 通过 `remapCustomSourceStorage()` 全量清理/重映射测速/健康/基准/自动调度（含 `disabled` 与 `replacement`）/稍后看及历史记录（全局重映射 `source=`/`source_code=` 并在命中被删源时移除条目）、切换 `yellowFilterToggle` 基于 `rawSearchResults` 即时重筛，并通过 `hasActiveSearchSnapshot` + `activeSearchCompletedSources` + `fromSearchResults` 准确区分已完成未命中与请求中/新增源；`js/ui.js` 补齐 `isUiAuthBlocked()` 与历史中文源名/自定义源名映射（`resolveHistorySourceName`）。
+- **全站主题色、占位图与页脚对齐**：将 `index.html`、`player.html`、`watch.html`、`about.html`、`diagnostics.html`、`cast.html` 与 `manifest.json` 主题色统一为 `#07070d`（与 `--lt-bg` 对齐），`about.html` 页脚对齐 `index.html` 并重编 `css/tailwind.css`；`js/douban.js` 新增 `buildPosterImageHtml()` 在空封面时渲染占位图，`service-worker.js` 移除 `/diagnostics.html` 冗余静态列表项（保留 `DYNAMIC_HTML_PATHS` 动态策略）。
+- **播放页瘦身、弹幕性能与播放器可用性/画质/统计加固**：`player.html` 剥离 56KB `js/source-health.js` 改为加载轻量 `js/source-ranking.js`（2.9KB，共享读取 `sourceHealthHistoryV1`/`sourceBenchmarkV1`）；`js/danmaku.js` 将 `DecompressionStream` 守卫下沉至 `loadQiyi()`（不影响 QQ/芒果 JSON 弹幕）、未知时长爱奇艺改为有界 3 分片懒加载、消除 `partialChunks.flat()` 并经 `WeakMap` 分片缓存实现增量 `thin()`、芒果与爱奇艺 `loadAround()` 统一在余量 `< 120s` 时预取；`js/source-availability.js` 将 `pending` 升级为引用计数订阅与共享 `AbortController` 防单卡取消误杀并发请求；`js/video-enhance.js` 增加 `onModeChange`/`art.setting.update()` 同步与 `MutationObserver` 同步暂停态亮度滤镜；`js/player-stats.js` 补齐 `tabindex="-1"`、打开聚焦、`Escape` 拦截与关闭归还焦点（新增 `test/v1104-player-danmaku.test.mjs`、`test/v1104-pwa-a11y.test.mjs`、`test/v1104-web-app-ux.test.mjs`）。
+- **配置纳管、全局重声明根治与样板/死常量清理**：`js/config-manager.js` 纳管 `sourceHostsV1` 导入导出与严格校验（继续排除 `settingsPasswordV1`，同步 `test/v195-web-simplify.test.mjs`），并将顶层 `MAX_DOUBAN_TAG_LENGTH` 重命名为 `CONFIG_MAX_DOUBAN_TAG_LENGTH` 根治与 `js/douban.js` 的全局词法重声明 `SyntaxError`（补齐全部 HTML 页面按实际 `<script src="js/...">` 顺序同上下文零冲突回归测试）；`js/password.js` 导出 `window.whenAuthReady(cb)` 并在 `await waitForPasswordReady()` 后传入 `{ waited }` 供 `js/version-check.js` 精确同步隐身状态；`js/modal-accessibility.js` 导出 `window.isElementVisible()` 供 `index-page`/`onboarding`/`ios-install`/`version-check` 复用；`js/config.js` 清理零引用死常量并暴露 `window.createImagePlaceholder`。
+
 ## 1.10.3 - 2026-12-31
 
 ### 修复与优化
