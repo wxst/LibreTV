@@ -85,6 +85,7 @@ public class MainActivity extends Activity {
     private static final String MSG_DOWNLOAD_NO_BROWSER = "未找到可打开该下载链接的应用";
     private static final String MSG_DOWNLOAD_OPEN_FAILED = "无法打开该下载链接";
     private static final String MSG_SAVE_BUSY = "已有文件保存操作正在进行，请先完成";
+    private static final String MSG_SAVE_EXPIRED = "保存状态已失效，请重新导出配置";
     private static final String MSG_SAVE_SUCCESS_PREFIX = "已保存：";
     private static final String MSG_SAVE_FALLBACK_PREFIX = "已保存到：";
     private static final String MSG_SAVE_FAILED_PREFIX = "保存失败：";
@@ -93,6 +94,7 @@ public class MainActivity extends Activity {
     private final ExecutorService discoverExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-discover"));
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-control"));
     private final ExecutorService stopExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-stop"));
+    private final ExecutorService saveExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-save-file"));
     private final Object discoverLock = new Object();
     private final AtomicInteger discoverGeneration = new AtomicInteger();
     private Future<?> activeDiscover;
@@ -110,6 +112,7 @@ public class MainActivity extends Activity {
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private ValueCallback<Uri[]> fileCallback;
     private final Object pendingSaveLock = new Object();
+    private boolean saveClosed;
     private String pendingSaveContent;
     private String pendingSaveFileName;
     private String siteUrl;
@@ -146,6 +149,7 @@ public class MainActivity extends Activity {
     private void showSetup(String error) {
         dismissErrorDialog();
         clearPendingBack();
+        clearPendingSave();
         exitFullscreen();
         currentUrl = null;
         if (webView != null) {
@@ -402,48 +406,81 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void writeSaveContentToUri(Uri targetUri, String fileName, String content) {
-        new Thread(() -> {
-            try {
-                OutputStream stream;
-                try {
-                    stream = getContentResolver().openOutputStream(targetUri, "wt");
-                } catch (IllegalArgumentException ignored) {
-                    stream = getContentResolver().openOutputStream(targetUri);
-                }
-                if (stream == null) throw new IOException("无法打开目标文件");
-                try (OutputStream out = stream) {
-                    out.write(content.getBytes(StandardCharsets.UTF_8));
-                    out.flush();
-                }
-                showToast(MSG_SAVE_SUCCESS_PREFIX + fileName);
-            } catch (Exception e) {
-                showToast(MSG_SAVE_FAILED_PREFIX + formatExceptionMessage(e));
+    static File resolveUniqueFallbackFile(File baseDir, String rawName) throws IOException {
+        if (baseDir == null) throw new IOException("存储目录不可用");
+        File canonicalBase = baseDir.getCanonicalFile();
+        String safeName = sanitizeSaveFileName(rawName);
+        File candidate = new File(canonicalBase, safeName).getCanonicalFile();
+        if (!isPathInsideDirectory(canonicalBase, candidate)) {
+            throw new IOException("文件名无效");
+        }
+        if (!candidate.exists()) return candidate;
+        int dot = safeName.lastIndexOf('.');
+        String stem = dot > 0 ? safeName.substring(0, dot) : safeName;
+        String ext = dot > 0 ? safeName.substring(dot) : "";
+        for (int index = 1; index <= 1000; index++) {
+            String suffix = " (" + index + ")";
+            int maxStemLen = Math.max(1, 120 - suffix.length() - ext.length());
+            String trimmedStem = stem.length() > maxStemLen ? stem.substring(0, maxStemLen) : stem;
+            File numbered = new File(canonicalBase, trimmedStem + suffix + ext).getCanonicalFile();
+            if (!isPathInsideDirectory(canonicalBase, numbered)) {
+                throw new IOException("文件名无效");
             }
-        }, "libretv-save-file").start();
+            if (!numbered.exists()) return numbered;
+        }
+        throw new IOException("同名文件过多，请稍后重试");
+    }
+
+    private void writeSaveContentToUri(Uri targetUri, String fileName, String content) {
+        final Context appContext = getApplicationContext();
+        try {
+            saveExecutor.execute(() -> {
+                try {
+                    OutputStream stream;
+                    try {
+                        stream = appContext.getContentResolver().openOutputStream(targetUri, "wt");
+                    } catch (IllegalArgumentException | UnsupportedOperationException ignored) {
+                        stream = appContext.getContentResolver().openOutputStream(targetUri);
+                    }
+                    if (stream == null) throw new IOException("无法打开目标文件");
+                    try (OutputStream out = stream) {
+                        out.write(content.getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    }
+                    showToast(MSG_SAVE_SUCCESS_PREFIX + fileName);
+                } catch (Exception e) {
+                    showToast(MSG_SAVE_FAILED_PREFIX + formatExceptionMessage(e));
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            showToast(MSG_SAVE_FAILED_PREFIX + formatExceptionMessage(e));
+        }
     }
 
     private void saveFileFallbackToDownloads(String fileName, String content) {
+        final Context appContext = getApplicationContext();
         final String safeName = sanitizeSaveFileName(fileName);
-        new Thread(() -> {
-            try {
-                File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                if (dir == null) throw new IOException("存储目录不可用");
-                if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建下载目录");
-                File baseDir = dir.getCanonicalFile();
-                File target = new File(baseDir, safeName).getCanonicalFile();
-                if (!isPathInsideDirectory(baseDir, target)) {
-                    throw new IOException("文件名无效");
+        try {
+            saveExecutor.execute(() -> {
+                try {
+                    File dir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir == null) throw new IOException("存储目录不可用");
+                    if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+                        throw new IOException("无法创建下载目录");
+                    }
+                    File target = resolveUniqueFallbackFile(dir, safeName);
+                    try (FileOutputStream out = new FileOutputStream(target, false)) {
+                        out.write(content.getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    }
+                    showToast(MSG_SAVE_FALLBACK_PREFIX + target.getAbsolutePath());
+                } catch (Exception e) {
+                    showToast(MSG_SAVE_FAILED_PREFIX + formatExceptionMessage(e));
                 }
-                try (FileOutputStream out = new FileOutputStream(target, false)) {
-                    out.write(content.getBytes(StandardCharsets.UTF_8));
-                    out.flush();
-                }
-                showToast(MSG_SAVE_FALLBACK_PREFIX + target.getAbsolutePath());
-            } catch (Exception e) {
-                showToast(MSG_SAVE_FAILED_PREFIX + formatExceptionMessage(e));
-            }
-        }, "libretv-save-file-fallback").start();
+            });
+        } catch (RejectedExecutionException e) {
+            showToast(MSG_SAVE_FAILED_PREFIX + formatExceptionMessage(e));
+        }
     }
 
     private void handleDownload(String url) {
@@ -456,12 +493,8 @@ public class MainActivity extends Activity {
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url.trim()));
             intent.addCategory(Intent.CATEGORY_BROWSABLE);
-            if (intent.resolveActivity(getPackageManager()) != null) {
-                startActivity(intent);
-            } else {
-                // Android 11+ 未声明 <queries> 时 resolveActivity 可能返回 null，仍尝试打开并捕获异常
-                startActivity(intent);
-            }
+            // Android 11+ 未声明 <queries> 时 resolveActivity 可能返回 null，直接尝试打开并捕获 ActivityNotFoundException
+            startActivity(intent);
         } catch (ActivityNotFoundException e) {
             showToast(MSG_DOWNLOAD_NO_BROWSER);
         } catch (Exception e) {
@@ -840,7 +873,11 @@ public class MainActivity extends Activity {
                 pendingSaveContent = null;
                 pendingSaveFileName = null;
             }
-            if (content == null || resultCode != RESULT_OK || data == null || data.getData() == null) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                return;
+            }
+            if (content == null) {
+                showToast(MSG_SAVE_EXPIRED);
                 return;
             }
             writeSaveContentToUri(data.getData(), sanitizeSaveFileName(fileName), content);
@@ -921,7 +958,6 @@ public class MainActivity extends Activity {
         flushCookies();
         dismissErrorDialog();
         clearPendingBack();
-        clearPendingSave();
         if (fileCallback != null) {
             fileCallback.onReceiveValue(null);
             fileCallback = null;
@@ -929,6 +965,11 @@ public class MainActivity extends Activity {
         exitFullscreen();
         currentUrl = null;
         main.removeCallbacksAndMessages(null);
+        synchronized (pendingSaveLock) {
+            saveClosed = true;
+            pendingSaveContent = null;
+            pendingSaveFileName = null;
+        }
         discoverGeneration.incrementAndGet();
         synchronized (discoverLock) {
             if (activeDiscover != null) {
@@ -940,6 +981,7 @@ public class MainActivity extends Activity {
         discoverExecutor.shutdownNow();
         controlExecutor.shutdownNow();
         stopExecutor.shutdownNow();
+        saveExecutor.shutdown();
         if (webView != null) {
             if (root != null) root.removeView(webView);
             webView.destroy();
@@ -995,6 +1037,9 @@ public class MainActivity extends Activity {
             final String safeName = sanitizeSaveFileName(fileName);
             final String safeMime = normalizeSaveMimeType(mimeType);
             synchronized (pendingSaveLock) {
+                if (saveClosed || isFinishing() || isDestroyed() || !isBridgeOriginAllowed()) {
+                    return false;
+                }
                 if (pendingSaveContent != null) {
                     showToast(MSG_SAVE_BUSY);
                     return true;

@@ -96,20 +96,29 @@ test('v1.10.5 MainActivity contracts cover editor action, download listener, sav
   assert.match(activity, /"blob"\.equals\(prefix\) \|\| "data"\.equals\(prefix\)/);
   assert.match(activity, /App 内暂不支持直接保存该下载，请在浏览器中打开/);
   assert.match(activity, /Intent\.ACTION_VIEW, Uri\.parse\(url\.trim\(\)\)/);
-  assert.match(activity, /intent\.resolveActivity\(getPackageManager\(\)\) != null/);
+  assert.match(activity, /Intent\.CATEGORY_BROWSABLE/);
+  assert.match(activity, /catch \(ActivityNotFoundException e\)/);
 
-  // 3. AppBridge.saveFile validates payload, sanitizes name, guards concurrency, supports TV fallback, cleans up in onDestroy
+  // 3. AppBridge.saveFile validates payload, sanitizes name, guards concurrency, serializes writes, supports TV fallback, cleans up in onDestroy
   assert.match(activity, /@JavascriptInterface\s+public boolean saveFile\(String fileName, String mimeType, String content\)/);
   assert.match(activity, /MAX_SAVE_FILE_BYTES\s*=\s*2 \* 1024 \* 1024/);
+  assert.match(activity, /saveExecutor\s*=\s*Executors\.newSingleThreadExecutor/);
+  assert.match(activity, /saveExecutor\.shutdown\(\)/);
+  assert.doesNotMatch(activity, /saveExecutor\.shutdownNow\(\)/);
   assert.match(activity, /Intent\.ACTION_CREATE_DOCUMENT/);
   assert.match(activity, /Intent\.CATEGORY_OPENABLE/);
   assert.match(activity, /Intent\.EXTRA_TITLE/);
+  assert.match(activity, /IllegalArgumentException \| UnsupportedOperationException/);
   assert.match(activity, /catch \(ActivityNotFoundException e\)/);
   assert.match(activity, /Environment\.DIRECTORY_DOWNLOADS/);
-  assert.match(activity, /isPathInsideDirectory\(baseDir, target\)/);
-  assert.match(activity, /synchronized \(pendingSaveLock\)[\s\S]{0,160}if \(pendingSaveContent != null\)/);
-  assert.match(activity, /onDestroy\(\)\s*\{[\s\S]{0,160}clearPendingSave\(\)/);
+  assert.match(activity, /!dir\.isDirectory\(\) && !dir\.mkdirs\(\) && !dir\.isDirectory\(\)/);
+  assert.match(activity, /resolveUniqueFallbackFile\(dir, safeName\)/);
+  assert.match(activity, /isPathInsideDirectory\(canonicalBase, candidate\)/);
+  assert.match(activity, /synchronized \(pendingSaveLock\)[\s\S]{0,220}if \(saveClosed \|\| isFinishing\(\) \|\| isDestroyed\(\) \|\| !isBridgeOriginAllowed\(\)\)/);
+  assert.match(activity, /showSetup\(String error\)[\s\S]{0,120}clearPendingSave\(\)/);
+  assert.match(activity, /main\.removeCallbacksAndMessages\(null\);\s*synchronized \(pendingSaveLock\)\s*\{\s*saveClosed = true;\s*pendingSaveContent = null;\s*pendingSaveFileName = null;\s*\}/);
   assert.match(activity, /requestCode == SAVE_DOCUMENT_REQUEST/);
+  assert.match(activity, /if \(content == null\)\s*\{\s*showToast\(MSG_SAVE_EXPIRED\);\s*return;\s*\}/);
 
   // 4. showSiteErrorDialog allows back navigation and cancel when view.canGoBack() is true
   assert.match(activity, /boolean canGoBack = view\.canGoBack\(\);/);

@@ -139,6 +139,40 @@ public class MainActivityBridgeTest {
     }
 
     @Test
+    public void resolveUniqueFallbackFile_avoidsOverwritesAndTraversal() throws IOException {
+        File base = temp.newFolder("fallback");
+        File first = MainActivity.resolveUniqueFallbackFile(base, "../../LibreTV-Settings.json");
+        assertEquals("LibreTV-Settings.json", first.getName());
+        assertTrue(MainActivity.isPathInsideDirectory(base, first));
+        assertTrue(first.createNewFile());
+
+        File second = MainActivity.resolveUniqueFallbackFile(base, "LibreTV-Settings.json");
+        assertEquals("LibreTV-Settings (1).json", second.getName());
+        assertTrue(second.createNewFile());
+
+        File third = MainActivity.resolveUniqueFallbackFile(base, "LibreTV-Settings.json");
+        assertEquals("LibreTV-Settings (2).json", third.getName());
+
+        File noExtFirst = MainActivity.resolveUniqueFallbackFile(base, "backup");
+        assertEquals("backup", noExtFirst.getName());
+        assertTrue(noExtFirst.createNewFile());
+        File noExtSecond = MainActivity.resolveUniqueFallbackFile(base, "backup");
+        assertEquals("backup (1)", noExtSecond.getName());
+
+        StringBuilder longName = new StringBuilder();
+        for (int i = 0; i < 130; i++) longName.append('x');
+        longName.append(".json");
+        File longFirst = MainActivity.resolveUniqueFallbackFile(base, longName.toString());
+        assertEquals(120, longFirst.getName().length());
+        assertTrue(longFirst.getName().endsWith(".json"));
+        assertTrue(longFirst.createNewFile());
+        File longSecond = MainActivity.resolveUniqueFallbackFile(base, longName.toString());
+        assertTrue(longSecond.getName().length() <= 120);
+        assertTrue(longSecond.getName().endsWith(" (1).json"));
+        assertTrue(MainActivity.isPathInsideDirectory(base, longSecond));
+    }
+
+    @Test
     public void formatExceptionMessage_fallsBackToToStringWhenNull() {
         assertEquals("", MainActivity.formatExceptionMessage(null));
         assertEquals("boom", MainActivity.formatExceptionMessage(new IOException("boom")));
