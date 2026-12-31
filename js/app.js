@@ -515,7 +515,7 @@ function restoreAddCustomApiButtons() {
 }
 
 // 更新选中的API列表
-function updateSelectedAPIs() {
+function updateSelectedAPIs({ preserveHiddenAdult = true } = {}) {
     // 获取当前已渲染的内置API复选框
     const allBuiltInCheckboxes = Array.from(document.querySelectorAll('#apiCheckboxes input'));
     const renderedBuiltInIds = new Set(allBuiltInCheckboxes.map(input => input.dataset.api).filter(Boolean));
@@ -524,12 +524,15 @@ function updateSelectedAPIs() {
         .map(input => input.dataset.api)
         .filter(Boolean);
 
-    // 黄色过滤开启时 #adultdiv 可能尚未渲染；显式保留未渲染的内置成人源 ID，使开关过滤前后持久化行为一致
-    const hiddenAdultBuiltInApis = Array.from(selectedAPIs || []).filter(apiId =>
-        !apiId.startsWith('custom_') &&
-        isAdultSourceId(apiId) &&
-        !renderedBuiltInIds.has(apiId)
-    );
+    // 黄色过滤开启时 #adultdiv 可能尚未渲染；默认显式保留未渲染的内置成人源 ID，
+    // 但在「全不选」或「全选普通资源」等明确批量重置时一并清除以保持前后行为一致
+    const hiddenAdultBuiltInApis = preserveHiddenAdult
+        ? Array.from(selectedAPIs || []).filter(apiId =>
+            !apiId.startsWith('custom_') &&
+            isAdultSourceId(apiId) &&
+            !renderedBuiltInIds.has(apiId)
+        )
+        : [];
 
     // 获取选中的自定义API
     const customApiCheckboxes = document.querySelectorAll('#customApisList input:checked');
@@ -578,7 +581,7 @@ function selectAllAPIs(selectAll = true, excludeAdult = false) {
         checkbox.checked = selectAll;
     });
 
-    updateSelectedAPIs();
+    updateSelectedAPIs({ preserveHiddenAdult: Boolean(selectAll && !excludeAdult) });
     checkAdultAPIsSelected();
 }
 
@@ -2316,7 +2319,11 @@ async function importConfig() {
             });
 
             const config = JSON.parse(content);
-            await importConfigPayload(config);
+            await importConfigPayload(config, {
+                beforeReloadPrompt: () => {
+                    document.getElementById('showImportBoxModal')?.remove?.();
+                }
+            });
             return true;
         } catch (error) {
             const message = typeof error === 'string' ? error : (error?.message || '配置文件格式错误');

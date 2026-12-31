@@ -228,15 +228,26 @@ test('V09① tv-mode back prefers window.closeDanmakuPanel and falls back to hid
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox);
 
-  // 1) Prefers window.closeDanmakuPanel when defined
+  // 1) Prefers window.closeDanmakuPanel when defined and returns true
   sandbox.closeDanmakuPanel = () => {
     closeDanmakuCalls++;
+    return true;
   };
   assert.equal(sandbox.LibreTVBack(), true);
   assert.equal(closeDanmakuCalls, 1);
   assert.equal(danmakuPanel.hidden, false, 'should delegate closing to closeDanmakuPanel without mutating hidden directly');
 
-  // 2) Falls back to danmakuPanel.hidden = true when closeDanmakuPanel is absent
+  // 2) Falls back to danmakuPanel.hidden = true when closeDanmakuPanel returns false
+  sandbox.closeDanmakuPanel = () => {
+    closeDanmakuCalls++;
+    return false;
+  };
+  assert.equal(sandbox.LibreTVBack(), true);
+  assert.equal(closeDanmakuCalls, 2);
+  assert.equal(danmakuPanel.hidden, true);
+
+  // 3) Falls back to danmakuPanel.hidden = true when closeDanmakuPanel is absent
+  danmakuPanel.hidden = false;
   delete sandbox.closeDanmakuPanel;
   assert.equal(sandbox.LibreTVBack(), true);
   assert.equal(danmakuPanel.hidden, true);
@@ -627,6 +638,84 @@ test('V28 ui.js showImportBox exposes focusable chooseFile button and cancellabl
   timerHost.tickInterval();
   assert.equal(reloaded, 1);
   assert.equal(timerHost.intervals.size, 0);
+
+  // Scoped binding: even if another modal with a duplicate #closeBoxModal is still in DOM,
+  // showImportReloadCountdown binds strictly to its own #closeBoxModal inside #messageBoxModal
+  const staleCloseBtn = createFakeElement('button', 'closeBoxModal');
+  const ownCloseBtn = createFakeElement('button', 'closeBoxModal');
+  const ownCancelBtn = createFakeElement('button', 'cancelBoxModal');
+  const ownCountdownEl = createFakeElement('span', 'countdown', { textContent: '3' });
+  let staleClicked = 0;
+  staleCloseBtn.addEventListener('click', () => { staleClicked++; });
+  byId.set('closeBoxModal', staleCloseBtn);
+  const origCreate = sandbox.document.createElement;
+  sandbox.document.createElement = tag => {
+    const el = origCreate(tag);
+    el.querySelector = sel => ({
+      '#closeBoxModal': ownCloseBtn,
+      '#cancelBoxModal': ownCancelBtn,
+      '#countdown': ownCountdownEl
+    }[sel] || null);
+    return el;
+  };
+  reloaded = 0;
+  sandbox.showImportReloadCountdown('配置文件导入成功', () => { reloaded++; });
+  await ownCloseBtn.click();
+  assert.equal(staleClicked, 0);
+  assert.equal(reloaded, 0);
+  assert.equal(timerHost.intervals.size, 0);
+  assert.equal(body.children.some(c => c.id === 'messageBoxModal'), false);
+});
+
+test('V28 app.js importConfig removes #showImportBoxModal before showing reload countdown', async () => {
+  const order = [];
+  const importModal = createFakeElement('div', 'showImportBoxModal');
+  const body = createFakeElement('body');
+  body.appendChild(importModal);
+  let capturedHandler = null;
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    URL, URLSearchParams, AbortController,
+    Date, Math, JSON, Set, Map, Array, Object, String, Number, Boolean, RegExp, Promise,
+    DEFAULT_SELECTED_APIS: [],
+    API_SITES: {},
+    PLAYER_CONFIG: { adFilteringStorage: 'adFilteringEnabled' },
+    localStorage: createMemoryStorage(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    showToast() {},
+    showImportBox: fn => { capturedHandler = fn; },
+    validateAndMigrateConfig: async cfg => ({ data: cfg.data || {}, migrationMessages: [] }),
+    applyConfigData: () => { order.push('apply'); },
+    FileReader: class {
+      readAsText(file) {
+        this.result = file._content;
+        this.onload?.();
+      }
+    },
+    window: null,
+    document: {
+      body,
+      addEventListener() {},
+      getElementById: id => (id === 'showImportBoxModal' ? body.children.find(c => c.id === id) || null : null),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: tag => createFakeElement(tag)
+    }
+  };
+  sandbox.window = {
+    addEventListener() {},
+    location: { reload: () => {} },
+    showImportReloadCountdown: () => {
+      order.push(body.children.some(c => c.id === 'showImportBoxModal') ? 'countdown-with-dup' : 'countdown-clean');
+    }
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(await readProjectFile('js/app.js'), sandbox);
+  await sandbox.importConfig();
+  const ok = await capturedHandler({ name: 'cfg.json', type: 'application/json', size: 32, _content: '{"name":"LibreTV-Settings","data":{}}' });
+  assert.equal(ok, true);
+  assert.deepEqual(order, ['apply', 'countdown-clean']);
 });
 
 // ---------------------------------------------------------------------------
@@ -675,7 +764,7 @@ test('V29 app.js retains unrendered built-in adult APIs and updates count clearl
       }[id] || null),
       querySelector: () => null,
       querySelectorAll: sel => {
-        if (sel === '#apiCheckboxes input') return [normal1Cb, normal2Cb];
+        if (sel === '#apiCheckboxes input' || sel === '#apiCheckboxes input[type="checkbox"]') return [normal1Cb, normal2Cb];
         if (sel === '#apiCheckboxes input:checked') return [normal1Cb, normal2Cb].filter(cb => cb.checked);
         return [];
       },
@@ -700,6 +789,22 @@ test('V29 app.js retains unrendered built-in adult APIs and updates count clearl
   storage.setItem('yellowFilterEnabled', 'false');
   sandbox.updateSelectedApiCount();
   assert.equal(String(selectedApiCount.textContent), '2');
+
+  // Bulk reset actions clear unrendered hidden adult APIs when #adultdiv is absent
+  storage.setItem('yellowFilterEnabled', 'true');
+  sandbox.selectAllAPIs(true, true); // 全选普通资源
+  assert.deepEqual(JSON.parse(storage.getItem('selectedAPIs')), ['normal1', 'normal2']);
+
+  // Restore hidden adult1 and test 全不选
+  storage.setItem('selectedAPIs', JSON.stringify(['normal1', 'adult1']));
+  sandbox.setSelectedApiIds(['normal1', 'adult1']);
+  sandbox.selectAllAPIs(false); // 全不选
+  assert.deepEqual(JSON.parse(storage.getItem('selectedAPIs')), []);
+
+  // Re-add hidden adult1 and confirm 全选 (without excludeAdult) still preserves it
+  sandbox.setSelectedApiIds(['normal1', 'adult1']);
+  sandbox.selectAllAPIs(true, false);
+  assert.deepEqual(JSON.parse(storage.getItem('selectedAPIs')), ['normal1', 'normal2', 'adult1']);
 });
 
 test('V29 ui.js clears watchLater and continueWatching on cross-tab localStorage.clear() (key === null)', async () => {

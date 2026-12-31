@@ -1258,7 +1258,8 @@ function showImportReloadCountdown(message, onReload = () => window.location.rel
 
     let countdown = 3;
     let cancelled = false;
-    const countdownElement = document.getElementById('countdown');
+    const findInModal = id => modal.querySelector?.(`#${id}`) || document.getElementById(id);
+    const countdownElement = findInModal('countdown');
 
     const countdownInterval = setInterval(() => {
         if (cancelled) return;
@@ -1287,8 +1288,8 @@ function showImportReloadCountdown(message, onReload = () => window.location.rel
         showToast('已取消自动刷新，可稍后手动刷新页面使配置完全生效', 'info');
     };
 
-    document.getElementById('closeBoxModal')?.addEventListener('click', cancelReload);
-    document.getElementById('cancelBoxModal')?.addEventListener('click', cancelReload);
+    findInModal('closeBoxModal')?.addEventListener('click', cancelReload);
+    findInModal('cancelBoxModal')?.addEventListener('click', cancelReload);
     modal.addEventListener('click', function (e) {
         if (e.target === modal) {
             cancelReload();

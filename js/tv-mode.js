@@ -233,9 +233,7 @@
         if (p?.setting?.show) { p.setting.show = false; return true; }
         const danmakuPanel = document.querySelector('.danmaku-panel:not([hidden])');
         if (danmakuPanel) {
-            if (typeof window.closeDanmakuPanel === 'function') {
-                window.closeDanmakuPanel();
-            } else {
+            if (typeof window.closeDanmakuPanel !== 'function' || !window.closeDanmakuPanel()) {
                 danmakuPanel.hidden = true;
             }
             return true;
