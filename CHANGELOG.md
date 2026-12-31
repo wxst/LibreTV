@@ -2,6 +2,13 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.1 - 2026-12-31
+
+### 新增与优化
+
+- **点播 API 找片与推荐 5 个新接口**：新增 `GET /api/v1/charts`（11 个豆瓣榜单：Top250、正在热映、实时热门电影、一周口碑电影榜、近期热门剧集、实时热门电视、华语/全球口碑剧集榜、热门综艺、热门动画、热门纪录片，不带 `name` 时列清单，支持 `family=1`）、`GET /api/v1/similar`（传 `douban_id` 或 `title` + `year` 查相似片）、`GET /api/v1/people`（基于 `search/movie` + `movie/{id}/credits` + `celebrity/{id}/works` 与 fail-open `subject_suggest` 按演员/导演查作品，同名影人返回 `409 candidates` + `people_path`，支持 `role`/`kind`/`sort`/`min_rating`/`family`）、`GET /api/v1/info`（独立于片源返回简介、别名、片长、导演、演员、评分与人数、海报与相似链接）、`GET /api/v1/filters`（零上游请求返回各 `kind` 可用类型、地区、年代、排序及榜单清单）。
+- **实测驱动的 `/api/v1/browse` 边界修复**：修复 `sort=score` 搭配小数 `max_rating`（如 `8.5–9.2`）时被前 120+ 条更高分片挡住的问题（改为并发合并 `[floor(min), floor(max)]` `sort=S` 与 `[floor(max), ceil(max)]` `sort=U`）；修复上游混入 `type: 'chart'` 非片目卡片导致返回数量少于 `limit` 的问题（自动补抓凑齐 `limit`）；同步更新 `/api/v1/guide`、`/api/v1/openapi.json`、`README.md` 与 `test/v110-discovery.test.mjs`。
+
 ## 1.10.0 - 2026-12-31
 
 ### 新增与优化
