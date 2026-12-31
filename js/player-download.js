@@ -21,12 +21,21 @@
     }
 
     function parseProxyUrl(rawUrl) {
-        if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
-            return window.SourceUtils.parseProxyUrl(rawUrl);
-        }
         const raw = String(rawUrl || '').trim();
         if (!raw) return null;
         const origin = getBaseOrigin();
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
+            const result = window.SourceUtils.parseProxyUrl(raw);
+            if (!result || !/^https?:\/\//i.test(String(result.targetUrl || ''))) return null;
+            if (origin && result.proxyUrl) {
+                try {
+                    if (new URL(result.proxyUrl, origin).origin !== origin) return null;
+                } catch {
+                    return null;
+                }
+            }
+            return result;
+        }
         const parseBase = origin || 'http://libretv.local';
         let parsed;
         try {
@@ -35,13 +44,12 @@
             return null;
         }
         if (!parsed.pathname.startsWith('/proxy/')) return null;
-        if (/^https?:\/\//i.test(raw) && origin && parsed.origin !== origin) return null;
-        if (/^https?:\/\//i.test(raw) && !origin) return null;
+        if (origin ? parsed.origin !== origin : /^(?:https?:)?\/\//i.test(raw)) return null;
         const encoded = parsed.pathname.slice('/proxy/'.length);
         if (!encoded) return null;
         try {
             const targetUrl = decodeURIComponent(encoded);
-            if (!targetUrl) return null;
+            if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return null;
             return { proxyUrl: origin ? parsed.href : (parsed.pathname + parsed.search + parsed.hash), targetUrl, search: parsed.search, hash: parsed.hash };
         } catch {
             return null;

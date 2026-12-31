@@ -327,7 +327,9 @@ function armLoadingHintTimer() {
                 <div class="loading-spinner"></div>
                 <div>视频加载时间较长，请耐心等待...</div>
                 <div style="font-size: 12px; color: #aaa; margin-top: 10px;">如长时间无响应，请尝试其他视频源</div>
-                <button type="button" class="loading-switch-btn error-action-primary" style="margin-top: 14px;" onclick="showResourceSwitchModal()">切换资源</button>
+                <div class="error-actions">
+                    <button type="button" class="loading-switch-btn error-action-primary" onclick="showResourceSwitchModal()">切换资源</button>
+                </div>
             `;
         }
     }, 10000);
@@ -1597,15 +1599,14 @@ function openDanmakuPanel() {
     danmakuPanel.open();
 }
 
-function closeDanmakuPanel() {
-    if (danmakuPanel?.isOpen) {
-        danmakuPanel.close();
-        return true;
-    }
-    return false;
-}
 if (typeof window.closeDanmakuPanel !== 'function') {
-    window.closeDanmakuPanel = closeDanmakuPanel;
+    window.closeDanmakuPanel = function () {
+        if (danmakuPanel?.isOpen) {
+            danmakuPanel.close();
+            return true;
+        }
+        return false;
+    };
 }
 
 function setupDanmaku() {

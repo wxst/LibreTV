@@ -261,6 +261,50 @@ ${alreadyProxied}`, proxiedMedia);
     'https://tv.example/proxy/' + encodeURIComponent('https://cdn.example/v/720/a.ts')
   );
   assert.ok(reused > 0, 'should reuse SourceUtils.parseProxyUrl');
+
+  // Non-http(s) /proxy/seg.ts and protocol-relative cross-origin //other.host/proxy/... must NOT be treated as same-origin proxied URLs
+  assert.equal(
+    logic.resolveUrl('/proxy/seg.ts', proxiedMedia),
+    'https://tv.example/proxy/' + encodeURIComponent('https://cdn.example/proxy/seg.ts')
+  );
+  assert.equal(
+    logicWithUtils.resolveUrl('/proxy/seg.ts', proxiedMedia),
+    'https://tv.example/proxy/' + encodeURIComponent('https://cdn.example/proxy/seg.ts')
+  );
+  const crossProtoRel = '//other.host/proxy/' + encodeURIComponent('https://cdn.example/v/720/a.ts');
+  assert.equal(
+    logic.resolveUrl(crossProtoRel, proxiedMedia),
+    'https://tv.example/proxy/' + encodeURIComponent('https://other.host/proxy/' + encodeURIComponent('https://cdn.example/v/720/a.ts'))
+  );
+  // Protocol-relative cross-origin URL as base must also be rejected as non-proxied
+  assert.equal(
+    logic.resolveUrl('b.ts', crossProtoRel),
+    'https://other.host/proxy/b.ts'
+  );
+  // Without origin, protocol-relative //other.host/proxy/... must not be treated as proxied either
+  const logicNoOrigin = loadWithOrigin('');
+  assert.equal(
+    logicNoOrigin.resolveUrl('b.ts', crossProtoRel),
+    'b.ts'
+  );
+  assert.equal(
+    logicNoOrigin.resolveUrl('b.ts', proxiedMedia),
+    '/proxy/' + encodeURIComponent('https://cdn.example/v/720/b.ts')
+  );
+  // SourceUtils returning cross-origin proxyUrl must be rejected
+  const logicCrossUtils = loadWithOrigin('https://tv.example', {
+    parseProxyUrl(raw) {
+      if (String(raw).startsWith('//other.host/proxy/')) {
+        return { proxyUrl: 'https:' + raw, targetUrl: decodeURIComponent(raw.slice('//other.host/proxy/'.length)) };
+      }
+      if (!String(raw).startsWith('/proxy/')) return null;
+      return { proxyUrl: 'https://tv.example' + raw, targetUrl: decodeURIComponent(String(raw).slice(7)), search: '', hash: '' };
+    }
+  });
+  assert.equal(
+    logicCrossUtils.resolveUrl(crossProtoRel, proxiedMedia),
+    'https://tv.example/proxy/' + encodeURIComponent('https://other.host/proxy/' + encodeURIComponent('https://cdn.example/v/720/a.ts'))
+  );
 });
 
 test('V07: createJob waits for in-flight writer.write before calling writer.abort on failure', async () => {
@@ -518,6 +562,23 @@ test('V09: danmaku-panel exposes window.closeDanmakuPanel returning focus to hos
   panel.open();
   panel.destroy();
   assert.equal(sandbox.window.closeDanmakuPanel(), false, 'returns false after destroy');
+
+  // player.js must NOT declare a top-level function closeDanmakuPanel() that would hoist and overwrite danmaku-panel.js
+  const playerSrc = await read('js/player.js');
+  assert.doesNotMatch(playerSrc, /^\s*function\s+closeDanmakuPanel\s*\(/m);
+  const existingClose = () => 'from-danmaku-panel';
+  const fallbackSandbox = { window: { closeDanmakuPanel: existingClose }, danmakuPanel: null };
+  const guardIdx = playerSrc.indexOf("if (typeof window.closeDanmakuPanel !== 'function')");
+  assert.ok(guardIdx > 0);
+  const guardEnd = playerSrc.indexOf('\n}', guardIdx) + 2;
+  vm.runInNewContext(playerSrc.slice(guardIdx, guardEnd), fallbackSandbox);
+  assert.equal(fallbackSandbox.window.closeDanmakuPanel, existingClose, 'must preserve danmaku-panel.js implementation');
+
+  const noPanelSandbox = { window: {}, danmakuPanel: { isOpen: true, closed: false, close() { this.isOpen = false; this.closed = true; } } };
+  vm.runInNewContext(playerSrc.slice(guardIdx, guardEnd), noPanelSandbox);
+  assert.equal(noPanelSandbox.window.closeDanmakuPanel(), true);
+  assert.equal(noPanelSandbox.danmakuPanel.closed, true);
+  assert.equal(noPanelSandbox.window.closeDanmakuPanel(), false);
 });
 
 test('V09: oncontextmenu reuses isMobilePlaybackDevice for desktop, TV, phone and iPadOS', async () => {
@@ -724,7 +785,7 @@ test('V10: 10s slow-loading hint renders switch-resource button and showError fo
   armSandbox.armLoadingHintTimer();
   assert.equal(typeof scheduledFn, 'function');
   scheduledFn();
-  assert.match(loadingEl.innerHTML, /切换资源/);
+  assert.match(loadingEl.innerHTML, /<div class="error-actions">[\s\S]*class="loading-switch-btn error-action-primary"[\s\S]*切换资源[\s\S]*<\/div>/);
   assert.match(loadingEl.innerHTML, /showResourceSwitchModal\(\)/);
 
   const focusCalls = [];
