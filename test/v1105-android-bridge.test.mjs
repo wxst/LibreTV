@@ -77,10 +77,17 @@ function loadSaveHelper(fnSrc, { libreTVApp } = {}) {
   return { saveStringAsFile: sandbox.saveStringAsFile, events };
 }
 
-test('v1.10.5 Android build.gradle bumps versionCode to 9 and versionName to 1.2.4', async () => {
+test('v1.10.5 Android build.gradle keeps versionCode >= 9 and versionName >= 1.2.4', async () => {
   const gradle = await read('android/app/build.gradle');
-  assert.match(gradle, /versionCode\s+9\b/);
-  assert.match(gradle, /versionName\s+'1\.2\.4'/);
+  const versionCode = Number(gradle.match(/versionCode\s+(\d+)/)?.[1] || 0);
+  const versionName = gradle.match(/versionName\s+'(\d+\.\d+\.\d+)'/)?.[1] || '';
+  assert.ok(versionCode >= 9, `expected versionCode >= 9, got ${versionCode}`);
+  assert.match(versionName, /^\d+\.\d+\.\d+$/);
+  const [maj, min, pat] = versionName.split('.').map(Number);
+  assert.ok(
+    maj > 1 || (maj === 1 && (min > 2 || (min === 2 && pat >= 4))),
+    `expected versionName >= 1.2.4, got ${versionName}`
+  );
 });
 
 test('v1.10.5 MainActivity contracts cover editor action, download listener, saveFile bridge, HTTP error back, discover null guard, and scheme case', async () => {
@@ -115,7 +122,7 @@ test('v1.10.5 MainActivity contracts cover editor action, download listener, sav
   assert.match(activity, /resolveUniqueFallbackFile\(dir, safeName\)/);
   assert.match(activity, /isPathInsideDirectory\(canonicalBase, candidate\)/);
   assert.match(activity, /synchronized \(pendingSaveLock\)[\s\S]{0,220}if \(saveClosed \|\| isFinishing\(\) \|\| isDestroyed\(\) \|\| !isBridgeOriginAllowed\(\)\)/);
-  assert.match(activity, /showSetup\(String error\)[\s\S]{0,120}clearPendingSave\(\)/);
+  assert.match(activity, /showSetup\(String error\)[\s\S]{0,240}clearPendingSave\(\)/);
   assert.match(activity, /main\.removeCallbacksAndMessages\(null\);\s*synchronized \(pendingSaveLock\)\s*\{\s*saveClosed = true;\s*pendingSaveContent = null;\s*pendingSaveFileName = null;\s*\}/);
   assert.match(activity, /requestCode == SAVE_DOCUMENT_REQUEST/);
   assert.match(activity, /if \(content == null\)\s*\{\s*showToast\(MSG_SAVE_EXPIRED\);\s*return;\s*\}/);

@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 只要两个权限，都是安装时自动授予的普通权限：
-         上网（打开网站、播放、给电视发投屏指令），以及在 Wi-Fi 里用组播查找电视（DLNA / UPnP）。 -->
+    <!-- 两个安装时自动授予的普通权限（上网、Wi-Fi 组播查找电视），以及按需引导开启的安装未知应用权限（应用内自更新）。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="true"
@@ -13,6 +13,12 @@
         android:theme="@style/AppTheme"
         android:networkSecurityConfig="@xml/network_security_config"
         android:hardwareAccelerated="true">
+
+        <provider
+            android:name=".ApkUpdateProvider"
+            android:authorities="${applicationId}.updateprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <activity
             android:name=".MainActivity"
