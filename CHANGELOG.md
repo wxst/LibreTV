@@ -2,6 +2,16 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.6 - 2027-01-01
+
+### 新功能
+
+- **Android Phone/TV 应用内自更新（`1.2.5` / `versionCode 10`）**：新增零外部依赖只读 `ApkUpdateProvider`（`${applicationId}.updateprovider`）与纯 Java `AppUpdater`，支持鉴权就绪后每会话自动检查同源 `/download/android-update.json`、携带登录态 Cookie 后台下载 APK（手动逐跳同源校验并禁止 HTTPS→HTTP 降级，上限 `50 MiB`）、流式 SHA-256 与精确字节数校验、以及 `PackageManager` 包名 / `versionCode` / 签名证书 SHA-256 双重校验。
+- **安装未知应用权限引导与一键覆盖安装**：Android 8+ 安装前自动检测 `canRequestPackageInstalls()` 并引导开启权限，返回后二次校验文件 SHA-256 并拉起系统安装器完成覆盖安装；启动时自动清理过期缓存与 `.part` 残留。
+- **前端更新 UI 与旧壳平滑升级**：`index.html` 与 `js/android-app.js` 在设置页 App 卡片和首页顶部横幅提供检查更新、下载进度、取消与本会话稍后提醒；对旧版 `1.2.3`/`1.2.4` 壳自动同源读取更新清单并引导下载升级至 `1.2.5`。
+- **更新清单与隐身模式兼容**：新增 `scripts/sync-android-update.mjs` 与 `npm run android-update:check` 生成/校验 `download/android-update.json`；沿用 `/download/` 路径，在 `STEALTH_MODE=1` 下对未登录请求返回 `404`。
+- **发布签名 APK**：使用官方发布签名证书重新构建并更新 `download/LibreTV.apk`（`114148` B，`1.2.5`）与 `download/LibreTV-TV.apk`（`122992` B，`1.2.5-tv`）。
+
 ## 1.10.5 - 2026-12-31
 
 ### 修复与优化

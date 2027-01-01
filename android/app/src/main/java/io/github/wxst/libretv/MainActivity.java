@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -54,6 +55,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
@@ -64,8 +66,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * LibreTV 安卓外壳：全屏 WebView 打开用户自己部署的 LibreTV 网站，并补上浏览器做不到的事：
@@ -76,6 +80,7 @@ public class MainActivity extends Activity {
     private static final String KEY_SITE = "site_url";
     private static final int FILE_CHOOSER_REQUEST = 41;
     private static final int SAVE_DOCUMENT_REQUEST = 42;
+    private static final int INSTALL_PERMISSION_REQUEST = 43;
     private static final long BACK_EVAL_TIMEOUT_MS = 1000L;
     static final int MAX_SAVE_FILE_BYTES = 2 * 1024 * 1024;
     static final String DEFAULT_SAVE_FILE_NAME = "LibreTV-Settings.json";
@@ -95,6 +100,7 @@ public class MainActivity extends Activity {
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-control"));
     private final ExecutorService stopExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-stop"));
     private final ExecutorService saveExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-save-file"));
+    private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-app-update"));
     private final Object discoverLock = new Object();
     private final AtomicInteger discoverGeneration = new AtomicInteger();
     private Future<?> activeDiscover;
@@ -105,6 +111,7 @@ public class MainActivity extends Activity {
     private FrameLayout root;
     private WebView webView;
     private AlertDialog errorDialog;
+    private AlertDialog installPermissionDialog;
     private boolean pendingBack;
     private int backRequestSeq;
     private Runnable pendingBackTimeout;
@@ -115,6 +122,16 @@ public class MainActivity extends Activity {
     private boolean saveClosed;
     private String pendingSaveContent;
     private String pendingSaveFileName;
+    private final Object updateLock = new Object();
+    private boolean updateClosed;
+    private boolean updateBusy;
+    private boolean pendingInstallAfterPermission;
+    private AppUpdater.UpdateInfo latestAvailableUpdate;
+    private String verifiedUpdateSha256;
+    private long verifiedUpdateSize;
+    private long verifiedUpdateVersionCode;
+    private final AtomicBoolean updateCancelled = new AtomicBoolean(false);
+    private final AtomicReference<HttpURLConnection> activeUpdateConn = new AtomicReference<>();
     private String siteUrl;
     private volatile String currentUrl;
 
@@ -136,6 +153,12 @@ public class MainActivity extends Activity {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
         siteUrl = prefs().getString(KEY_SITE, "");
+        final Context appContext = getApplicationContext();
+        final long currentVersionCode = appVersionCode();
+        try {
+            updateExecutor.execute(() -> AppUpdater.cleanupStaleCache(appContext, currentVersionCode));
+        } catch (RejectedExecutionException ignored) {
+        }
         if (siteUrl.isEmpty()) showSetup(null);
         else openSite();
     }
@@ -148,6 +171,8 @@ public class MainActivity extends Activity {
 
     private void showSetup(String error) {
         dismissErrorDialog();
+        dismissInstallPermissionDialog();
+        cancelActiveUpdate(false);
         clearPendingBack();
         clearPendingSave();
         exitFullscreen();
@@ -275,6 +300,17 @@ public class MainActivity extends Activity {
         if (errorDialog != null) {
             AlertDialog dialog = errorDialog;
             errorDialog = null;
+            try {
+                if (dialog.isShowing()) dialog.dismiss();
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+    }
+
+    private void dismissInstallPermissionDialog() {
+        if (installPermissionDialog != null) {
+            AlertDialog dialog = installPermissionDialog;
+            installPermissionDialog = null;
             try {
                 if (dialog.isShowing()) dialog.dismiss();
             } catch (IllegalArgumentException ignored) {
@@ -644,6 +680,159 @@ public class MainActivity extends Activity {
         }
     }
 
+    private long appVersionCode() {
+        try {
+            return AppUpdater.getLongVersionCodeCompat(getPackageManager().getPackageInfo(getPackageName(), 0));
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    private String appFlavor() {
+        return BuildConfig.IS_TV ? "tv" : "phone";
+    }
+
+    private JSONObject updatePayload(String state, AppUpdater.UpdateInfo info, int percent, long bytesRead, long totalBytes, String error, boolean manual) {
+        JSONObject payload = new JSONObject();
+        try {
+            payload.put("state", state);
+            payload.put("flavor", appFlavor());
+            payload.put("currentVersionCode", appVersionCode());
+            payload.put("currentVersionName", appVersion());
+            payload.put("manual", manual);
+            if (info != null) {
+                payload.put("versionCode", info.versionCode);
+                payload.put("versionName", info.versionName);
+                payload.put("size", info.size);
+                payload.put("notes", info.notes);
+                payload.put("updatedAt", info.updatedAt);
+                payload.put("path", info.path);
+            }
+            if (percent >= 0) payload.put("percent", percent);
+            if (bytesRead >= 0) payload.put("bytesRead", bytesRead);
+            if (totalBytes >= 0) payload.put("totalBytes", totalBytes);
+            if (error != null && !error.isEmpty()) payload.put("error", error);
+        } catch (Exception ignored) {
+        }
+        return payload;
+    }
+
+    private void callUpdatePage(JSONObject payload) {
+        String script = "window.LibreTVAppUpdate && window.LibreTVAppUpdate.onState(" + payload + ")";
+        main.post(() -> {
+            if (!isWebViewActive() || !isBridgeOriginAllowedOnMain()) return;
+            webView.evaluateJavascript(script, null);
+        });
+    }
+
+    private void cancelActiveUpdate(boolean notifyPage) {
+        updateCancelled.set(true);
+        HttpURLConnection conn = activeUpdateConn.getAndSet(null);
+        if (conn != null) {
+            try {
+                conn.disconnect();
+            } catch (Exception ignored) {
+            }
+        }
+        AppUpdater.UpdateInfo info;
+        synchronized (updateLock) {
+            info = latestAvailableUpdate;
+            updateBusy = false;
+            pendingInstallAfterPermission = false;
+        }
+        dismissInstallPermissionDialog();
+        if (notifyPage) {
+            callUpdatePage(updatePayload("cancelled", info, -1, -1, -1, "", true));
+        }
+    }
+
+    private String readWebCookie(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            String cookie = CookieManager.getInstance().getCookie(url);
+            return cookie == null ? "" : cookie;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private void requestInstallOrLaunch(AppUpdater.UpdateInfo info) {
+        if (isFinishing() || isDestroyed()) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            synchronized (updateLock) {
+                pendingInstallAfterPermission = true;
+            }
+            callUpdatePage(updatePayload("permission_required", info, 100, info.size, info.size, "", true));
+            dismissInstallPermissionDialog();
+            AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("需要允许安装更新")
+                    .setMessage("请允许 LibreTV 安装来自此应用的应用更新，授权后将自动继续安装 v" + info.versionName + "。")
+                    .setPositiveButton("去开启", (d, w) -> {
+                        try {
+                            Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName()));
+                            startActivityForResult(intent, INSTALL_PERMISSION_REQUEST);
+                        } catch (ActivityNotFoundException e) {
+                            synchronized (updateLock) {
+                                pendingInstallAfterPermission = false;
+                            }
+                            launchApkInstaller(info);
+                        } catch (Exception e) {
+                            synchronized (updateLock) {
+                                pendingInstallAfterPermission = false;
+                            }
+                            String msg = formatExceptionMessage(e);
+                            callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
+                            showToast("无法打开授权设置：" + msg);
+                        }
+                    })
+                    .setNegativeButton("取消", (d, w) -> {
+                        synchronized (updateLock) {
+                            pendingInstallAfterPermission = false;
+                        }
+                        callUpdatePage(updatePayload("cancelled", info, -1, -1, -1, "", true));
+                    })
+                    .setOnCancelListener(d -> {
+                        synchronized (updateLock) {
+                            pendingInstallAfterPermission = false;
+                        }
+                        callUpdatePage(updatePayload("cancelled", info, -1, -1, -1, "", true));
+                    })
+                    .setCancelable(true)
+                    .create();
+            installPermissionDialog = dialog;
+            dialog.setOnDismissListener(d -> {
+                if (installPermissionDialog == d) installPermissionDialog = null;
+            });
+            dialog.show();
+            return;
+        }
+        launchApkInstaller(info);
+    }
+
+    private void launchApkInstaller(AppUpdater.UpdateInfo info) {
+        if (isFinishing() || isDestroyed()) return;
+        File apkFile = ApkUpdateProvider.getUpdateFile(getApplicationContext());
+        if (!apkFile.isFile()) {
+            String msg = "更新安装包不存在，请重新下载";
+            callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
+            showToast(msg);
+            return;
+        }
+        try {
+            Uri uri = ApkUpdateProvider.getUpdateUri(getApplicationContext());
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, ApkUpdateProvider.MIME_TYPE_APK);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+            callUpdatePage(updatePayload("installing", info, 100, info.size, info.size, "", true));
+        } catch (Exception e) {
+            String msg = "无法拉起系统安装器：" + formatExceptionMessage(e);
+            callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
+            showToast(msg);
+        }
+    }
+
     static int effectivePort(URI uri) {
         if (uri == null) return -1;
         int port = uri.getPort();
@@ -883,6 +1072,54 @@ public class MainActivity extends Activity {
             writeSaveContentToUri(data.getData(), sanitizeSaveFileName(fileName), content);
             return;
         }
+        if (requestCode == INSTALL_PERMISSION_REQUEST) {
+            boolean waiting;
+            AppUpdater.UpdateInfo info;
+            String expectedSha;
+            long expectedSize;
+            long expectedVersionCode;
+            synchronized (updateLock) {
+                waiting = pendingInstallAfterPermission;
+                pendingInstallAfterPermission = false;
+                info = latestAvailableUpdate;
+                expectedSha = verifiedUpdateSha256;
+                expectedSize = verifiedUpdateSize;
+                expectedVersionCode = verifiedUpdateVersionCode;
+            }
+            if (!waiting || info == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+                String msg = "未开启允许安装应用权限，已取消更新";
+                callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
+                showToast(msg);
+                return;
+            }
+            final Context appContext = getApplicationContext();
+            final long currentVersionCode = appVersionCode();
+            try {
+                updateExecutor.execute(() -> {
+                    File apkFile = ApkUpdateProvider.getUpdateFile(appContext);
+                    if (expectedSha == null
+                            || expectedVersionCode != info.versionCode
+                            || !AppUpdater.verifyFileMatchesSha256(apkFile, expectedSize, expectedSha)) {
+                        String msg = "更新包校验已失效，请重新下载";
+                        callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
+                        showToast(msg);
+                        return;
+                    }
+                    try {
+                        AppUpdater.verifyArchiveMatchesInstalled(appContext, apkFile, currentVersionCode);
+                    } catch (IOException e) {
+                        String msg = formatExceptionMessage(e);
+                        callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
+                        showToast(msg);
+                        return;
+                    }
+                    main.post(() -> launchApkInstaller(info));
+                });
+            } catch (RejectedExecutionException ignored) {
+            }
+            return;
+        }
         super.onActivityResult(requestCode, resultCode, data);
     }
 
@@ -957,6 +1194,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         flushCookies();
         dismissErrorDialog();
+        dismissInstallPermissionDialog();
         clearPendingBack();
         if (fileCallback != null) {
             fileCallback.onReceiveValue(null);
@@ -970,6 +1208,23 @@ public class MainActivity extends Activity {
             pendingSaveContent = null;
             pendingSaveFileName = null;
         }
+        synchronized (updateLock) {
+            updateClosed = true;
+            updateBusy = false;
+            pendingInstallAfterPermission = false;
+            latestAvailableUpdate = null;
+            verifiedUpdateSha256 = null;
+            verifiedUpdateSize = 0L;
+            verifiedUpdateVersionCode = 0L;
+        }
+        updateCancelled.set(true);
+        HttpURLConnection updateConn = activeUpdateConn.getAndSet(null);
+        if (updateConn != null) {
+            try {
+                updateConn.disconnect();
+            } catch (Exception ignored) {
+            }
+        }
         discoverGeneration.incrementAndGet();
         synchronized (discoverLock) {
             if (activeDiscover != null) {
@@ -982,6 +1237,7 @@ public class MainActivity extends Activity {
         controlExecutor.shutdownNow();
         stopExecutor.shutdownNow();
         saveExecutor.shutdown();
+        updateExecutor.shutdownNow();
         if (webView != null) {
             if (root != null) root.removeView(webView);
             webView.destroy();
@@ -1004,6 +1260,184 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String version() {
             return isBridgeOriginAllowed() ? appVersion() : "";
+        }
+
+        @JavascriptInterface
+        public String appUpdateCapabilities() {
+            if (!isBridgeOriginAllowed()) return "";
+            try {
+                return new JSONObject()
+                        .put("inAppUpdate", true)
+                        .put("flavor", appFlavor())
+                        .put("versionCode", appVersionCode())
+                        .put("versionName", appVersion())
+                        .toString();
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void checkAppUpdate(boolean manual) {
+            if (!isBridgeOriginAllowed()) return;
+            flushCookies();
+            main.post(() -> {
+                if (!isWebViewActive() || !isBridgeOriginAllowedOnMain()) return;
+                final String targetSiteUrl = siteUrl;
+                final String manifestUrl = AppUpdater.resolveManifestUrl(targetSiteUrl);
+                if (manifestUrl == null) {
+                    if (manual) callUpdatePage(updatePayload("error", null, -1, -1, -1, "站点地址无效", true));
+                    return;
+                }
+                final String cookie = readWebCookie(manifestUrl);
+                final String ua = webView.getSettings().getUserAgentString();
+                final String flavor = appFlavor();
+                final String pkg = getPackageName();
+                final long currentCode = appVersionCode();
+                synchronized (updateLock) {
+                    if (updateClosed || updateBusy) return;
+                }
+                if (manual) {
+                    callUpdatePage(updatePayload("checking", null, -1, -1, -1, "", true));
+                }
+                try {
+                    updateExecutor.execute(() -> {
+                        try {
+                            AppUpdater.UpdateInfo info = AppUpdater.fetchManifest(
+                                    targetSiteUrl, flavor, pkg, cookie, ua, null, activeUpdateConn);
+                            if (AppUpdater.isNewerVersionCode(info.versionCode, currentCode)) {
+                                synchronized (updateLock) {
+                                    latestAvailableUpdate = info;
+                                }
+                                callUpdatePage(updatePayload("available", info, -1, -1, info.size, "", manual));
+                            } else {
+                                synchronized (updateLock) {
+                                    latestAvailableUpdate = null;
+                                }
+                                if (manual) {
+                                    callUpdatePage(updatePayload("up_to_date", null, -1, -1, -1, "", true));
+                                }
+                            }
+                        } catch (AppUpdater.HttpStatusException e) {
+                            if (manual) {
+                                String msg = e.statusCode == 404
+                                        ? "当前站点未提供 App 更新清单"
+                                        : formatExceptionMessage(e);
+                                callUpdatePage(updatePayload("error", null, -1, -1, -1, msg, true));
+                            }
+                        } catch (Exception e) {
+                            if (manual) {
+                                callUpdatePage(updatePayload("error", null, -1, -1, -1, formatExceptionMessage(e), true));
+                            }
+                        }
+                    });
+                } catch (RejectedExecutionException ignored) {
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void startAppUpdate() {
+            if (!isBridgeOriginAllowed()) return;
+            flushCookies();
+            main.post(() -> {
+                if (!isWebViewActive() || !isBridgeOriginAllowedOnMain()) return;
+                final AppUpdater.UpdateInfo cachedInfo;
+                synchronized (updateLock) {
+                    if (updateClosed) return;
+                    if (updateBusy) return;
+                    updateBusy = true;
+                    cachedInfo = latestAvailableUpdate;
+                }
+                updateCancelled.set(false);
+                final String targetSiteUrl = siteUrl;
+                final String manifestUrl = AppUpdater.resolveManifestUrl(targetSiteUrl);
+                final String cookie = manifestUrl != null ? readWebCookie(manifestUrl) : "";
+                final String ua = webView.getSettings().getUserAgentString();
+                final String flavor = appFlavor();
+                final String pkg = getPackageName();
+                final long currentCode = appVersionCode();
+                final Context appContext = getApplicationContext();
+                try {
+                    updateExecutor.execute(() -> {
+                        AppUpdater.UpdateInfo target = cachedInfo;
+                        try {
+                            if (target == null) {
+                                callUpdatePage(updatePayload("checking", null, -1, -1, -1, "", true));
+                                target = AppUpdater.fetchManifest(
+                                        targetSiteUrl, flavor, pkg, cookie, ua, updateCancelled, activeUpdateConn);
+                                if (!AppUpdater.isNewerVersionCode(target.versionCode, currentCode)) {
+                                    synchronized (updateLock) {
+                                        latestAvailableUpdate = null;
+                                        updateBusy = false;
+                                    }
+                                    callUpdatePage(updatePayload("up_to_date", null, -1, -1, -1, "", true));
+                                    return;
+                                }
+                                synchronized (updateLock) {
+                                    latestAvailableUpdate = target;
+                                }
+                            }
+                            final AppUpdater.UpdateInfo finalTarget = target;
+                            final String apkCookie = readWebCookie(finalTarget.apkUrl);
+                            AppUpdater.downloadAndVerifyApk(
+                                    appContext,
+                                    finalTarget,
+                                    currentCode,
+                                    targetSiteUrl,
+                                    apkCookie.isEmpty() ? cookie : apkCookie,
+                                    ua,
+                                    updateCancelled,
+                                    activeUpdateConn,
+                                    new AppUpdater.ProgressListener() {
+                                        @Override
+                                        public void onProgress(long bytesRead, long totalBytes, int percent) {
+                                            callUpdatePage(updatePayload("downloading", finalTarget, percent, bytesRead, totalBytes, "", true));
+                                        }
+
+                                        @Override
+                                        public void onVerifying() {
+                                            callUpdatePage(updatePayload("verifying", finalTarget, 100, finalTarget.size, finalTarget.size, "", true));
+                                        }
+                                    }
+                            );
+                            synchronized (updateLock) {
+                                if (updateClosed || updateCancelled.get()) {
+                                    updateBusy = false;
+                                    return;
+                                }
+                                verifiedUpdateSha256 = finalTarget.sha256;
+                                verifiedUpdateSize = finalTarget.size;
+                                verifiedUpdateVersionCode = finalTarget.versionCode;
+                                updateBusy = false;
+                            }
+                            main.post(() -> requestInstallOrLaunch(finalTarget));
+                        } catch (AppUpdater.UpdateCancelledException e) {
+                            synchronized (updateLock) {
+                                updateBusy = false;
+                            }
+                            callUpdatePage(updatePayload("cancelled", target, -1, -1, -1, "", true));
+                        } catch (Exception e) {
+                            synchronized (updateLock) {
+                                updateBusy = false;
+                            }
+                            String msg = formatExceptionMessage(e);
+                            callUpdatePage(updatePayload("error", target, -1, -1, -1, msg, true));
+                            showToast("更新失败：" + msg);
+                        }
+                    });
+                } catch (RejectedExecutionException e) {
+                    synchronized (updateLock) {
+                        updateBusy = false;
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelAppUpdate() {
+            if (!isBridgeOriginAllowed()) return;
+            main.post(() -> cancelActiveUpdate(true));
         }
 
         @JavascriptInterface
