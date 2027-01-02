@@ -182,9 +182,10 @@
             const params = getDetailApiParamsForSource(item.source_code);
             if (!params) throw new Error('API配置无效');
             const controller = new AbortController();
+            let timedOut = false;
             const onOuterAbort = () => controller.abort();
             outerSignal?.addEventListener?.('abort', onOuterAbort, { once: true });
-            const timer = setTimeout(() => controller.abort(), 8000);
+            const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 8000);
             try {
                 const response = await fetch(`/api/detail?id=${encodeURIComponent(item.vod_id)}${params}`, { signal: controller.signal });
                 if (response.status === 401) {
@@ -195,6 +196,13 @@
                 }
                 if (!response.ok) throw new Error('详情获取失败');
                 detail = await response.json();
+            } catch (error) {
+                if (timedOut && !outerSignal?.aborted) {
+                    const err = new Error('请求超时');
+                    err.status = 504;
+                    throw err;
+                }
+                throw error;
             } finally {
                 clearTimeout(timer);
                 outerSignal?.removeEventListener?.('abort', onOuterAbort);
@@ -323,7 +331,7 @@
                     setStatus('登录已过期，请重新验证');
                     return false;
                 }
-                if (error?.name === 'AbortError' || session.manual) {
+                if (error?.name === 'AbortError' || session.abortController?.signal?.aborted) {
                     if (!session.manual) {
                         session.manual = true;
                         setStatus('已取消自动选择，请选择资源或返回首页');
@@ -332,7 +340,7 @@
                     return false;
                 }
                 await session.discovery;
-                if (session.manual || session.abortController?.signal?.aborted) {
+                if (session.abortController?.signal?.aborted) {
                     session.preparing = false;
                     return false;
                 }

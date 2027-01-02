@@ -538,6 +538,145 @@ test('v1.10.9 P1-10: QuickPlay stops immediately on 401 and AbortError without a
 });
 
 // ---------------------------------------------------------------------------
+// 3b. P1-10 follow-up: multi-version manual failure expands single sources; 8s timeout retries
+// ---------------------------------------------------------------------------
+test('v1.10.9 P1-10 follow-up: manual version failure expands sources and detailFor timeout retries next candidate', async () => {
+  const [configSrc, qpSrc] = await Promise.all([read('js/config.js'), read('js/quick-play.js')]);
+
+  // Part A: multi-version manual choice where first selected copy has no playable episodes
+  {
+    const statusNode = makeMiniEl('span');
+    const statusPanel = makeMiniEl('div');
+    statusPanel._slots.set('[data-quick-status]', statusNode);
+    const choicesEl = makeMiniEl('div');
+    const elements = new Map([['quickPlayStatus', statusPanel], ['quickPlayChoices', choicesEl]]);
+    const sandbox = {
+      window: {},
+      URL,
+      URLSearchParams,
+      console,
+      AbortController,
+      location: new URL('https://tv.example/player.html?quick=1&title=潜伏'),
+      history: { replaceState() {} },
+      localStorage: makeStorage({ selectedAPIs: '["s1","s2","s3"]' }),
+      document: {
+        getElementById(id) {
+          if (!elements.has(id)) elements.set(id, makeMiniEl('div'));
+          return elements.get(id);
+        },
+        createElement: makeMiniEl
+      },
+      getApiSearchContext: source => ({ apiBaseUrl: `https://${source}.example/api` }),
+      setTimeout,
+      clearTimeout,
+      fetch: async url => {
+        const str = String(url);
+        if (str.startsWith('/api/detail')) {
+          if (str.includes('id=1') && str.includes('s1')) {
+            return { ok: true, status: 200, json: async () => ({ episodes: [] }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ episodes: ['https://cdn.example/ok.m3u8'], episodeNames: ['第1集'] }) };
+        }
+        if (str.includes('s1.example')) {
+          return { ok: true, status: 200, json: async () => ({ list: [{ vod_id: '1', vod_name: '潜伏', vod_year: '2009', type_name: '国产剧' }] }) };
+        }
+        if (str.includes('s2.example')) {
+          return { ok: true, status: 200, json: async () => ({ list: [{ vod_id: '2', vod_name: '潜伏', vod_year: '2009', type_name: '国产剧' }] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ list: [{ vod_id: '3', vod_name: '潜伏', vod_year: '2026', type_name: '剧情片' }] }) };
+      }
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(configSrc, sandbox);
+    sandbox.window.extendAPISites({ s1: { name: '源一' }, s2: { name: '源二' }, s3: { name: '源三' } });
+    vm.runInContext(qpSrc, sandbox);
+
+    const run = sandbox.window.QuickPlay.prepare();
+    const waitFor = async predicate => {
+      for (let i = 0; i < 40; i++) {
+        if (predicate()) return;
+        await new Promise(r => setTimeout(r, 5));
+      }
+      throw new Error('timed out waiting for UI state');
+    };
+
+    await waitFor(() => choicesEl.children.length === 2 && statusNode.textContent.includes('不同版本'));
+    // Pick the 2009 version (s1:1), which fails with "未找到播放地址"
+    const v2009Btn = choicesEl.children.find(btn => btn.textContent.includes('2009'));
+    assert.ok(v2009Btn);
+    v2009Btn.onclick();
+
+    // Must NOT return false silently: must show failure message and expand all single-source buttons
+    await waitFor(() => choicesEl.children.length === 3 && statusNode.textContent.includes('未找到播放地址'));
+    assert.match(statusNode.textContent, /未找到播放地址，请选择资源或返回首页/);
+    const s2Btn = choicesEl.children.find(btn => btn.textContent.includes('源二'));
+    assert.ok(s2Btn, 'single-source choices must expand after manual version failure');
+    s2Btn.onclick();
+    assert.equal(await run, true);
+  }
+
+  // Part B: detailFor() fallback 8s internal timeout throws "请求超时" (not AbortError) and retries next source
+  {
+    const statusNode = makeMiniEl('span');
+    const statusPanel = makeMiniEl('div');
+    statusPanel._slots.set('[data-quick-status]', statusNode);
+    const elements = new Map([['quickPlayStatus', statusPanel], ['quickPlayChoices', makeMiniEl('div')]]);
+    const detailCalls = [];
+    const sandbox = {
+      window: {},
+      URL,
+      URLSearchParams,
+      console,
+      AbortController,
+      location: new URL('https://tv.example/player.html?quick=1&title=Demo&year=2026&kind=movie&id=1&source=s1'),
+      history: { replaceState() {} },
+      localStorage: makeStorage({ selectedAPIs: '["s1","s2"]' }),
+      document: {
+        getElementById(id) {
+          if (!elements.has(id)) elements.set(id, makeMiniEl('div'));
+          return elements.get(id);
+        },
+        createElement: makeMiniEl
+      },
+      getApiSearchContext: source => ({ apiBaseUrl: `https://${source}.example/api` }),
+      setTimeout(fn, delay) {
+        if (delay === 8000) return setTimeout(fn, 10);
+        return setTimeout(fn, delay);
+      },
+      clearTimeout,
+      fetch: async (url, opts) => {
+        const str = String(url);
+        if (str.startsWith('/api/detail')) {
+          detailCalls.push(str);
+          if (str.includes('source=s1')) {
+            return new Promise((_res, rej) => {
+              opts.signal.addEventListener('abort', () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                rej(err);
+              }, { once: true });
+            });
+          }
+          return { ok: true, status: 200, json: async () => ({ episodes: ['https://cdn.example/s2.m3u8'], episodeNames: ['正片'] }) };
+        }
+        const id = str.includes('s1.example') ? '1' : '2';
+        return { ok: true, status: 200, json: async () => ({ list: [{ vod_id: id, vod_name: 'Demo', vod_year: '2026', type_name: '电影' }] }) };
+      }
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(configSrc, sandbox);
+    sandbox.window.extendAPISites({ s1: { name: '源一' }, s2: { name: '源二' } });
+    vm.runInContext(qpSrc, sandbox);
+
+    const ok = await sandbox.window.QuickPlay.prepare();
+    assert.equal(ok, true, '8s detail timeout must retry alternate source instead of aborting prepare()');
+    assert.equal(detailCalls.length, 2);
+    assert.match(detailCalls[0], /source=s1/);
+    assert.match(detailCalls[1], /source=s2/);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 4. P1-11: video-enhance caches isSupported() and loses probe WebGL2 context; player passes art
 // ---------------------------------------------------------------------------
 test('v1.10.9 P1-11: video-enhance caches isSupported and releases probe context; setupVideoEnhance passes art', async () => {
