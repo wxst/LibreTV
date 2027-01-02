@@ -1076,6 +1076,12 @@ function isAnyModalOpenForShortcut() {
         const el = document.getElementById(id);
         if (el && checkVisible(el)) return true;
     }
+    for (const id of ['settingsPanel', 'historyPanel']) {
+        const el = document.getElementById(id);
+        if (el && !el.hidden && el.style?.display !== 'none' && el.classList?.contains?.('show')) {
+            return true;
+        }
+    }
     const dialogs = document.querySelectorAll?.('[role="dialog"], [aria-modal="true"], .first-run-guide') || [];
     for (const el of dialogs) {
         if (checkVisible(el)) return true;

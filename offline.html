@@ -156,6 +156,7 @@
                     var searchIdx = pathname.indexOf('/s=');
                     if (searchIdx >= 0) return pathname.slice(0, searchIdx + 1) || '/';
                     var match = pathname.match(/^(.*)\/(?:index|player|watch|cast|about|diagnostics|offline)\.html$/i)
+                        || pathname.match(/^(.*)\/watch\/?$/i)
                         || pathname.match(/^(.*)\/[^/]+\.html?$/i);
                     if (match) return (match[1] || '') + '/';
                     if (pathname === '/') return '/';

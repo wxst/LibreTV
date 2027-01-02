@@ -244,6 +244,47 @@ test('v1.10.15 pwa-register.js resolves SW under subpath and rewrites root home 
   winTarget.dispatchEvent({ type: 'load' });
   assert.deepEqual(rewritten, [['href', '/libretv/']]);
   assert.equal(registeredUrl, '/libretv/service-worker.js');
+
+  // Standalone fallback (watch.html does not load js/config.js) on /watch/ and /libretv/watch/
+  for (const [href, expectedSw, expectedLinks] of [
+    ['https://tv.example/watch/', '/service-worker.js', []],
+    ['https://tv.example/libretv/watch/', '/libretv/service-worker.js', [['href', '/libretv/']]],
+    ['https://tv.example/libretv/watch', '/libretv/service-worker.js', [['href', '/libretv/']]]
+  ]) {
+    const dt = createEventTarget();
+    const wt = createEventTarget();
+    const linkUpdates = [];
+    const link = { setAttribute: (k, v) => linkUpdates.push([k, v]) };
+    let sw = '';
+    const sb = {
+      URL,
+      console,
+      document: {
+        readyState: 'loading',
+        body: { appendChild() {} },
+        getElementById: () => null,
+        querySelectorAll: sel => (sel === 'a[href="/"]' ? [link] : []),
+        addEventListener: dt.addEventListener.bind(dt)
+      },
+      navigator: {
+        serviceWorker: {
+          controller: null,
+          register: async url => { sw = url; return {}; },
+          addEventListener() {}
+        }
+      },
+      window: {
+        location: { href },
+        addEventListener: wt.addEventListener.bind(wt)
+      }
+    };
+    vm.createContext(sb);
+    vm.runInContext(src, sb);
+    dt.dispatchEvent({ type: 'DOMContentLoaded' });
+    wt.dispatchEvent({ type: 'load' });
+    assert.equal(sw, expectedSw, `SW mismatch for ${href}`);
+    assert.deepEqual(linkUpdates, expectedLinks, `link rewrite mismatch for ${href}`);
+  }
 });
 
 test('v1.10.15 android-app.js resolveSiteBasePath preserves /libretv without trailing slash', async () => {
@@ -487,9 +528,23 @@ test('v1.10.15 keyboard shortcuts (/ and Cmd/Ctrl+K), #configUrl/#addCustomApiFo
   };
 
   let vodDetailCalls = 0;
+  const settingsPanelEl = {
+    id: 'settingsPanel',
+    hidden: false,
+    style: { display: '' },
+    classList: createClassList()
+  };
+  const historyPanelEl = {
+    id: 'historyPanel',
+    hidden: false,
+    style: { display: '' },
+    classList: createClassList()
+  };
   const byId = new Map([
     ['searchInput', searchInput],
     ['modal', modalEl],
+    ['settingsPanel', settingsPanelEl],
+    ['historyPanel', historyPanelEl],
     ['addCustomApiForm', addForm],
     ['customApiIsAdult', { checked: false }],
     ['customApisList', { innerHTML: '' }],
@@ -555,7 +610,7 @@ test('v1.10.15 keyboard shortcuts (/ and Cmd/Ctrl+K), #configUrl/#addCustomApiFo
   docTarget.dispatchEvent({ type: 'keydown', key: 'k', ctrlKey: true, target: { tagName: 'BODY' }, preventDefault() {} });
   assert.equal(focusedSearch, 2);
 
-  // Ignored inside INPUT, contentEditable, authBlocked, or open modal
+  // Ignored inside INPUT, contentEditable, authBlocked, open modal, or open settings/history drawer
   docTarget.dispatchEvent({ type: 'keydown', key: '/', target: { tagName: 'INPUT' }, preventDefault() {} });
   docTarget.dispatchEvent({ type: 'keydown', key: 'k', metaKey: true, target: { tagName: 'DIV', isContentEditable: true }, preventDefault() {} });
   authBlocked = true;
@@ -564,7 +619,17 @@ test('v1.10.15 keyboard shortcuts (/ and Cmd/Ctrl+K), #configUrl/#addCustomApiFo
   modalVisible = true;
   docTarget.dispatchEvent({ type: 'keydown', key: '/', target: { tagName: 'DIV' }, preventDefault() {} });
   modalVisible = false;
+  settingsPanelEl.classList.add('show');
+  docTarget.dispatchEvent({ type: 'keydown', key: '/', target: { tagName: 'DIV' }, preventDefault() {} });
+  docTarget.dispatchEvent({ type: 'keydown', key: 'k', ctrlKey: true, target: { tagName: 'DIV' }, preventDefault() {} });
+  settingsPanelEl.classList.remove('show');
+  historyPanelEl.classList.add('show');
+  docTarget.dispatchEvent({ type: 'keydown', key: '/', target: { tagName: 'DIV' }, preventDefault() {} });
+  historyPanelEl.classList.remove('show');
   assert.equal(focusedSearch, 2);
+  // Resumes once drawers are closed
+  docTarget.dispatchEvent({ type: 'keydown', key: '/', target: { tagName: 'DIV' }, preventDefault() {} });
+  assert.equal(focusedSearch, 3);
 
   // showAddCustomApiForm scrolls into view, focuses name, binds Enter submit
   sandbox.saveCustomApi = () => { customApiSaved += 1; };
@@ -826,6 +891,27 @@ test('v1.10.15 diagnostics.html/js builds sanitized summary copy and offline.htm
   winTarget.dispatchEvent({ type: 'offline' });
   assert.equal(offlineBanner.hidden, true);
   assert.equal(retryBtn.textContent, '重试');
+
+  // Verify /watch/ and /libretv/watch/ strip watch route cleanly
+  for (const [href, expectedUpdates] of [
+    ['https://tv.example/watch/', []],
+    ['https://tv.example/libretv/watch/', [['href', '/libretv/']]]
+  ]) {
+    const wt = createEventTarget();
+    const updates = [];
+    const hl = { setAttribute: (k, v) => updates.push([k, v]) };
+    const sb = {
+      URL,
+      window: { location: { href }, addEventListener: wt.addEventListener.bind(wt) },
+      document: {
+        querySelectorAll: sel => (sel === 'a[href="/"]' ? [hl] : []),
+        getElementById: () => null
+      }
+    };
+    vm.createContext(sb);
+    vm.runInContext(scriptMatch[1], sb);
+    assert.deepEqual(updates, expectedUpdates, `offline link mismatch for ${href}`);
+  }
 });
 
 test('v1.10.15 version-check.js fetches subpath VERSION.txt and removes unreachable branch', async () => {

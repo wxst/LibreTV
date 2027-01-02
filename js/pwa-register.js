@@ -61,6 +61,7 @@
                 const searchIdx = pathname.indexOf('/s=');
                 if (searchIdx >= 0) return pathname.slice(0, searchIdx + 1) || '/';
                 const pageMatch = pathname.match(/^(.*)\/(?:index|player|watch|cast|about|diagnostics|offline)\.html$/i)
+                    || pathname.match(/^(.*)\/watch\/?$/i)
                     || pathname.match(/^(.*)\/[^/]+\.html?$/i);
                 if (pageMatch) return `${pageMatch[1] || ''}/`;
                 if (pathname === '/') return '/';
@@ -92,7 +93,9 @@
     window.addEventListener('load', () => {
         const swUrl = typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
             ? window.SourceUtils.resolveAppPath('service-worker.js')
-            : './service-worker.js';
+            : (typeof window !== 'undefined' && window.location?.href
+                ? `${getAppBasePath()}service-worker.js`
+                : './service-worker.js');
         navigator.serviceWorker.register(swUrl)
             .catch(error => {
                 console.warn('Service Worker 注册失败:', error);
