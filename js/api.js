@@ -174,7 +174,14 @@ async function fetchVodDetail(source, id, opts = {}) {
             throw createApiError('登录已过期，请重新验证', 401);
         }
         if (!response.ok) {
-            throw createApiError(`获取播放资源失败（HTTP ${response.status}）`, response.status);
+            let errorMessage = `获取播放资源失败（HTTP ${response.status}）`;
+            try {
+                const errData = await response.json();
+                if (typeof errData?.msg === 'string' && errData.msg.trim()) {
+                    errorMessage = errData.msg.trim();
+                }
+            } catch { /* 非 JSON 错误体保留泛型 HTTP 文案 */ }
+            throw createApiError(errorMessage, response.status);
         }
 
         const data = await response.json();
@@ -202,10 +209,12 @@ if (typeof window !== 'undefined') {
 // 改进的API请求处理函数
 async function handleApiRequest(url, options = {}) {
     const outerSignal = options?.signal || null;
-    const customApi = url.searchParams.get('customApi') || '';
-    const customDetail = url.searchParams.get('customDetail') || '';
+    const rawCustomApi = url.searchParams.get('customApi') || '';
+    const rawCustomDetail = url.searchParams.get('customDetail') || '';
     const defaultSource = (window.DEFAULT_SELECTED_APIS && window.DEFAULT_SELECTED_APIS[0]) || Object.keys(window.API_SITES || {})[0] || '';
     const source = url.searchParams.get('source') || defaultSource;
+    const customApi = source === 'custom' ? rawCustomApi : '';
+    const customDetail = source === 'custom' ? rawCustomDetail : '';
     let activeTimedOut = false;
     
     try {
@@ -227,7 +236,7 @@ async function handleApiRequest(url, options = {}) {
                 throw createApiError('无效的API来源', 400);
             }
             
-            const apiUrl = customApi
+            const apiUrl = source === 'custom'
                 ? `${customApi}${API_CONFIG.search.path}${encodeURIComponent(searchQuery)}`
                 : `${API_SITES[source].api}${API_CONFIG.search.path}${encodeURIComponent(searchQuery)}`;
             
@@ -316,7 +325,7 @@ async function handleApiRequest(url, options = {}) {
                 return await handleCustomApiSpecialDetail(id, customApi, outerSignal);
             }
             
-            const detailUrl = customApi
+            const detailUrl = sourceCode === 'custom'
                 ? `${customApi}${API_CONFIG.detail.path}${id}`
                 : `${API_SITES[sourceCode].api}${API_CONFIG.detail.path}${id}`;
             
@@ -499,6 +508,7 @@ function handleSpecialSourceDetail(id, sourceCode, signal) {
 (function() {
     const originalFetch = window.fetch;
     const INTERCEPTED_API_PATHS = new Set(['/api/search', '/api/detail']);
+    window.__libretvApiFetchInstalled = true;
     
     window.fetch = async function(input, init) {
         const requestUrl = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input), window.location.origin);
