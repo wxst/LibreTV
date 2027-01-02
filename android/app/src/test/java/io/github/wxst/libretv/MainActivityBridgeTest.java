@@ -179,4 +179,70 @@ public class MainActivityBridgeTest {
         RuntimeException noMsg = new RuntimeException();
         assertEquals(noMsg.toString(), MainActivity.formatExceptionMessage(noMsg));
     }
+
+    @Test
+    public void shouldKeepScreenOn_keepsTvAwakeEvenWhenWebRequestsFalse() {
+        assertTrue(MainActivity.shouldKeepScreenOn(true, true));
+        assertTrue(MainActivity.shouldKeepScreenOn(true, false));
+        assertTrue(MainActivity.shouldKeepScreenOn(false, true));
+        assertFalse(MainActivity.shouldKeepScreenOn(false, false));
+    }
+
+    @Test
+    public void pendingInstallState_enforcesTtlSiteVersionAndMetadata() {
+        String validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        long now = 1_700_000_000_000L;
+        MainActivity.PendingInstallState permissionPending = new MainActivity.PendingInstallState(
+                "https://tv.example.com/app/",
+                11L,
+                "1.2.6",
+                120_000L,
+                validSha,
+                "download/LibreTV.apk",
+                "修复验签",
+                "2027-01-02",
+                now - 60_000L,
+                MainActivity.PENDING_INSTALL_MODE_PERMISSION
+        );
+        assertTrue(MainActivity.isValidPendingInstall(permissionPending, "https://tv.example.com/app/", 10L, now));
+        AppUpdater.UpdateInfo restored = permissionPending.toUpdateInfo("phone", "io.github.wxst.libretv");
+        assertEquals("https://tv.example.com/app/download/LibreTV.apk", restored.apkUrl);
+        assertEquals(11L, restored.versionCode);
+        assertEquals("1.2.6", restored.versionName);
+
+        MainActivity.PendingInstallState backgroundPending = new MainActivity.PendingInstallState(
+                "https://tv.example.com/",
+                11L,
+                "1.2.6",
+                120_000L,
+                validSha,
+                "/download/LibreTV.apk",
+                "",
+                "2027-01-02",
+                now - MainActivity.PENDING_INSTALL_TTL_MS,
+                MainActivity.PENDING_INSTALL_MODE_BACKGROUND
+        );
+        assertTrue(MainActivity.isValidPendingInstall(backgroundPending, "https://tv.example.com/", 10L, now));
+
+        // 超过 15 分钟 TTL 失效
+        assertFalse(MainActivity.isValidPendingInstall(backgroundPending, "https://tv.example.com/", 10L, now + 1L));
+        // 已升级到同版本或更高版本时静默失效
+        assertFalse(MainActivity.isValidPendingInstall(permissionPending, "https://tv.example.com/app/", 11L, now));
+        assertFalse(MainActivity.isValidPendingInstall(permissionPending, "https://tv.example.com/app/", 12L, now));
+        // 换站或切换子路径后失效
+        assertFalse(MainActivity.isValidPendingInstall(permissionPending, "https://other.example.com/app/", 10L, now));
+        assertFalse(MainActivity.isValidPendingInstall(permissionPending, "https://tv.example.com/other/", 10L, now));
+        assertFalse(MainActivity.isValidPendingInstall(permissionPending, "", 10L, now));
+        // 非法 mode / 校验和 / 路径拒绝
+        MainActivity.PendingInstallState badMode = new MainActivity.PendingInstallState(
+                "https://tv.example.com/", 11L, "1.2.6", 120_000L, validSha, "/download/LibreTV.apk", "", "", now, "unknown");
+        assertFalse(MainActivity.isValidPendingInstall(badMode, "https://tv.example.com/", 10L, now));
+        MainActivity.PendingInstallState badSha = new MainActivity.PendingInstallState(
+                "https://tv.example.com/", 11L, "1.2.6", 120_000L, "short", "/download/LibreTV.apk", "", "", now, MainActivity.PENDING_INSTALL_MODE_PERMISSION);
+        assertFalse(MainActivity.isValidPendingInstall(badSha, "https://tv.example.com/", 10L, now));
+        MainActivity.PendingInstallState badPath = new MainActivity.PendingInstallState(
+                "https://tv.example.com/", 11L, "1.2.6", 120_000L, validSha, "https://evil.example/a.apk", "", "", now, MainActivity.PENDING_INSTALL_MODE_PERMISSION);
+        assertFalse(MainActivity.isValidPendingInstall(badPath, "https://tv.example.com/", 10L, now));
+        assertFalse(MainActivity.isValidPendingInstall(null, "https://tv.example.com/", 10L, now));
+    }
 }
