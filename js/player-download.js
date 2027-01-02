@@ -122,7 +122,11 @@
         if (!rawUri) return '';
         const rawBase = String(base || '').trim();
         const origin = getBaseOrigin();
-        const proxyPrefix = origin ? `${origin}/proxy/` : '/proxy/';
+        const rawProxyPath = typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
+            ? window.SourceUtils.resolveAppPath('proxy/')
+            : '/proxy/';
+        const proxyPath = rawProxyPath.endsWith('/') ? rawProxyPath : `${rawProxyPath}/`;
+        const proxyPrefix = origin ? `${origin}${proxyPath}` : proxyPath;
 
         // Already a same-origin /proxy/... URL: normalize against origin and never double-wrap.
         const proxiedUri = parseProxyUrl(rawUri);

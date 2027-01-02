@@ -69,7 +69,11 @@
         if (!resolved) return false;
         try {
             const parsed = new URL(resolved);
-            if (parsed.origin !== window.location.origin || !parsed.pathname.startsWith('/proxy/')) return false;
+            const rawPrefix = typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
+                ? window.SourceUtils.resolveAppPath('proxy/')
+                : '/proxy/';
+            const proxyPrefix = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
+            if (parsed.origin !== window.location.origin || (!parsed.pathname.startsWith(proxyPrefix) && !parsed.pathname.startsWith('/proxy/'))) return false;
             return Boolean(window.isPasswordProtected?.() || window.__ENV__?.PASSWORD_PROTECTED);
         } catch {
             return false;

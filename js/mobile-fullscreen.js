@@ -57,7 +57,8 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
         const duration = Number.isFinite(video.duration) ? video.duration : 0;
         if (!seeking) seek.value = duration ? String(video.currentTime / duration * 100) : '0';
         seek.disabled = !duration;
-        time.textContent = `${formatTime(video.currentTime)} / ${formatTime(duration)}`;
+        const displayTime = seeking ? getSeekTarget(duration) : video.currentTime;
+        time.textContent = `${formatTime(displayTime)} / ${formatTime(duration)}`;
     }
 
     function hideChrome() {

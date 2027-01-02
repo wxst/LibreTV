@@ -407,10 +407,11 @@ test('v1.10.15 UX-4: mobile-fullscreen seek input previews label only, change co
   assert.equal(writes, 0, 'input event must not seek video.currentTime');
   assert.equal(timeEl.textContent, '1:03:20 / 1:06:40');
 
-  // timeupdate during drag must not snap slider back
+  // timeupdate during drag must not snap slider OR preview time label back
   currentTime = 65;
   video.dispatch('timeupdate');
   assert.equal(seekEl.value, '95');
+  assert.equal(timeEl.textContent, '1:03:20 / 1:06:40');
 
   // Releasing slider (change) commits video.currentTime
   seekEl.dispatch('change');
@@ -765,7 +766,93 @@ test('v1.10.15 player modules reuse SourceUtils.isElementVisible and dedupe sele
 });
 
 // ---------------------------------------------------------------------------
-// 6. Zero top-level lexical redeclarations across player.html, watch.html, cast.html
+// 7. Subpath /proxy/ support in player-download, player-enhancements, app-cast
+// ---------------------------------------------------------------------------
+test('v1.10.15 subpath /proxy/ handling in player-download, player-enhancements, and app-cast', async () => {
+  const [dlSrc, enhSrc, castSrc] = await Promise.all([
+    read('js/player-download.js'),
+    read('js/player-enhancements.js'),
+    read('js/app-cast.js')
+  ]);
+
+  const subpathSourceUtils = {
+    resolveAppPath: rel => `/libretv/${String(rel || '').replace(/^\/+/, '')}`,
+    parseProxyUrl(raw) {
+      const parsed = new URL(String(raw || ''), 'https://tv.example');
+      if (parsed.origin !== 'https://tv.example') return null;
+      const prefix = parsed.pathname.startsWith('/libretv/proxy/')
+        ? '/libretv/proxy/'
+        : (parsed.pathname.startsWith('/proxy/') ? '/proxy/' : '');
+      if (!prefix) return null;
+      const targetUrl = decodeURIComponent(parsed.pathname.slice(prefix.length));
+      return { proxyUrl: parsed.href, targetUrl, search: parsed.search, hash: parsed.hash };
+    },
+    isSameOriginAuthUrl: () => true
+  };
+
+  // player-download.js resolveUrl preserves /libretv/proxy/ and never double-wraps
+  const dlSandbox = {
+    window: { SourceUtils: subpathSourceUtils },
+    document: { body: { appendChild() {} }, createElement: () => makeMiniEl('div') },
+    location: new URL('https://tv.example/libretv/player.html'),
+    URL,
+    Date,
+    Math,
+    AbortController,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    fetch: async () => ({ ok: true }),
+    localStorage: makeStorage()
+  };
+  dlSandbox.window.location = dlSandbox.location;
+  dlSandbox.window.document = dlSandbox.document;
+  vm.createContext(dlSandbox);
+  vm.runInContext(enhSrc, dlSandbox);
+  vm.runInContext(dlSrc, dlSandbox);
+  const proxiedPlaylist = 'https://tv.example/libretv/proxy/' + encodeURIComponent('https://cdn.example/vod/index.m3u8');
+  assert.equal(
+    dlSandbox.window.PlayerDownload.logic.resolveUrl('seg0.ts', proxiedPlaylist),
+    'https://tv.example/libretv/proxy/' + encodeURIComponent('https://cdn.example/vod/seg0.ts')
+  );
+  const alreadyProxiedSeg = '/libretv/proxy/' + encodeURIComponent('https://cdn.example/vod/seg1.ts');
+  assert.equal(
+    dlSandbox.window.PlayerDownload.logic.resolveUrl(alreadyProxiedSeg, proxiedPlaylist),
+    'https://tv.example' + alreadyProxiedSeg
+  );
+
+  // player-enhancements.js preloadTargets preserves /libretv/proxy/ and never double-wraps
+  const enhTargets = dlSandbox.window.PlayerEnhancements.preloadTargets(
+    `#EXTM3U\n#EXT-X-MAP:URI="${alreadyProxiedSeg}"\n#EXTINF:6,\nseg0.ts\n`,
+    proxiedPlaylist
+  );
+  assert.deepEqual([...enhTargets.media], [
+    'https://tv.example' + alreadyProxiedSeg,
+    '/libretv/proxy/' + encodeURIComponent('https://cdn.example/vod/seg0.ts')
+  ]);
+
+  // app-cast.js isProtectedSameOriginProxyUrl detects /libretv/proxy/ and /proxy/
+  const castSandbox = {
+    URL,
+    window: {
+      location: { origin: 'https://tv.example', href: 'https://tv.example/libretv/player.html' },
+      SourceUtils: subpathSourceUtils,
+      isPasswordProtected: () => true
+    }
+  };
+  vm.createContext(castSandbox);
+  vm.runInContext([
+    extractFunction(castSrc, 'absoluteUrl'),
+    extractFunction(castSrc, 'isProtectedSameOriginProxyUrl')
+  ].join('\n'), castSandbox);
+  assert.equal(castSandbox.isProtectedSameOriginProxyUrl(alreadyProxiedSeg), true);
+  assert.equal(castSandbox.isProtectedSameOriginProxyUrl('/proxy/https%3A%2F%2Fcdn.example%2Fa.m3u8'), true);
+  assert.equal(castSandbox.isProtectedSameOriginProxyUrl('https://cdn.example/a.m3u8'), false);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Zero top-level lexical redeclarations across player.html, watch.html, cast.html
 // ---------------------------------------------------------------------------
 test('v1.10.15 player.html, watch.html, and cast.html have zero top-level lexical redeclarations', async () => {
   for (const page of ['player.html', 'watch.html', 'cast.html']) {

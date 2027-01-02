@@ -470,13 +470,17 @@
         const lines = String(text || '').split(/\r?\n/).map(line => line.trim());
         const baseOrigin = getBaseOrigin();
         const proxiedBase = parseProxyUrl(baseUrl);
+        const rawProxyPrefix = typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
+            ? window.SourceUtils.resolveAppPath('proxy/')
+            : '/proxy/';
+        const proxyPrefix = rawProxyPrefix.endsWith('/') ? rawProxyPrefix : `${rawProxyPrefix}/`;
         const resolve = uri => {
             try {
                 const rawUri = String(uri || '').trim();
                 if (!rawUri) return '';
-                if (proxiedBase && !rawUri.startsWith('/proxy/') && !/^https?:\/\//i.test(rawUri)) {
+                if (proxiedBase && !parseProxyUrl(rawUri) && !rawUri.startsWith(proxyPrefix) && !rawUri.startsWith('/proxy/') && !/^https?:\/\//i.test(rawUri)) {
                     const absoluteTarget = new URL(rawUri, proxiedBase.targetUrl).toString();
-                    return `/proxy/${encodeURIComponent(absoluteTarget)}`;
+                    return `${proxyPrefix}${encodeURIComponent(absoluteTarget)}`;
                 }
                 const resolvedBase = new URL(baseUrl, baseOrigin);
                 return new URL(rawUri, resolvedBase).toString();
