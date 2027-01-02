@@ -86,13 +86,13 @@ test('the player offers 弹幕 in its settings, toggles with D and loads per epi
   assert.ok(html.indexOf('js/danmaku.js') < html.indexOf('js/player.js"'));
   const sw = await read('service-worker.js');
   assert.match(sw, /'\/js\/danmaku\.js'/);
-  assert.match(sw, /url\.pathname\.startsWith\('\/libs\/'\)/);
+  assert.match(sw, /(?:url\.pathname|pathname)\.startsWith\('\/libs\/'\)/);
   assert.doesNotMatch(sw, /'\/libs\/artplayer-plugin-danmuku\.js'/);
   assert.match(await read('libs/artplayer-plugin-danmuku.js'), /artplayer-plugin-danmuku\.js v5\.3\.0[\s\S]*MIT License/);
   // Other sites' /api/ paths (iQiyi's id decoder) and backend /api/auth/* or /api/v1/* are not taken for client-side API routes.
   const apiJs = await read('js/api.js');
   assert.match(apiJs, /INTERCEPTED_API_PATHS\s*=\s*new Set\(\['\/api\/search',\s*'\/api\/detail'\]\)/);
-  assert.match(apiJs, /requestUrl\.origin === window\.location\.origin && INTERCEPTED_API_PATHS\.has\(requestUrl\.pathname\)/);
+  assert.match(apiJs, /requestUrl\.origin === window\.location\.origin && INTERCEPTED_API_PATHS\.has\((?:toApiRelativePathname\()?requestUrl\.pathname\)?\)/);
 });
 
 test('danmaku text decodes HTML entities and turns platform emote codes into emoji', async () => {
