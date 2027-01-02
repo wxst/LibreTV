@@ -38,11 +38,37 @@ if [ -d "$APP/app" ] && [ ! -L "$APP/app" ]; then
   mv "$APP/app" "$legacy_dir"
   ln -s "$legacy_dir" "$APP/app"
 fi
-ln -sfn "$release_dir" "$APP/app.next"
-mv -Tf "$APP/app.next" "$APP/app"
-if [ -d "$APP/releases" ]; then
-  ls -1dt "$APP/releases"/* 2>/dev/null | tail -n +4 | xargs -r rm -rf
+
+switch_app_link() {
+  local target="$1"
+  ln -sfn "$target" "$APP/app.next"
+  mv -Tf "$APP/app.next" "$APP/app"
+}
+
+cleanup_old_releases() {
+  local releases_dir="$1" keep_current="$2" keep_prev="${3:-}"
+  [ -d "$releases_dir" ] || return 0
+  local cur_canon prev_canon entry entry_canon
+  cur_canon="$(readlink -f "$keep_current" 2>/dev/null || printf '%s' "$keep_current")"
+  prev_canon=""
+  if [ -n "$keep_prev" ]; then
+    prev_canon="$(readlink -f "$keep_prev" 2>/dev/null || printf '%s' "$keep_prev")"
+  fi
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    entry_canon="$(readlink -f "$entry" 2>/dev/null || printf '%s' "$entry")"
+    if [ "$entry_canon" = "$cur_canon" ] || { [ -n "$prev_canon" ] && [ "$entry_canon" = "$prev_canon" ]; }; then
+      continue
+    fi
+    rm -rf "$entry"
+  done < <(ls -1dt "$releases_dir"/* 2>/dev/null | tail -n +4 || true)
+}
+
+prev_target=""
+if [ -L "$APP/app" ]; then
+  prev_target="$(readlink -f "$APP/app" 2>/dev/null || true)"
 fi
+switch_app_link "$release_dir"
 
 # 没传的设置沿用原来的；API_KEY 只在第一次生成；保留其他自定义配置行、注释与空行
 old() {
@@ -131,13 +157,51 @@ UNIT
 chmod 644 "$SERVICE"
 systemctl daemon-reload
 systemctl enable -q libretv-api
-systemctl restart libretv-api
 
-echo '== 自检'
 check_host="$host"
 if [ "$check_host" = "0.0.0.0" ] || [ "$check_host" = "::" ]; then
   check_host="127.0.0.1"
 fi
+
+rollback_release() {
+  if [ -z "${prev_target:-}" ] || [ ! -d "$prev_target" ]; then
+    echo "⚠ 无可回滚的历史版本（prev_target=${prev_target:-none}）" >&2
+    return 1
+  fi
+  echo "↻ 回滚 \$APP/app 到上一个版本：$prev_target" >&2
+  switch_app_link "$prev_target"
+  if ! systemctl restart libretv-api; then
+    echo "✗ 回滚重启 libretv-api 失败" >&2
+    return 1
+  fi
+  local rb_code rb_filters
+  for _ in $(seq 20); do
+    rb_code="$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://$check_host:$port/api/v1" || true)"
+    if [ "$rb_code" = "401" ] || [ "$rb_code" = "200" ]; then
+      break
+    fi
+    sleep 1
+  done
+  if ! systemctl is-active --quiet libretv-api; then
+    echo "✗ 回滚后 libretv-api 未处于 active 状态" >&2
+    return 1
+  fi
+  rb_filters="$(printf 'header = "X-API-Key: %s"\n' "$api_key" | curl -s -K - -o /dev/null -w '%{http_code}' -m 5 "http://$check_host:$port/api/v1/filters" || true)"
+  if [ "$rb_filters" = "200" ]; then
+    echo "✓ 回滚验证成功：/api/v1/filters HTTP 200" >&2
+    return 0
+  fi
+  echo "✗ 回滚后 /api/v1/filters：HTTP ${rb_filters:-none}（预期 200）" >&2
+  return 1
+}
+
+if ! systemctl restart libretv-api; then
+  echo "✗ systemctl restart libretv-api 失败" >&2
+  rollback_release || true
+  exit 1
+fi
+
+echo '== 自检'
 # 等待服务就绪（未鉴权 GET /api/v1 按设计返回 401，收到 401 或 200 即表示已开始监听），最多等 20 秒
 for _ in $(seq 20); do
   code="$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://$check_host:$port/api/v1" || true)"
@@ -146,14 +210,21 @@ for _ in $(seq 20); do
   fi
   sleep 1
 done
-systemctl is-active --quiet libretv-api || { journalctl -u libretv-api -n 20 --no-pager; exit 1; }
+if ! systemctl is-active --quiet libretv-api; then
+  journalctl -u libretv-api -n 20 --no-pager >&2 || true
+  rollback_release || true
+  exit 1
+fi
 filters_code="$(printf 'header = "X-API-Key: %s"\n' "$api_key" | curl -s -K - -o /dev/null -w '%{http_code}' -m 5 "http://$check_host:$port/api/v1/filters" || true)"
 if [ "$filters_code" = "200" ]; then
   echo "✓ /api/v1/filters：HTTP 200"
 else
   echo "✗ /api/v1/filters：HTTP ${filters_code:-none}（预期 200）" >&2
+  rollback_release || true
   exit 1
 fi
+
+cleanup_old_releases "$APP/releases" "$release_dir" "$prev_target"
 check() {
   printf 'header = "Authorization: Bearer %s"\n' "$api_key" | curl -sS -K - -m 25 -G "http://$check_host:$port/api/v1/play" --data-urlencode "title=$1" || true
 }

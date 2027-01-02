@@ -76,7 +76,20 @@ syntax_check() {
 }
 
 health_check() {
-  local base="http://127.0.0.1:${PORT}"
+  local check_host="${HOST:-}"
+  if [ -z "$check_host" ] && [ -f "$ENV_FILE" ]; then
+    check_host="$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?HOST[[:space:]]*=[[:space:]]*//p' "$ENV_FILE" | head -n 1 | tr -d '\r' || true)"
+    check_host="${check_host%"${check_host##*[![:space:]]}"}"
+    if [[ "$check_host" =~ ^\"(.*)\"$ ]] || [[ "$check_host" =~ ^\'(.*)\'$ ]]; then
+      check_host="${BASH_REMATCH[1]}"
+    fi
+  fi
+  if [ -z "$check_host" ] || [ "$check_host" = "0.0.0.0" ] || [ "$check_host" = "::" ] || [ "$check_host" = "[::]" ]; then
+    check_host="127.0.0.1"
+  elif [[ "$check_host" == *:* ]] && [[ "$check_host" != \[*\] ]]; then
+    check_host="[${check_host}]"
+  fi
+  local base="http://${check_host}:${PORT}"
   local url="${base}/api/auth/status"
   local attempt code
   local ok=0
@@ -152,8 +165,8 @@ fi
 PREV_HEAD="$LOCAL_HEAD"
 log "Updating $APP_DIR (${BRANCH}): ${PREV_HEAD:0:7} -> ${REMOTE_HEAD:0:7}"
 
-if ! git_cmd pull --ff-only origin "$BRANCH"; then
-  log "ERROR: git pull --ff-only origin ${BRANCH} failed; leaving running service untouched." >&2
+if ! git_cmd merge --ff-only "$REMOTE_HEAD"; then
+  log "ERROR: git merge --ff-only ${REMOTE_HEAD:0:7} failed; leaving running service untouched." >&2
   exit 1
 fi
 

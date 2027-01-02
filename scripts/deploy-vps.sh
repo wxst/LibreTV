@@ -72,9 +72,15 @@ const ALLOWED_KEYS = [
   'PASSWORD',
   'API_KEY',
   'REQUEST_TIMEOUT',
+  'PROXY_IDLE_TIMEOUT',
   'PROXY_URL',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
   'BLOCKED_HOSTS',
   'BLOCKED_IP_PREFIXES',
+  'FILTERED_HEADERS',
+  'API_V1_MAX_CONCURRENT',
   'COOKIE_SECURE',
   'STEALTH_MODE',
   'SESSION_SECRET',
@@ -88,6 +94,8 @@ const ALLOWED_KEYS = [
   'USER_AGENT',
 ];
 const allowed = new Set(ALLOWED_KEYS);
+const managed = new Set(['HOST', 'PORT']);
+const unknownKeys = new Set();
 const values = new Map();
 
 function parseSystemdTokens(input) {
@@ -157,8 +165,14 @@ function formatEnvValue(val) {
 }
 
 function assignIfAllowed(key, val) {
-  if (allowed.has(key) && val !== '') {
-    values.set(key, val);
+  if (allowed.has(key)) {
+    if (val !== '') {
+      values.set(key, val);
+    }
+    return;
+  }
+  if (!managed.has(key)) {
+    unknownKeys.add(key);
   }
 }
 
@@ -200,6 +214,9 @@ for (const key of ALLOWED_KEYS) {
 lines.push('HOST=127.0.0.1');
 lines.push(`PORT=${port}`);
 fs.writeFileSync(outFile, lines.join('\n') + '\n', { mode: 0o600 });
+if (unknownKeys.size > 0) {
+  process.stderr.write(`WARN: ignoring unknown env keys: ${Array.from(unknownKeys).sort().join(', ')}\n`);
+}
 process.stdout.write(preserved.join(','));
 NODE_EOF
 preserved_keys="$(cat "$tmp_keys")"
@@ -343,11 +360,40 @@ if [ "$root_code" != "200" ]; then
 elif grep -qi '^x-powered-by:' "$root_headers"; then
   echo "FAIL: GET / leaked X-Powered-By header" >&2
   failed=1
-elif grep -qiE '[0-9a-f]{64}' "$root_body"; then
-  echo "FAIL: GET / body contains a 64-hex hash string" >&2
+elif ! "$NODE_BIN" - "$root_body" "$ENV_FILE" <<'CHECK_EOF'
+const fs = require('node:fs');
+const [bodyFile, envFile] = process.argv.slice(2);
+const body = fs.readFileSync(bodyFile, 'utf8');
+if (/window\.__ENV__\b/i.test(body) || /\bPASSWORD_HASH\b/i.test(body)) {
+  process.stderr.write('FAIL: GET / leaked window.__ENV__ or PASSWORD_HASH reference\n');
+  process.exit(1);
+}
+if (fs.existsSync(envFile)) {
+  const envText = fs.readFileSync(envFile, 'utf8');
+  let secretHash = '';
+  for (const line of envText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = trimmed.match(/^(?:export\s+)?PASSWORD_HASH\s*=\s*(.*)$/);
+    if (!match) continue;
+    let val = match[1].trim();
+    if ((val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)) {
+      val = val.slice(1, -1);
+    }
+    secretHash = val;
+    break;
+  }
+  if (secretHash && body.toLowerCase().includes(secretHash.toLowerCase())) {
+    process.stderr.write('FAIL: GET / body leaked configured PASSWORD_HASH value\n');
+    process.exit(1);
+  }
+}
+CHECK_EOF
+then
   failed=1
 else
-  echo "OK: GET / -> HTTP 200 (no X-Powered-By, no 64-hex hash)"
+  echo "OK: GET / -> HTTP 200 (no X-Powered-By, no env/hash leak)"
 fi
 rm -f "$root_headers" "$root_body"
 
