@@ -152,27 +152,44 @@
         }
     }
 
-    async function fetchApiJson(path) {
+    async function fetchApiJson(path, signal = null) {
         const requestUrl = new URL(path, window.location.origin);
-        if (typeof handleApiRequest === 'function') {
-            return JSON.parse(await handleApiRequest(requestUrl));
+        const hasApiFetch = typeof window !== 'undefined' && Boolean(window.__libretvApiFetchInstalled);
+        if (typeof fetch === 'function' && (hasApiFetch || typeof handleApiRequest !== 'function')) {
+            const linked = utils().linkSignals(signal ? [signal] : [], 12000);
+            try {
+                const response = await fetch(requestUrl.href, {
+                    headers: { Accept: 'application/json' },
+                    signal: linked.signal
+                });
+                if (!response) {
+                    throw new Error('详情请求被密码保护拦截');
+                }
+                if (response.status === 401) {
+                    window.handleAuthExpired?.();
+                    await response.body?.cancel?.().catch(() => {});
+                    throw new Error('登录已过期，请重新验证');
+                }
+                if (!response.ok) {
+                    await response.body?.cancel?.().catch(() => {});
+                    throw new Error(`详情请求失败: ${response.status}`);
+                }
+                return await response.json();
+            } catch (error) {
+                if (linked.timedOut?.()) {
+                    const timeoutError = new Error('请求超时');
+                    timeoutError.name = 'AbortError';
+                    throw timeoutError;
+                }
+                throw error;
+            } finally {
+                linked.dispose();
+            }
         }
-
-        return await fetchWithTimeout(path, { headers: { Accept: 'application/json' } }, 12000, async response => {
-            if (!response) {
-                throw new Error('详情请求被密码保护拦截');
-            }
-            if (response.status === 401) {
-                window.handleAuthExpired?.();
-                await response.body?.cancel?.().catch(() => {});
-                throw new Error('登录已过期，请重新验证');
-            }
-            if (!response.ok) {
-                await response.body?.cancel?.().catch(() => {});
-                throw new Error(`详情请求失败: ${response.status}`);
-            }
-            return await response.json();
-        });
+        if (typeof handleApiRequest === 'function') {
+            return JSON.parse(await handleApiRequest(requestUrl, signal ? { signal } : undefined));
+        }
+        throw new Error('详情请求接口不可用');
     }
 
     async function readProbeHead(response, maxBytes = 2048) {

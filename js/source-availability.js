@@ -24,7 +24,7 @@
 
     function selectedSources() {
         const ids = window.SourceUtils.getSelectedSourceIds(window.DEFAULT_SELECTED_APIS || []);
-        const normalizedIds = ids.length ? ids : (window.DEFAULT_SELECTED_APIS || []);
+        const normalizedIds = Array.isArray(ids) ? ids : [];
         const filtered = typeof window.isYellowFilterEnabled === 'function'
             ? window.isYellowFilterEnabled()
             : (() => { try { return localStorage.getItem('yellowFilterEnabled') !== 'false'; } catch { return true; } })();

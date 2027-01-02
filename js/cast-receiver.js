@@ -106,6 +106,13 @@
         }
     }
 
+    function shouldMuteAfterCastPlayRejection(error) {
+        if (typeof window.PlayerEnhancements?.shouldMuteAfterPlayRejection === 'function') {
+            return window.PlayerEnhancements.shouldMuteAfterPlayRejection(error);
+        }
+        return error?.name === 'NotAllowedError';
+    }
+
     function tryStartCastPlayback(video, generation) {
         const isCurrent = () => generation === undefined || castSourceGeneration === generation;
         const promise = video.play();
@@ -115,8 +122,14 @@
             .then(() => {
                 if (isCurrent()) setCastStatus('正在投屏播放');
             })
-            .catch(() => {
+            .catch(error => {
                 if (!isCurrent()) return;
+                if (!shouldMuteAfterCastPlayRejection(error)) {
+                    if (error?.name !== 'AbortError') {
+                        setCastStatus('投屏页面已打开，请在播放设备上点击播放');
+                    }
+                    return;
+                }
                 video.muted = true;
                 video.play()
                     .then(() => {
@@ -224,8 +237,17 @@
 
         const recovery = createCastRecovery();
         let positionRestored = false;
+        let playingConfirmed = false;
+        let progressBaseline = null;
+        let progressResetDone = false;
         let resumePosition = Number.isFinite(requestedPosition) && requestedPosition > 0 ? requestedPosition : 0;
         let abortHeadProbe = null;
+
+        const resetProgressTracking = () => {
+            playingConfirmed = false;
+            progressBaseline = null;
+            progressResetDone = false;
+        };
 
         const captureResumePosition = () => {
             const current = Number(video.currentTime || 0);
@@ -245,6 +267,7 @@
         const retryNonHls = () => {
             if (!isCurrent()) return;
             captureResumePosition();
+            resetProgressTracking();
             const step = recovery.next('networkError');
             if (step.action === 'startLoad') {
                 setCastStatus('网络波动，正在尝试恢复投屏...');
@@ -265,6 +288,7 @@
         const onError = () => {
             if (!isCurrent()) return;
             captureResumePosition();
+            resetProgressTracking();
             if (parseProxyPath(url)) {
                 cancelHeadProbe();
                 const headController = typeof AbortController === 'function' ? new AbortController() : null;
@@ -327,24 +351,48 @@
             const target = clampCastPosition(resumePosition, video.duration);
             if (target <= 0) {
                 positionRestored = true;
+                if (playingConfirmed) {
+                    const current = Number(video.currentTime || 0);
+                    if (Number.isFinite(current) && current >= 0) progressBaseline = current;
+                }
                 return;
             }
             restoreCastPosition(video, resumePosition);
             const applied = Number(video.currentTime || 0);
-            if (applied > 0 || markDoneOnFallback || Math.abs(applied - target) <= 2) {
+            if (markDoneOnFallback || Math.abs(applied - target) <= 2) {
                 positionRestored = true;
+                if (playingConfirmed && Number.isFinite(applied) && applied >= 0) {
+                    progressBaseline = applied;
+                }
+            }
+        };
+
+        const onPlaying = () => {
+            if (!isCurrent()) return;
+            playingConfirmed = true;
+            if (positionRestored) {
+                const current = Number(video.currentTime || 0);
+                if (Number.isFinite(current) && current >= 0) progressBaseline = current;
             }
         };
 
         const onTimeUpdate = () => {
             if (!isCurrent() || !positionRestored) return;
+            const current = Number(video.currentTime || 0);
+            if (playingConfirmed && !progressResetDone && Number.isFinite(current) && current >= 0) {
+                if (progressBaseline === null) {
+                    progressBaseline = current;
+                } else if (current - progressBaseline > 0.5) {
+                    progressResetDone = true;
+                    recovery.progress();
+                }
+            }
             captureResumePosition();
         };
 
         const onLoadedMetadata = () => {
             if (!isCurrent()) return;
             applyNonHlsSeek(false);
-            recovery.progress();
             tryStartCastPlayback(video, generation);
         };
 
@@ -356,12 +404,14 @@
         video.addEventListener('error', onError);
         video.addEventListener('loadedmetadata', onLoadedMetadata);
         video.addEventListener('canplay', onCanPlay);
+        video.addEventListener('playing', onPlaying);
         video.addEventListener('timeupdate', onTimeUpdate);
         castSourceCleanup = () => {
             cancelHeadProbe();
             video.removeEventListener?.('error', onError);
             video.removeEventListener?.('loadedmetadata', onLoadedMetadata);
             video.removeEventListener?.('canplay', onCanPlay);
+            video.removeEventListener?.('playing', onPlaying);
             video.removeEventListener?.('timeupdate', onTimeUpdate);
         };
         video.src = url;
