@@ -100,6 +100,14 @@
     // ---- 选择电视的面板 ----
     function renderPanel() {
         if (!panel) return;
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        const listEl = panel.querySelector('.cast-panel-list');
+        const retryBtn = panel.querySelector('.cast-panel-retry');
+        const closeBtn = panel.querySelector('.cast-panel-close');
+        const focusWasInList = Boolean(active && listEl?.contains?.(active));
+        const activeDeviceIndex = focusWasInList ? active.closest?.('.cast-device')?.dataset?.index : null;
+        const focusWasOnRetry = Boolean(active && retryBtn && (active === retryBtn || retryBtn.contains?.(active)));
+
         const list = state.devices.map((device, index) => `
             <button type="button" class="cast-device${state.device?.id === device.id ? ' is-active' : ''}" data-index="${index}">
                 <span class="cast-device-name">${escapeText(device.name)}</span>
@@ -111,8 +119,20 @@
         else if (!state.devices.length) status = '没有找到支持 DLNA 的电视或盒子。请确认设备已开机、和手机连着同一个 Wi-Fi、打开了投屏功能，然后点「重新查找」。<br>Apple TV 和 Mac 只支持苹果的 AirPlay，不支持 DLNA，这里搜不到。';
         else status = '选择要投屏的电视：';
         panel.querySelector('.cast-panel-status').innerHTML = status;
-        panel.querySelector('.cast-panel-list').innerHTML = list;
-        panel.querySelector('.cast-panel-retry').disabled = state.searching;
+        listEl.innerHTML = list;
+        retryBtn.disabled = state.searching;
+
+        if (!panel.hidden && (focusWasInList || (focusWasOnRetry && retryBtn.disabled))) {
+            let nextFocus = null;
+            if (focusWasInList && activeDeviceIndex !== null && activeDeviceIndex !== undefined) {
+                nextFocus = listEl.querySelector?.(`.cast-device[data-index="${activeDeviceIndex}"]`) || listEl.querySelector?.('.cast-device');
+            } else if (focusWasInList) {
+                nextFocus = listEl.querySelector?.('.cast-device');
+            }
+            if (!nextFocus && retryBtn && !retryBtn.disabled) nextFocus = retryBtn;
+            if (!nextFocus) nextFocus = closeBtn || panel.querySelector?.('.cast-panel');
+            focusCastElement(nextFocus);
+        }
     }
 
     function focusCastElement(element) {
@@ -443,6 +463,7 @@
     window.LibreTVCast = {
         isApp,
         open: openPanel,
+        close: closePanel,
         follow,
         stop,
         keepScreenOn,
@@ -450,4 +471,5 @@
         onDevices,
         onResult
     };
+    window.AppCast = Object.assign(window.AppCast || {}, { closePanel });
 })();

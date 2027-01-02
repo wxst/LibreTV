@@ -570,6 +570,7 @@
     async function loadQiyi({ id }, { signal, duration, from, onItems, fetched = new Set(), inFlight = new Set(), failures = null, state = null }) {
         if (typeof DecompressionStream === 'undefined') return [];
         const response = await fetch(`https://pcw-api.iq.com/api/decode/${id}?platformId=3&modeCode=intl&langCode=sg`, { signal, credentials: 'omit' });
+        if (!response.ok) return [];
         // Keep the id as text: some exceed the safe integer range of JSON numbers.
         const tvid = (await response.text()).match(/"data"\s*:\s*"?(\d{5,})/)?.[1];
         if (!tvid) return [];
