@@ -21,6 +21,9 @@ const SOURCE_POSTER_TIMEOUT_SOLO_MS = 4500;
 const POSTER_CACHE_TTL_MS = 30 * 60 * 1000;
 const POSTER_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 const POSTER_CACHE_MAX_ENTRIES = 120;
+const FALLBACK_DOUBAN_CACHE_TTL_MS = 10 * 60 * 1000;
+const FALLBACK_DOUBAN_CACHE_MAX_BYTES = 64 * 1024;
+const FALLBACK_DOUBAN_CACHE_MAX_ENTRIES = 500;
 
 const posterCache = buildByteLimitedCache({
   maxEntries: POSTER_CACHE_MAX_ENTRIES,
@@ -28,10 +31,18 @@ const posterCache = buildByteLimitedCache({
   ttlMs: POSTER_CACHE_TTL_MS
 });
 
+// 短 TTL 记录因源站图床全挂回退到豆瓣的 id -> doubanId 映射，避免后续不同 width 请求重复等死源
+const fallbackDoubanCache = buildByteLimitedCache({
+  maxEntries: FALLBACK_DOUBAN_CACHE_MAX_ENTRIES,
+  maxBytes: FALLBACK_DOUBAN_CACHE_MAX_BYTES,
+  ttlMs: FALLBACK_DOUBAN_CACHE_TTL_MS
+});
+
 const inFlightPosters = createInFlightCoalescer();
 
 export function clearPosterCache() {
   posterCache.clear();
+  fallbackDoubanCache.clear();
   inFlightPosters.clear();
 }
 
@@ -72,7 +83,7 @@ function isDoubanHost(rawUrl) {
 }
 
 async function fetchSingleImage(rawUrl, { fetchBinary, signal, timeout, maxBytes, referer }) {
-  if (!isValidPublicUrl(rawUrl)) return { ok: false, status: 403 };
+  if (!isValidPublicUrl(rawUrl)) return { ok: false, status: 403, ssrfBlocked: true };
   const started = Date.now();
   const { signal: attemptSignal, cleanup } = combineSignal(timeout, signal);
   try {
@@ -93,7 +104,12 @@ async function fetchSingleImage(rawUrl, { fetchBinary, signal, timeout, maxBytes
     if (!mime) return { ok: false, status: 0 };
     return { ok: true, bytes, mime, elapsedMs: Date.now() - started };
   } catch (error) {
-    return { ok: false, status: Number(error?.status) || 0, elapsedMs: Date.now() - started };
+    return {
+      ok: false,
+      status: Number(error?.status) || 0,
+      ssrfBlocked: Boolean(error?.ssrfBlocked || error?.cause?.ssrfBlocked),
+      elapsedMs: Date.now() - started
+    };
   } finally {
     cleanup();
   }
@@ -120,8 +136,9 @@ async function fetchValidatedImage(rawUrl, { fetchBinary, signal, timeout = POST
   if (first.ok) return { bytes: first.bytes, mime: first.mime };
 
   // 部分资源站防盗链反而拒绝带 Referer 的请求：403 时在剩余超时预算内去掉 Referer 重试一次
+  // 若是被 SSRF 拦截（如重定向到私有地址），去掉 Referer 重试无意义，直接跳过
   const remaining = timeout - (Date.now() - started);
-  if (!douban && first.status === 403 && remaining > 400 && !signal?.aborted) {
+  if (!douban && first.status === 403 && !first.ssrfBlocked && remaining > 400 && !signal?.aborted) {
     const retry = await fetchSingleImage(rawUrl, {
       fetchBinary,
       signal,
@@ -212,7 +229,9 @@ async function fetchPosterUncached({ id, douban_id: doubanId, width }, { fetchTe
 
     // 资源站图取不到时按片名 + 年份严格匹配豆瓣海报兜底，宁缺毋滥
     if (activeSignal?.aborted || remaining(4000) <= 200) return null;
-    const matched = await resolveDoubanSubjectByTitleYear(meta.title, meta.year, meta.kind, fetchText, activeSignal);
+    const matched = await resolveDoubanSubjectByTitleYear(meta.title, meta.year, meta.kind, fetchText, activeSignal, {
+      failOpen: true
+    });
     if (!matched?.posterUrl || isDefaultDoubanPoster(matched.posterUrl)) return null;
     const fallbackUrl = normalizeDoubanPosterUrl(matched.posterUrl, width) || matched.posterUrl;
     const timeout = remaining(4000);
@@ -229,6 +248,26 @@ async function fetchPosterUncached({ id, douban_id: doubanId, width }, { fetchTe
   } finally {
     cleanup();
   }
+}
+
+async function loadDoubanFallbackForSize(sizedKey, fallbackDoubanId, width, scope, context) {
+  const sizedHit = posterCache.get(sizedKey);
+  if (sizedHit) return buildPosterResponse(sizedHit);
+  const sizedResult = await inFlightPosters.run(
+    scope,
+    sizedKey,
+    reqSignal => fetchPosterUncached(
+      { douban_id: fallbackDoubanId, width },
+      { ...context, signal: reqSignal }
+    ).then(fetched => {
+      if (!fetched) return null;
+      const cached = { bytes: fetched.bytes, mime: fetched.mime, source: 'douban_fallback' };
+      posterCache.set(sizedKey, cached, cached.bytes.byteLength);
+      return cached;
+    }),
+    context?.signal
+  );
+  return sizedResult ? buildPosterResponse(sizedResult) : null;
 }
 
 export async function loadPoster(params, context) {
@@ -256,11 +295,19 @@ export async function loadPoster(params, context) {
     return result ? buildPosterResponse(result) : null;
   }
 
+  if (!id) return null;
+
   // 资源站直取图不受 width 影响，统一共用 i:${id} 缓存键；仅豆瓣缩放兜底图按尺寸分桶缓存
   const sharedKey = `i:${id}`;
   const sizedKey = `i:${id}:w${bucket}`;
   const hit = posterCache.get(sharedKey) || posterCache.get(sizedKey);
   if (hit) return buildPosterResponse(hit);
+
+  // 近期已确认源站图床失效并回退豆瓣的片目，跨尺寸直接走豆瓣缩放图，避免再次等死源超时
+  const cachedFallbackDoubanId = fallbackDoubanCache.get(id);
+  if (cachedFallbackDoubanId) {
+    return loadDoubanFallbackForSize(sizedKey, cachedFallbackDoubanId, width, scope, context);
+  }
 
   const result = await inFlightPosters.run(
     scope,
@@ -270,6 +317,9 @@ export async function loadPoster(params, context) {
         const cached = { bytes: fetched.bytes, mime: fetched.mime, source: fetched.source };
         const storeKey = fetched.source === 'source' ? sharedKey : `i:${id}:w${fetched.bucket || bucket}`;
         posterCache.set(storeKey, cached, cached.bytes.byteLength);
+        if (fetched.source === 'douban_fallback' && isValidDoubanId(fetched.doubanId)) {
+          fallbackDoubanCache.set(id, fetched.doubanId, (String(id).length + String(fetched.doubanId).length) * 2);
+        }
       }
       return fetched;
     }),
@@ -278,23 +328,7 @@ export async function loadPoster(params, context) {
 
   // 并发不同 width 共用同一次源站探测且回退到豆瓣时，若命中尺寸桶与当前请求不符，按需补拉对应尺寸的豆瓣图
   if (result && result.source === 'douban_fallback' && result.bucket && result.bucket !== bucket && result.doubanId) {
-    const sizedHit = posterCache.get(sizedKey);
-    if (sizedHit) return buildPosterResponse(sizedHit);
-    const sizedResult = await inFlightPosters.run(
-      scope,
-      sizedKey,
-      reqSignal => fetchPosterUncached(
-        { douban_id: result.doubanId, width },
-        { ...context, signal: reqSignal }
-      ).then(fetched => {
-        if (!fetched) return null;
-        const cached = { bytes: fetched.bytes, mime: fetched.mime, source: 'douban_fallback' };
-        posterCache.set(sizedKey, cached, cached.bytes.byteLength);
-        return cached;
-      }),
-      context?.signal
-    );
-    return sizedResult ? buildPosterResponse(sizedResult) : null;
+    return loadDoubanFallbackForSize(sizedKey, result.doubanId, width, scope, context);
   }
 
   return result ? buildPosterResponse(result) : null;

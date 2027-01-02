@@ -358,9 +358,14 @@ export function isHttpsWebRequest(request, parsedUrl = null) {
   return isHttpsUrl || forwardedProto === 'https';
 }
 
-export async function readBodyTextWithLimit(messageLike, maxBytes, { message = '内容过大', status, signal } = {}) {
+async function readMessageStreamWithLimit(
+  messageLike,
+  maxBytes,
+  { message = '内容过大', status, signal, errorCode, readFallback, onChunk, finalize }
+) {
   const makeError = () => {
     const err = new Error(message);
+    if (errorCode !== undefined) err.code = errorCode;
     if (status !== undefined) err.status = status;
     return err;
   };
@@ -384,18 +389,11 @@ export async function readBodyTextWithLimit(messageLike, maxBytes, { message = '
   }
 
   if (!messageLike.body || typeof messageLike.body.getReader !== 'function') {
-    const text = await messageLike.text();
-    if (signal?.aborted) throw makeAbortError();
-    if (ENCODER.encode(text).byteLength > maxBytes) {
-      throw makeError();
-    }
-    return text;
+    return readFallback({ makeError, makeAbortError });
   }
 
   const reader = messageLike.body.getReader();
-  const decoder = new TextDecoder('utf-8');
   let total = 0;
-  let text = '';
   let onAbort = null;
   const abortPromise = signal
     ? new Promise((_, reject) => {
@@ -424,18 +422,22 @@ export async function readBodyTextWithLimit(messageLike, maxBytes, { message = '
         throw makeAbortError();
       }
       if (done) break;
-      total += value.byteLength;
+      const chunk = value instanceof Uint8Array
+        ? value
+        : (ArrayBuffer.isView(value)
+            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+            : new Uint8Array(value));
+      total += chunk.byteLength;
       if (total > maxBytes) {
         await reader.cancel(message).catch(() => {});
         throw makeError();
       }
-      text += decoder.decode(value, { stream: true });
+      onChunk(chunk);
     }
     if (signal?.aborted) {
       throw makeAbortError();
     }
-    text += decoder.decode();
-    return text;
+    return finalize(total);
   } finally {
     if (signal && onAbort) {
       signal.removeEventListener('abort', onAbort);
@@ -444,91 +446,59 @@ export async function readBodyTextWithLimit(messageLike, maxBytes, { message = '
   }
 }
 
+export async function readBodyTextWithLimit(messageLike, maxBytes, { message = '内容过大', status, signal } = {}) {
+  const decoder = new TextDecoder('utf-8');
+  let text = '';
+  return readMessageStreamWithLimit(messageLike, maxBytes, {
+    message,
+    status,
+    signal,
+    async readFallback({ makeError, makeAbortError }) {
+      const bodyText = await messageLike.text();
+      if (signal?.aborted) throw makeAbortError();
+      if (ENCODER.encode(bodyText).byteLength > maxBytes) {
+        throw makeError();
+      }
+      return bodyText;
+    },
+    onChunk(chunk) {
+      text += decoder.decode(chunk, { stream: true });
+    },
+    finalize() {
+      text += decoder.decode();
+      return text;
+    }
+  });
+}
+
 export const readResponseTextWithLimit = readBodyTextWithLimit;
 
 export async function readResponseBytesWithLimit(messageLike, maxBytes, { message = '内容过大', status, signal } = {}) {
-  const makeError = () => {
-    const err = new Error(message);
-    err.code = 'too_large';
-    if (status !== undefined) err.status = status;
-    return err;
-  };
-  const makeAbortError = () => {
-    if (signal?.reason instanceof Error) return signal.reason;
-    return createTimeoutError();
-  };
-
-  if (signal?.aborted) {
-    await messageLike.body?.cancel?.(message).catch(() => {});
-    throw makeAbortError();
-  }
-
-  const rawLength = messageLike.headers?.get?.('content-length');
-  if (rawLength !== null && rawLength !== undefined && String(rawLength).trim() !== '') {
-    const declaredLength = Number(rawLength);
-    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-      await messageLike.body?.cancel?.(message).catch(() => {});
-      throw makeError();
-    }
-  }
-
-  if (!messageLike.body || typeof messageLike.body.getReader !== 'function') {
-    const buf = new Uint8Array(await messageLike.arrayBuffer());
-    if (signal?.aborted) throw makeAbortError();
-    if (buf.byteLength > maxBytes) throw makeError();
-    return buf;
-  }
-
-  const reader = messageLike.body.getReader();
   const chunks = [];
-  let total = 0;
-  let onAbort = null;
-  const abortPromise = signal
-    ? new Promise((_, reject) => {
-        onAbort = () => {
-          reject(makeAbortError());
-          reader.cancel(message).catch(() => {});
-        };
-        if (signal.aborted) {
-          onAbort();
-        } else {
-          signal.addEventListener('abort', onAbort, { once: true });
-        }
-      })
-    : null;
-  abortPromise?.catch(() => {});
-
-  try {
-    while (true) {
-      const readPromise = reader.read();
-      if (abortPromise) readPromise.catch(() => {});
-      const { done, value } = abortPromise
-        ? await Promise.race([readPromise, abortPromise])
-        : await readPromise;
+  return readMessageStreamWithLimit(messageLike, maxBytes, {
+    message,
+    status,
+    signal,
+    errorCode: 'too_large',
+    async readFallback({ makeError, makeAbortError }) {
+      const buf = new Uint8Array(await messageLike.arrayBuffer());
       if (signal?.aborted) throw makeAbortError();
-      if (done) break;
-      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
-      total += chunk.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel(message).catch(() => {});
-        throw makeError();
-      }
+      if (buf.byteLength > maxBytes) throw makeError();
+      return buf;
+    },
+    onChunk(chunk) {
       chunks.push(chunk);
+    },
+    finalize(total) {
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return out;
     }
-    if (signal?.aborted) throw makeAbortError();
-    const out = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      out.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return out;
-  } finally {
-    if (signal && onAbort) {
-      signal.removeEventListener('abort', onAbort);
-    }
-    reader.releaseLock();
-  }
+  });
 }
 
 export function buildByteLimitedCache({ maxEntries, maxBytes, ttlMs }) {

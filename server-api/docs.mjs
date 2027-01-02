@@ -83,19 +83,23 @@ play 的 \`stream\` 里有两个地址：
 const errorResponse = description => ({ description, content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } });
 const TYPES = { guide: 'text/markdown', getPlaylist: 'application/vnd.apple.mpegurl', getPoster: 'image/*' };
 const DOUBAN_ROUTES = new Set(['browseVideos', 'getCharts', 'getSimilar', 'findByPerson', 'getSubjectInfo']);
+const NOT_FOUND_ROUTES = new Set(['getVideoDetail', 'getPlayback', 'getPlaylist', 'getPoster', 'getSimilar', 'findByPerson', 'getSubjectInfo']);
+const UPSTREAM_ROUTES = new Set(['searchVideos', 'getVideoDetail', 'getPlayback', 'getPlaylist', 'browseVideos', 'getCharts', 'getSimilar', 'findByPerson', 'getSubjectInfo']);
 
 export function openapi(routes) {
   const paths = {};
   for (const [path, route] of Object.entries(routes)) {
     const type = TYPES[route.id] || 'application/json';
     const hasParams = Object.keys(route.params).length > 0;
-    const isMemoryOnly = route.id === 'getFilters';
+    const hasNotFound = NOT_FOUND_ROUTES.has(route.id);
+    const hasUpstream = UPSTREAM_ROUTES.has(route.id);
     const responseSchema = type === 'application/json'
       ? { type: 'object' }
       : (route.id === 'getPoster' ? { type: 'string', contentEncoding: 'binary' } : { type: 'string' });
+    const notFoundDesc = route.id === 'getPoster' ? '暂时取不到海报或图片无效' : '没有找到';
     const badGatewayDesc = DOUBAN_ROUTES.has(route.id)
       ? '豆瓣推荐服务暂时没有响应'
-      : (route.id === 'getPoster' ? '上游图片或豆瓣服务没有响应' : '资源站没有响应');
+      : '资源站没有响应';
     paths[path === '/' ? '/api/v1' : `/api/v1${path}`] = {
       get: {
         operationId: route.id,
@@ -117,7 +121,8 @@ export function openapi(routes) {
           500: errorResponse('服务器内部错误'),
           503: errorResponse('API 未开启（未配置有效 API_KEY）或服务当前并发繁忙'),
           ...(hasParams ? { 400: errorResponse('参数有误') } : {}),
-          ...(hasParams && !isMemoryOnly ? { 404: errorResponse('没有找到'), 502: errorResponse(badGatewayDesc) } : {}),
+          ...(hasNotFound ? { 404: errorResponse(notFoundDesc) } : {}),
+          ...(hasUpstream ? { 502: errorResponse(badGatewayDesc) } : {}),
           ...(route.id === 'getPlayback' ? { 409: errorResponse('同名或相近的片有多部，见 error.choices') } : {}),
           ...(route.id === 'findByPerson' ? { 409: errorResponse('存在同名或相近影人，见 error.candidates') } : {})
         }

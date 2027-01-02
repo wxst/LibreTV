@@ -824,15 +824,12 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
   }
 
   const isHead = req.method === 'HEAD';
-  const chain = buildDecoderChain(
-    isHead ? null : upstreamRes,
-    upstreamRes.headers?.['content-encoding']
-  );
-  const { stream: activeStream, codings, unsupported } = chain;
-  decoders = chain.decoders;
-  const isCompressed = codings.length > 0;
+  const encodingHeader = upstreamRes.headers?.['content-encoding'];
+  // 先仅校验 Content-Encoding 与声明长度，避免 502/413 拒绝路径无效创建 zlib 解码流并 pipe 上游响应
+  const encodingCheck = buildDecoderChain(null, encodingHeader);
+  const isCompressed = encodingCheck.codings.length > 0;
 
-  if (unsupported) {
+  if (encodingCheck.unsupported) {
     finished = true;
     controller.abort();
     destroyAll();
@@ -880,6 +877,10 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     }
     return;
   }
+
+  const chain = isHead ? encodingCheck : buildDecoderChain(upstreamRes, encodingHeader);
+  const { stream: activeStream } = chain;
+  decoders = chain.decoders;
 
   if (canRewriteM3u8) {
     mode = 'sniff';

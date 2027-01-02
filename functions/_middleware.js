@@ -209,13 +209,11 @@ export async function onRequest(context) {
   }
 
   const headers = new Headers(response.headers);
-  let includeNoStore = false;
+  let includeNoStore = response.status >= 400;
   let contentSecurityPolicy = '';
   if (isPureStaticHtml) {
     if (response.status === 200 || response.status === 304) {
       headers.set('Cache-Control', STATIC_HTML_CACHE_CONTROL);
-    } else if (response.status >= 400) {
-      includeNoStore = true;
     }
     if (mediaType === 'text/html' || response.status === 304) {
       contentSecurityPolicy = HTML_CSP;
