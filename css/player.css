@@ -5,6 +5,9 @@ body, html {
     height: 100%;
     background-color: #0f1622;
     color: white;
+}
+
+body {
     padding-top: 37px;
 }
 
@@ -1644,4 +1647,34 @@ input:checked + .slider:before {
     .art-video-player:not(.art-fullscreen-web):not(.art-fullscreen) .danmaku-panel .dm-slider {
         height: 88px;
     }
+}
+
+/* 资源速率测试相关样式（从 modals.css 移入，player.html 不加载 modals.css） */
+.speed-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1;
+}
+
+.speed-indicator.good {
+    color: #10b981;
+}
+
+.speed-indicator.medium {
+    color: #f59e0b;
+}
+
+.speed-indicator.poor {
+    color: #ef4444;
+}
+
+.speed-indicator.error {
+    color: #ef4444;
+}
+
+.speed-indicator.pending {
+    color: #fbbf24;
 }

@@ -95,8 +95,8 @@ function goBack(event) {
     const urlParams = new URLSearchParams(window.location.search);
     const returnUrl = urlParams.get('returnUrl');
     
-    // 只接受本站地址：javascript: 链接或外站地址都不能借「返回」打开
-    const safeReturnUrl = sameOriginUrl(returnUrl);
+    // 只接受本站非播放器地址：javascript: 链接、外站地址或播放器循环页都不能借「返回」打开
+    const safeReturnUrl = safeReturnPageUrl(returnUrl);
     if (safeReturnUrl) {
         window.location.href = safeReturnUrl;
         return;
@@ -176,6 +176,7 @@ let playerControlDensityCleanup = null; // 播放器控制栏密度事件清理�
 let castAvailabilityCleanup = null; // 投屏可用性监听清理器
 let castAvailabilityVideo = null; // 当前已绑定投屏可用性检测的 video 元素
 let hlsVideoListenersCleanup = null; // 当前 HLS 实例绑定在 video 上的事件清理器
+let interruptedSeekCleanup = null; // MP4/原生中断重试的 loadedmetadata seek 清理器
 let danmakuCleanup = null; // 弹幕 resize/fullscreen 监听清理器
 let saveHistoryTimer = null; // 延迟保存观看历史计时器
 let playNextTimer = null; // 播完后切换下一集计时器
@@ -583,6 +584,9 @@ function showAutoplayMutedNotice() {
             if (typeof isTypingTarget === 'function' && isTypingTarget(event.target)) {
                 return;
             }
+            if (typeof hasVisiblePlayerModal === 'function' && hasVisiblePlayerModal({ includeDanmaku: true })) {
+                return;
+            }
             if (art && art.video) {
                 art.muted = false;
                 art.video.muted = false;
@@ -603,7 +607,10 @@ function showAutoplayMutedNotice() {
         const target = event.target;
         const unmuteBtn = target?.closest?.('.autoplay-unmute');
         if (!unmuteBtn) {
-            if (target?.closest?.('.lt-player-topbar, .player-header-fixed, .player-header, #homeButton, #goBack, .lt-player-search, .lt-player-search-toggle, #playerSearchInput, #modal, #passwordModal, footer')) {
+            if (target?.closest?.('.lt-player-topbar, .player-header-fixed, .player-header, #homeButton, #goBack, .lt-player-search, .lt-player-search-toggle, #playerSearchInput, #modal, #passwordModal, .cast-panel-backdrop, .danmaku-panel, footer')) {
+                return;
+            }
+            if (typeof hasVisiblePlayerModal === 'function' && hasVisiblePlayerModal({ includeDanmaku: true })) {
                 return;
             }
             const playerHost = host || document.getElementById('player');
@@ -1024,6 +1031,26 @@ function getNativeCastVideoUrl(video = art?.video) {
     return currentVideoUrl || video?.currentSrc || video?.src || sourceElement?.src || '';
 }
 
+function resolveNativeCastMime(url) {
+    if (!url) return '';
+    if (isM3u8StreamUrl(url)) return 'application/x-mpegURL';
+    const proxied = typeof window !== 'undefined' ? window.PlayerUrlUtils?.parseProxyUrl?.(url) : null;
+    const candidate = proxied?.targetUrl || String(url).trim();
+    let pathname = candidate;
+    try {
+        pathname = new URL(candidate, window.location?.href || 'http://libretv.local').pathname;
+    } catch {
+        pathname = candidate.split(/[?#]/)[0];
+    }
+    const ext = (pathname.match(/\.([a-z0-9]{2,5})$/i)?.[1] || '').toLowerCase();
+    if (ext === 'mp4' || ext === 'm4v') return 'video/mp4';
+    if (ext === 'webm') return 'video/webm';
+    if (ext === 'mov') return 'video/quicktime';
+    if (ext === 'mkv') return 'video/x-matroska';
+    if (ext === 'ogv') return 'video/ogg';
+    return '';
+}
+
 function prepareVideoForNativeCast(video = art?.video, url = getNativeCastVideoUrl(video)) {
     if (!video) return '';
 
@@ -1036,13 +1063,18 @@ function prepareVideoForNativeCast(video = art?.video, url = getNativeCastVideoU
             // On Safari 17+ hls.js plays through a <source src="blob:…"> it adds itself (Managed
             // Media Source). That one must stay first and untouched, or Safari loads the playlist
             // natively and the ad filter, quality menu and stats stop working. AirPlay gets its own
-            // HLS <source> after it, which is also what lets remote playback stay enabled.
+            // <source> after it with the matching MIME type, which also lets remote playback stay enabled.
             let sourceElement = video.querySelector('source[data-native-cast]');
             if (!sourceElement) {
                 sourceElement = document.createElement('source');
                 sourceElement.dataset.nativeCast = 'true';
-                sourceElement.type = 'application/x-mpegURL';
                 video.appendChild(sourceElement);
+            }
+            const mime = resolveNativeCastMime(url);
+            if (mime) {
+                sourceElement.type = mime;
+            } else {
+                sourceElement.removeAttribute?.('type');
             }
             sourceElement.src = url;
         }
@@ -1054,8 +1086,8 @@ function prepareVideoForNativeCast(video = art?.video, url = getNativeCastVideoU
     return url || '';
 }
 
-function buildPresentationCastUrl(video = art?.video) {
-    const url = prepareVideoForNativeCast(video);
+function buildPresentationCastUrl(video = art?.video, { prepare = true } = {}) {
+    const url = prepare ? prepareVideoForNativeCast(video) : getNativeCastVideoUrl(video);
     if (!url) return '';
 
     const castUrl = new URL('cast.html', window.location.href);
@@ -1094,7 +1126,7 @@ function normalizeCastAvailability(availability) {
 }
 
 async function detectPresentationCastAvailability(video = art?.video) {
-    const castUrl = buildPresentationCastUrl(video);
+    const castUrl = buildPresentationCastUrl(video, { prepare: false });
     if (!castUrl || typeof PresentationRequest !== 'function') return false;
 
     try {
@@ -2436,6 +2468,7 @@ async function initializePageContent() {
 
                 // 更新当前URL参数
                 const url = new URL(window.location.href);
+                url.searchParams.set('url', nestedVideoUrl);
                 if (!urlParams.has('position') && nestedPosition) {
                     url.searchParams.set('position', nestedPosition);
                 }
@@ -2616,6 +2649,7 @@ async function initializePageContent() {
         saveCurrentProgress();
         clearDeferredRecommendationsLoad();
         window.PlayerRecommendations?.abort?.();
+        window.LibreTVCast?.keepScreenOn?.(false);
     });
 
     // 新增：页面隐藏（切后台/切标签）时也保存
@@ -2670,15 +2704,48 @@ function isTypingTarget(target) {
     return Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
 }
 
+function hasVisiblePlayerModal({ includeDanmaku = false } = {}) {
+    if (typeof document === 'undefined') return false;
+    const isModalVisible = typeof window !== 'undefined' && typeof window.isElementVisible === 'function'
+        ? window.isElementVisible
+        : el => Boolean(el && !el.hidden && el.style?.display !== 'none' && (el.style?.display || !el.classList?.contains?.('hidden')));
+    const isEffectivelyVisible = el => {
+        if (!el) return false;
+        let node = el;
+        while (node && node.nodeType !== 9) {
+            if (!isModalVisible(node)) return false;
+            node = node.parentElement;
+        }
+        return true;
+    };
+    if (typeof document.querySelectorAll === 'function') {
+        const selector = includeDanmaku
+            ? '[aria-modal="true"], .cast-panel-backdrop, .danmaku-panel'
+            : '[aria-modal="true"], .cast-panel-backdrop';
+        const modalNodes = document.querySelectorAll(selector);
+        for (const node of modalNodes) {
+            if (isEffectivelyVisible(node)) return true;
+        }
+    }
+    if (typeof document.getElementById === 'function') {
+        if (['modal', 'passwordModal', 'messageBoxModal'].some(id => isEffectivelyVisible(document.getElementById(id)))) return true;
+    }
+    return false;
+}
+
 function stopArrowBoost() {
+    const hadTimer = Boolean(arrowHoldTimer);
     clearTimeout(arrowHoldTimer);
     arrowHoldTimer = null;
-    if (arrowBoostRate !== null && art) {
+    const hadBoost = arrowBoostRate !== null;
+    if (hadBoost && art) {
         art.playbackRate = arrowBoostRate;
         showShortcutHint(`${arrowBoostRate === 1 ? '正常' : arrowBoostRate + ' 倍'}速度`, 'right');
     }
     arrowBoostRate = null;
-    setTimeout(() => { temporaryRateActive = false; }, 50);
+    if (hadBoost || hadTimer || (typeof temporaryRateActive !== 'undefined' && temporaryRateActive)) {
+        setTimeout(() => { temporaryRateActive = false; }, 50);
+    }
 }
 
 function handleKeyboardShortcuts(e) {
@@ -2816,12 +2883,13 @@ function handleKeyboardShortcuts(e) {
 
 function handleKeyboardShortcutRelease(e) {
     if (e.key !== 'ArrowRight' || e.altKey) return;
+    const modalOpen = typeof hasVisiblePlayerModal === 'function' && hasVisiblePlayerModal();
     if (arrowBoostRate !== null) {
         stopArrowBoost();
-        if (!isTypingTarget(e.target)) e.preventDefault?.();
+        if (!isTypingTarget(e.target) && !modalOpen) e.preventDefault?.();
         return;
     }
-    if (isTypingTarget(e.target)) {
+    if (isTypingTarget(e.target) || modalOpen) {
         if (arrowHoldTimer) {
             clearTimeout(arrowHoldTimer);
             arrowHoldTimer = null;
@@ -2834,8 +2902,8 @@ function handleKeyboardShortcutRelease(e) {
         arrowHoldTimer = null;
         art.currentTime = window.PlayerEnhancements.clampSeek(art.currentTime, 5, art.duration);
         showShortcutHint('快进 5 秒', 'right');
+        e.preventDefault?.();
     }
-    e.preventDefault();
 }
 
 // 显示快捷键提示
@@ -2978,6 +3046,7 @@ function loadM3u8IntoVideo(video, url, hlsConfig, switchToken) {
         if (data?.response?.code === 401) {
             const failedUrl = data?.context?.url || data?.networkDetails?.responseURL || data?.frag?.url || url;
             if (isSameOriginAuthUrl(failedUrl)) {
+                hls.stopLoad?.();
                 setPlayerLoading(false);
                 window.handleAuthExpired?.();
                 return;
@@ -3080,6 +3149,7 @@ function switchEpisodeSource(url) {
         return false;
     }
     const switchToken = ++episodeSwitchToken;
+    if (typeof clearInterruptedSeekListener === 'function') clearInterruptedSeekListener();
     const video = art.video;
     const nextType = isM3u8StreamUrl(url) ? 'm3u8' : 'auto';
     const previousSrc = video.currentSrc || video.src || '';
@@ -3124,6 +3194,7 @@ function switchEpisodeSource(url) {
         try {
             video.removeAttribute?.('src');
             video.src = url;
+            if (typeof prepareVideoForNativeCast === 'function') prepareVideoForNativeCast(video, url);
             video.load?.();
         } catch (e) {}
     }
@@ -3138,6 +3209,8 @@ function initPlayer(videoUrl) {
     }
 
     const initSwitchToken = ++episodeSwitchToken;
+    if (typeof clearInterruptedSeekListener === 'function') clearInterruptedSeekListener();
+    if (typeof stopArrowBoost === 'function') stopArrowBoost();
     initialAutoplayAttempted = Boolean(window.LibreTVCast?.active);
     userPaused = Boolean(window.LibreTVCast?.active);
     ignoreNextPauseEvent = false;
@@ -3569,10 +3642,19 @@ function showPlaybackInterrupted() {
         : '当前来源加载中断，可重试或切换资源');
 }
 
+function clearInterruptedSeekListener() {
+    if (interruptedSeekCleanup) {
+        const cleanup = interruptedSeekCleanup;
+        interruptedSeekCleanup = null;
+        cleanup();
+    }
+}
+
 function retryInterruptedPlayback() {
     playbackNotice?.hide();
     if (!art) return;
     clearTimeout(playbackRecoveryTimer);
+    clearInterruptedSeekListener();
     if (currentHls) {
         if (playbackRecovery) playbackRecovery._notFoundRetries = 0;
         playbackRecovery?.reset();
@@ -3580,10 +3662,19 @@ function retryInterruptedPlayback() {
     } else if (art.video && currentVideoUrl) {
         // MP4 / 原生播放：同一地址再 switchQuality 会被播放器忽略，直接重新加载并回到原位置
         const video = art.video;
-        const position = video.currentTime;
-        video.addEventListener('loadedmetadata', () => {
-            if (position > 0) video.currentTime = position;
-        }, { once: true });
+        const position = Number(video.currentTime || 0);
+        const retryToken = episodeSwitchToken;
+        const retryUrl = currentVideoUrl;
+        const onLoadedMetadata = () => {
+            clearInterruptedSeekListener();
+            if (retryToken !== episodeSwitchToken || currentVideoUrl !== retryUrl || art?.video !== video) return;
+            const target = clampPlaybackPosition(position, video.duration);
+            if (target > 0) video.currentTime = target;
+        };
+        interruptedSeekCleanup = () => {
+            video.removeEventListener?.('loadedmetadata', onLoadedMetadata);
+        };
+        video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
         video.load();
     }
     if (art.video?.paused) tryStartPlayback();
@@ -3806,6 +3897,8 @@ function playEpisode(index) {
     resetDanmakuState();
     resetEpisodePlaybackState();
     clearPlaybackTimers();
+    if (typeof stopArrowBoost === 'function') stopArrowBoost();
+    if (typeof closeDownloadMenu === 'function') closeDownloadMenu();
     destroyProgressPreview();
 
     // 更新URL参数（不刷新页面）
@@ -4426,24 +4519,51 @@ function downloadFileName() {
     return name && !/^第?\s*\d+\s*集?$/.test(name) ? `${title} ${number} ${name}` : `${title} ${number}`;
 }
 
-function closeDownloadMenu() {
+let downloadMenuBindTimer = null;
+let downloadMenuPreviousFocus = null;
+
+function closeDownloadMenu({ restoreFocus = false } = {}) {
+    if (downloadMenuBindTimer !== null) {
+        clearTimeout(downloadMenuBindTimer);
+        downloadMenuBindTimer = null;
+    }
     document.getElementById('downloadMenu')?.remove();
     document.getElementById('downloadVideoButton')?.setAttribute('aria-expanded', 'false');
     document.removeEventListener('click', closeDownloadMenuOnOutsideClick, true);
+    document.removeEventListener('keydown', closeDownloadMenuOnKeyDown, true);
+    const target = downloadMenuPreviousFocus;
+    downloadMenuPreviousFocus = null;
+    if (restoreFocus && target && target.isConnected !== false && typeof target.focus === 'function') {
+        try { target.focus({ preventScroll: true }); } catch {
+            try { target.focus(); } catch {}
+        }
+    }
 }
 
 function closeDownloadMenuOnOutsideClick(event) {
-    if (!event.target.closest('#downloadMenu, #downloadVideoButton')) closeDownloadMenu();
+    if (!event.target?.closest?.('#downloadMenu, #downloadVideoButton')) closeDownloadMenu({ restoreFocus: false });
+}
+
+function closeDownloadMenuOnKeyDown(event) {
+    if (event.key !== 'Escape') return;
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    closeDownloadMenu({ restoreFocus: true });
 }
 
 function toggleDownloadMenu(button) {
-    if (document.getElementById('downloadMenu')) { closeDownloadMenu(); return; }
+    if (document.getElementById('downloadMenu')) { closeDownloadMenu({ restoreFocus: true }); return; }
+    if (downloadMenuBindTimer !== null) {
+        clearTimeout(downloadMenuBindTimer);
+        downloadMenuBindTimer = null;
+    }
+    downloadMenuPreviousFocus = button || document.activeElement || null;
     const menu = document.createElement('div');
     menu.id = 'downloadMenu';
     menu.className = 'download-menu';
     menu.setAttribute('role', 'menu');
     const items = [
-        [window.PlayerDownload?.running ? '查看下载进度' : '下载本集（MP4）', () => {
+        [window.PlayerDownload?.running ? '查看下载进度' : (isM3u8StreamUrl(currentVideoUrl) ? '下载本集（MP4）' : '下载本集'), () => {
             window.PlayerDownload?.start({ url: currentVideoUrl, fileName: downloadFileName(), filterAds: adFilteringEnabled });
         }],
         ['复制视频地址', async () => {
@@ -4460,7 +4580,7 @@ function toggleDownloadMenu(button) {
         item.type = 'button';
         item.setAttribute('role', 'menuitem');
         item.textContent = label;
-        item.onclick = () => { closeDownloadMenu(); action(); };
+        item.onclick = () => { closeDownloadMenu({ restoreFocus: false }); action(); };
         menu.appendChild(item);
     }
     const note = document.createElement('p');
@@ -4471,7 +4591,19 @@ function toggleDownloadMenu(button) {
     // Right-aligned under the button, so it never runs past the card's edge.
     menu.style.left = `${Math.max(0, button.offsetLeft + button.offsetWidth - menu.offsetWidth)}px`;
     button.setAttribute('aria-expanded', 'true');
-    setTimeout(() => document.addEventListener('click', closeDownloadMenuOnOutsideClick, true), 0);
+    const firstItem = menu.querySelector?.('[role="menuitem"]');
+    if (firstItem && typeof firstItem.focus === 'function') {
+        try { firstItem.focus({ preventScroll: true }); } catch {
+            try { firstItem.focus(); } catch {}
+        }
+    }
+    document.addEventListener('keydown', closeDownloadMenuOnKeyDown, true);
+    downloadMenuBindTimer = setTimeout(() => {
+        downloadMenuBindTimer = null;
+        if (document.getElementById('downloadMenu')) {
+            document.addEventListener('click', closeDownloadMenuOnOutsideClick, true);
+        }
+    }, 0);
 }
 
 function renderQuickMoreActions() {
@@ -4519,7 +4651,7 @@ function toggleQuickEpisodes() {
 }
 
 window.QuickPlay.useSelection = ({ item, detail, index }) => {
-    currentVideoTitle = item.vod_name;
+    currentVideoTitle = item?.vod_name || currentVideoTitle || '未知视频';
     currentEpisodes = detail.episodes;
     currentEpisodeNames = detail.episodeNames || [];
     currentEpisodeIndex = index;

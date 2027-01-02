@@ -5,15 +5,13 @@ import {
   mergeCorsHeaders
 } from '../../../server-api/http-utils.mjs';
 import { applyBaselineSecurityHeaders } from '../../../server-api/proxy-headers.mjs';
-import { isStealthMode } from '../../../server-api/runtime-policy.mjs';
+import { isStealthApiHidden, isStealthMode } from '../../../server-api/runtime-policy.mjs';
 import { fetchWebBinary, fetchWebText } from '../../../server-api/web-fetch.mjs';
-
-const MIN_API_KEY_LENGTH = 16;
 
 function resolveApiConfig(env = {}) {
   const apiKey = typeof env.API_KEY === 'string' ? env.API_KEY.trim() : '';
   const stealthMode = isStealthMode(env);
-  return { apiKey, stealthMode, hidden: stealthMode && apiKey.length < MIN_API_KEY_LENGTH };
+  return { apiKey, stealthMode, hidden: isStealthApiHidden(stealthMode, apiKey) };
 }
 
 function stealthHiddenResponse(request) {

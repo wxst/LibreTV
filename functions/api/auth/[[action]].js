@@ -10,6 +10,7 @@ import {
 import {
   isAllowedLogoutOrigin,
   isHttpsWebRequest,
+  isJsonContentType,
   readBodyTextWithLimit
 } from '../../../server-api/http-utils.mjs';
 import { applyBaselineSecurityHeaders } from '../../../server-api/proxy-headers.mjs';
@@ -145,8 +146,7 @@ export async function onRequest(context) {
       return jsonResponse({ ok: false, error: errorText('未配置访问密码', 'Service Unavailable') }, 503, {}, { secure });
     }
 
-    const mediaType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
-    if (mediaType !== 'application/json') {
+    if (!isJsonContentType(request.headers.get('Content-Type'))) {
       return jsonResponse({ ok: false, error: errorText('Content-Type 必须为 application/json', 'Unsupported Media Type') }, 415, {}, { secure });
     }
 
@@ -225,5 +225,9 @@ export async function onRequest(context) {
     return jsonResponse({ ok: true }, 200, extraHeaders, { secure });
   }
 
-  return jsonResponse({ ok: false, error: 'Not Found' }, 404, {}, { secure });
+  const notFoundHeaders = applyBaselineSecurityHeaders(
+    new Headers({ 'Content-Type': 'text/plain; charset=utf-8' }),
+    { isHttps: secure, includeNoStore: true }
+  );
+  return new Response(request.method === 'HEAD' ? null : 'Not Found', { status: 404, headers: notFoundHeaders });
 }

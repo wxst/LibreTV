@@ -2,12 +2,61 @@
 
 const ENCODER = new TextEncoder();
 const NOOP = () => {};
+const SENSITIVE_QUERY_PARAM_RE = /^(?:x[-_]?)?(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|secret|password|passwd|sig|signature)$/i;
 
-function createTimeoutError() {
+export function createTimeoutError() {
   if (typeof DOMException === 'function') {
     return new DOMException('The operation was aborted due to timeout', 'TimeoutError');
   }
   return Object.assign(new Error('TimeoutError'), { name: 'TimeoutError' });
+}
+
+export function waitRetryBackoff(signal, minMs = 150, maxMs = 300) {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  const span = Math.max(0, maxMs - minMs);
+  const delayMs = minMs + Math.floor(Math.random() * (span + 1));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    // 绝不对退避定时器解除事件循环引用：await 挂起期间需保持事件循环活跃（Node 22 退避红线）
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function isJsonContentType(rawHeader) {
+  const mediaType = String(rawHeader || '').split(';')[0].trim().toLowerCase();
+  return mediaType === 'application/json' || /^application\/[a-z0-9.+-]+\+json$/.test(mediaType);
+}
+
+export function isValidProbeRange(rawRange, maxBytes = 2 * 1024 * 1024) {
+  const match = /^bytes=0-(\d+)$/.exec(String(rawRange || ''));
+  if (!match) return false;
+  const end = Number(match[1]);
+  return Number.isSafeInteger(end) && end >= 0 && end < maxBytes;
+}
+
+export function sanitizeUrlForLog(rawUrl) {
+  try {
+    const parsed = rawUrl instanceof URL ? new URL(rawUrl.href) : new URL(String(rawUrl));
+    if (parsed.username) parsed.username = '***';
+    if (parsed.password) parsed.password = '***';
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(key)) {
+        parsed.searchParams.set(key, '***');
+      }
+    }
+    return parsed.href;
+  } catch {
+    return '[invalid-url]';
+  }
 }
 
 export function createAbortError(signal) {

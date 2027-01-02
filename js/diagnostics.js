@@ -38,6 +38,25 @@ async function getPasswordDiagnostic() {
     return { state: 'fail', detail: '未检测到 PASSWORD 或 PASSWORD_HASH 配置' };
 }
 
+function buildDiagVodUrl(baseUrl, params) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.buildVodApiUrl === 'function') {
+        return window.SourceUtils.buildVodApiUrl(baseUrl, params);
+    }
+    const rawBase = String(baseUrl || '').trim();
+    if (!rawBase) return '';
+    try {
+        const parsed = new URL(rawBase);
+        for (const [key, value] of Object.entries(params || {})) {
+            if (value !== undefined && value !== null) parsed.searchParams.set(key, String(value));
+        }
+        return parsed.toString();
+    } catch {
+        const sep = rawBase.includes('?') ? (/[?&]$/.test(rawBase) ? '' : '&') : '?';
+        const qs = Object.entries(params || {}).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`).join('&');
+        return `${rawBase}${sep}${qs}`;
+    }
+}
+
 function resolveProxyProbeTarget() {
     let customProbe = '';
     try {
@@ -65,7 +84,7 @@ function resolveProxyProbeTarget() {
             const customApi = window.getCustomApiInfo?.(String(id).slice(7));
             if (customApi && /^https?:\/\/.+/i.test(customApi.url || '')) {
                 return {
-                    url: `${customApi.url}?ac=videolist&pg=1`,
+                    url: buildDiagVodUrl(customApi.url, { ac: 'videolist', pg: 1 }),
                     label: customApi.name || '自定义源'
                 };
             }
@@ -74,7 +93,7 @@ function resolveProxyProbeTarget() {
         const site = window.API_SITES?.[id];
         if (site?.api && /^https?:\/\/.+/i.test(site.api)) {
             return {
-                url: `${site.api}?ac=videolist&pg=1`,
+                url: buildDiagVodUrl(site.api, { ac: 'videolist', pg: 1 }),
                 label: site.name || id
             };
         }
@@ -84,7 +103,7 @@ function resolveProxyProbeTarget() {
 
 let activeProxyController = null;
 
-async function readProxyResponseHead(response, maxBytes = 512) {
+async function readProxyResponseHead(response, maxBytes = 4096) {
     if (response?.body?.getReader) {
         const reader = response.body.getReader();
         const chunks = [];
@@ -138,7 +157,7 @@ async function getProxyDiagnostic(authReady = true) {
         });
         if (response.ok) {
             const contentType = response.headers?.get?.('Content-Type') || '';
-            const { text, truncated } = await readProxyResponseHead(response, 512);
+            const { text, truncated } = await readProxyResponseHead(response, 4096);
             const head = text.replace(/^\uFEFF?\s*/, '');
             if (/text\/html/i.test(contentType) || /^(?:<!doctype\s+html|<html\b|<head\b|<body\b)/i.test(head)) {
                 return { state: 'warn', detail: `代理探测 ${probe.label} 返回了 HTML 页面（可能是错误页或校验页）` };
@@ -165,6 +184,7 @@ async function getProxyDiagnostic(authReady = true) {
         }
         await response.body?.cancel?.().catch(() => {});
         if (response.status === 401) {
+            window.handleAuthExpired?.();
             return { state: 'warn', detail: '代理返回 HTTP 401（请先登录验证会话）' };
         }
         return { state: 'warn', detail: `代理探测 ${probe.label} 返回 HTTP ${response.status}` };

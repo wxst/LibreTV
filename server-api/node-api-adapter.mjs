@@ -2,6 +2,7 @@
 import { handleApi } from './api.mjs';
 import { buildApiCorsHeaders, mergeCorsHeaders } from './http-utils.mjs';
 import { isNullBodyStatus } from './proxy-headers.mjs';
+import { isStealthApiHidden } from './runtime-policy.mjs';
 
 export const FORBIDDEN_FETCH_METHODS = Object.freeze(new Set(['CONNECT', 'TRACE', 'TRACK']));
 const VALID_HTTP_METHOD_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -113,7 +114,7 @@ export function createNodeApiV1Handler({
       ? String(getApiKey() || '').trim()
       : String(apiKey || '').trim();
 
-    if (stealthMode && configuredApiKey.length < 16) {
+    if (isStealthApiHidden(stealthMode, configuredApiKey)) {
       if (typeof onStealthHidden === 'function') {
         onStealthHidden(req, res);
       } else {

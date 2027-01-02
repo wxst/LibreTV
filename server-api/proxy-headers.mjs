@@ -57,6 +57,7 @@ export const NO_STORE_CONTENT_TYPE_RE = /json|xml|text\/event-stream/i;
 export const UPSTREAM_AUTH_STATUSES = Object.freeze(new Set([401, 407]));
 export const NULL_BODY_STATUSES = Object.freeze(new Set([204, 205, 304]));
 const MAX_AGE_DIRECTIVE_RE = /^max-age\s*=\s*"?(\d+)"?$/i;
+const CACHE_DIRECTIVE_RE = /^([a-z0-9-]+)(?:\s*=\s*(.*))?$/i;
 
 export function isUpstreamAuthStatus(status) {
   return UPSTREAM_AUTH_STATUSES.has(Number(status));
@@ -101,8 +102,9 @@ export function parseMaxAgeSeconds(cacheControl) {
   for (const part of raw.split(',')) {
     const match = MAX_AGE_DIRECTIVE_RE.exec(part.trim());
     if (!match) continue;
-    const secs = Number(match[1]);
-    if (Number.isSafeInteger(secs) && secs >= 0) {
+    const rawSecs = Number(match[1]);
+    const secs = Number.isSafeInteger(rawSecs) ? rawSecs : Number.MAX_SAFE_INTEGER;
+    if (secs >= 0) {
       minValue = minValue === null ? secs : Math.min(minValue, secs);
     }
   }
@@ -116,29 +118,35 @@ export function normalizePrivateCacheControl(value, fallback = 'private, no-cach
     .split(',')
     .map(part => part.trim())
     .filter(Boolean);
-  if (directives.some(d => d.toLowerCase() === 'no-store')) {
+  if (directives.some(d => {
+    const parsed = CACHE_DIRECTIVE_RE.exec(d);
+    return (parsed ? parsed[1] : d).toLowerCase() === 'no-store';
+  })) {
     return 'no-store';
   }
   const hasCap = typeof maxAgeCap === 'number' && Number.isFinite(maxAgeCap) && maxAgeCap >= 0;
   const capSecs = hasCap ? Math.floor(maxAgeCap) : null;
   const safeDirectives = [];
   for (const directive of directives) {
-    const lower = directive.toLowerCase();
+    const parsed = CACHE_DIRECTIVE_RE.exec(directive);
+    const name = (parsed ? parsed[1] : directive).toLowerCase();
+    const rawVal = parsed && parsed[2] !== undefined ? parsed[2].trim() : null;
     if (
-      lower === 'public' ||
-      lower === 'private' ||
-      lower.startsWith('private=') ||
-      lower.startsWith('s-maxage=') ||
-      lower === 'proxy-revalidate'
+      name === 'public' ||
+      name === 'private' ||
+      name === 's-maxage' ||
+      name === 'proxy-revalidate'
     ) {
       continue;
     }
-    const maxAgeMatch = MAX_AGE_DIRECTIVE_RE.exec(directive);
-    if (maxAgeMatch && capSecs !== null) {
-      const secs = Number(maxAgeMatch[1]);
-      if (Number.isSafeInteger(secs) && secs > capSecs) {
-        safeDirectives.push(`max-age=${capSecs}`);
-        continue;
+    if (name === 'max-age' && capSecs !== null && rawVal !== null) {
+      const digits = /^"(\d+)"$/.exec(rawVal)?.[1] ?? (/^\d+$/.test(rawVal) ? rawVal : null);
+      if (digits !== null) {
+        const secs = Number(digits);
+        if (!Number.isSafeInteger(secs) || secs > capSecs) {
+          safeDirectives.push(`max-age=${capSecs}`);
+          continue;
+        }
       }
     }
     safeDirectives.push(directive);

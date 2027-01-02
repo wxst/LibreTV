@@ -301,13 +301,29 @@
             }
             return true;
         }
-        const shortcutHelp = document.querySelector('.player-shortcut-help:not([hidden])');
-        if (shortcutHelp) {
-            shortcutHelp.hidden = true;
+        const shortcutHelpEl = document.querySelector('.player-shortcut-help:not([hidden])');
+        if (shortcutHelpEl) {
+            if (typeof shortcutHelp !== 'undefined' && typeof shortcutHelp?.close === 'function') {
+                shortcutHelp.close();
+            } else {
+                const closeBtn = shortcutHelpEl.querySelector?.('button');
+                if (closeBtn && typeof closeBtn.click === 'function') {
+                    closeBtn.click();
+                } else {
+                    shortcutHelpEl.hidden = true;
+                }
+            }
             return true;
         }
         const cast = document.querySelector('.cast-panel-backdrop:not([hidden])');
-        if (cast) { cast.hidden = true; return true; }
+        if (cast) {
+            if (typeof window.AppCast?.closePanel === 'function') {
+                window.AppCast.closePanel();
+            } else {
+                cast.hidden = true;
+            }
+            return true;
+        }
         const messageBoxModal = document.getElementById('messageBoxModal');
         if (messageBoxModal && visible(messageBoxModal)) {
             const closeBtn = messageBoxModal.querySelector?.('#closeBoxModal');
@@ -345,7 +361,11 @@
         const modal = document.getElementById('modal');
         if (modal && !modal.classList.contains('hidden') && typeof closeModal === 'function') { closeModal(); return true; }
         const disclaimer = document.getElementById('disclaimerModal');
-        if (disclaimer && visible(disclaimer)) { disclaimer.style.display = 'none'; return true; }
+        if (disclaimer && visible(disclaimer)) {
+            disclaimer.style.display = 'none';
+            window.notifyDisclaimerClosed?.();
+            return true;
+        }
         const settings = document.querySelector('#settingsPanel.show');
         if (settings) {
             if (typeof window.closeSettingsPanel === 'function') {

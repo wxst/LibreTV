@@ -13,7 +13,7 @@ import {
 import { fetchBinary, fetchText } from './node-fetch.mjs';
 import { isSecureProxyRequest, parseTrustProxySetting } from './node-net-utils.mjs';
 import { applyBaselineSecurityHeaders } from './proxy-headers.mjs';
-import { isStealthMode, stealthErrorText } from './runtime-policy.mjs';
+import { MIN_API_KEY_LENGTH, isStealthMode, stealthErrorText } from './runtime-policy.mjs';
 import { SITES } from './shared.mjs';
 
 const adFilter = readFileSync(new URL('../js/hls-ad-filter.js', import.meta.url), 'utf8');
@@ -72,7 +72,7 @@ export function createServer({
         await handleApiV1(req, res, reqUrl);
         return;
       }
-      if (pathname === '/js/hls-ad-filter.js' && (method === 'GET' || method === 'HEAD')) {
+      if (!stealth && pathname === '/js/hls-ad-filter.js' && (method === 'GET' || method === 'HEAD')) {
         sendNodeResponse(req, res, 200, adFilter, {
           'content-type': 'text/javascript; charset=utf-8',
           'cache-control': 'no-cache'
@@ -80,7 +80,10 @@ export function createServer({
         return;
       }
       applyBaselineSecurityHeaders(res, { isHttps, includeNoStore: true });
-      sendNodeResponse(req, res, 404, null);
+      sendNodeResponse(req, res, 404, 'Not Found', {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store'
+      });
     } catch (error) {
       if (!req.destroyed && !res.destroyed && error?.name !== 'AbortError') {
         console.error('请求处理失败:', error?.message || error);
@@ -119,8 +122,8 @@ if (process.argv[1]) {
 }
 if (isMain) {
   const { API_KEY = '', HOST = '127.0.0.1', PORT = '8787' } = process.env;
-  if (API_KEY.trim().length < 16) {
-    console.error('请设置 API_KEY（至少 16 位）');
+  if (API_KEY.trim().length < MIN_API_KEY_LENGTH) {
+    console.error(`请设置 API_KEY（至少 ${MIN_API_KEY_LENGTH} 位）`);
     process.exit(1);
   }
   const port = Number(PORT);

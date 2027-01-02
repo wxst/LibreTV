@@ -6,16 +6,13 @@ import { launchSmokeBrowser, loginSmokeContext } from './smoke-helpers.mjs';
 const baseUrl = process.env.LIBRETV_BASE_URL || 'http://127.0.0.1:8080';
 const password = process.env.LIBRETV_TEST_PASSWORD;
 
-async function assertHttpOk(pathname) {
-  const url = new URL(pathname, baseUrl);
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`${url} returned HTTP ${response.status}`);
+async function assertHttpOk(request, pathname) {
+  const url = new URL(pathname, baseUrl).toString();
+  const response = await request.get(url);
+  if (!response.ok()) {
+    throw new Error(`${url} returned HTTP ${response.status()}`);
   }
 }
-
-await assertHttpOk('/manifest.json');
-await assertHttpOk('/service-worker.js');
 
 const browser = await launchSmokeBrowser();
 const context = await browser.newContext({ serviceWorkers: 'block' });
@@ -25,6 +22,9 @@ try {
   if (password) {
     await loginSmokeContext(context, baseUrl, password);
   }
+
+  await assertHttpOk(context.request, '/manifest.json');
+  await assertHttpOk(context.request, '/service-worker.js');
 
   const page = await context.newPage();
   page.setDefaultTimeout(30000);

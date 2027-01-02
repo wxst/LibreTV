@@ -215,17 +215,53 @@
             panel.addEventListener(type, event => event.stopPropagation());
         }
 
+        let previousFocus = null;
+
+        function focusElement(element) {
+            if (!element || typeof element.focus !== 'function') return;
+            try { element.focus({ preventScroll: true }); } catch {
+                try { element.focus(); } catch { /* ignore focus errors */ }
+            }
+        }
+
+        function isVisibleFocusTarget(element) {
+            if (!element || element.isConnected === false) return false;
+            if (typeof window !== 'undefined' && typeof window.isElementVisible === 'function') {
+                let node = element;
+                while (node && node.nodeType !== 9) {
+                    if (!window.isElementVisible(node)) return false;
+                    node = node.parentElement;
+                }
+                return true;
+            }
+            return !element.hidden && !element.closest?.('[hidden]');
+        }
+
         function open() {
+            const wasHidden = panel.hidden;
+            if (wasHidden && typeof document !== 'undefined') {
+                const active = document.activeElement;
+                previousFocus = active && active !== document.body && !panel.contains?.(active) && typeof active.focus === 'function' ? active : null;
+            }
             style = readStyle();
             panel.hidden = false;
             render();
-            const first = panel.querySelector('.dm-slider');
-            first?.focus({ preventScroll: true });
+            if (wasHidden) {
+                const first = panel.querySelector('.dm-slider');
+                focusElement(first);
+            }
         }
 
         function close() {
+            const wasOpen = !panel.hidden;
             panel.hidden = true;
-            host.focus?.({ preventScroll: true });
+            const target = previousFocus;
+            previousFocus = null;
+            if (wasOpen && isVisibleFocusTarget(target)) {
+                focusElement(target);
+            } else if (wasOpen) {
+                focusElement(host);
+            }
         }
 
         const api = {
@@ -235,6 +271,7 @@
             get isOpen() { return !panel.hidden; },
             get style() { return style; },
             destroy() {
+                previousFocus = null;
                 instances.delete(api);
                 panel.remove();
             }

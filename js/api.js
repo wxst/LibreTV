@@ -206,6 +206,30 @@ if (typeof window !== 'undefined') {
     window.fetchVodDetail = fetchVodDetail;
 }
 
+function buildApiVodUrl(baseUrl, params) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.buildVodApiUrl === 'function') {
+        return window.SourceUtils.buildVodApiUrl(baseUrl, params);
+    }
+    const rawBase = String(baseUrl || '').trim();
+    if (!rawBase) return '';
+    const entries = typeof params === 'string'
+        ? String(params).replace(/^[?&]+/, '').split('&').filter(Boolean).map(part => {
+            const eq = part.indexOf('=');
+            const dec = v => { try { return decodeURIComponent(v.replace(/\+/g, ' ')); } catch { return v; } };
+            return [dec(eq >= 0 ? part.slice(0, eq) : part), dec(eq >= 0 ? part.slice(eq + 1) : '')];
+        })
+        : Object.entries(params || {}).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)]);
+    if (typeof URL === 'function') {
+        try {
+            const parsed = new URL(rawBase);
+            for (const [key, value] of entries) parsed.searchParams.set(key, value);
+            return parsed.toString();
+        } catch { /* fall through */ }
+    }
+    const sep = rawBase.includes('?') ? (/[?&]$/.test(rawBase) ? '' : '&') : '?';
+    return `${rawBase}${sep}${entries.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&')}`;
+}
+
 // 改进的API请求处理函数
 async function handleApiRequest(url, options = {}) {
     const outerSignal = options?.signal || null;
@@ -236,9 +260,10 @@ async function handleApiRequest(url, options = {}) {
                 throw createApiError('无效的API来源', 400);
             }
             
-            const apiUrl = source === 'custom'
-                ? `${customApi}${API_CONFIG.search.path}${encodeURIComponent(searchQuery)}`
-                : `${API_SITES[source].api}${API_CONFIG.search.path}${encodeURIComponent(searchQuery)}`;
+            const apiUrl = buildApiVodUrl(
+                source === 'custom' ? customApi : API_SITES[source].api,
+                `${API_CONFIG.search.path}${encodeURIComponent(searchQuery)}`
+            );
             
             // 添加超时并透传调用方 signal，保持到响应体读取完成
             const guard = createApiRequestGuard(outerSignal, 10000);
@@ -325,9 +350,10 @@ async function handleApiRequest(url, options = {}) {
                 return await handleCustomApiSpecialDetail(id, customApi, outerSignal);
             }
             
-            const detailUrl = sourceCode === 'custom'
-                ? `${customApi}${API_CONFIG.detail.path}${id}`
-                : `${API_SITES[sourceCode].api}${API_CONFIG.detail.path}${id}`;
+            const detailUrl = buildApiVodUrl(
+                sourceCode === 'custom' ? customApi : API_SITES[sourceCode].api,
+                `${API_CONFIG.detail.path}${encodeURIComponent(id)}`
+            );
             
             // 添加超时并透传调用方 signal，保持到响应体读取完成
             const guard = createApiRequestGuard(outerSignal, 10000);

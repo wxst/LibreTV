@@ -43,6 +43,29 @@
     const currentSelected = (fallback = window.DEFAULT_SELECTED_APIS || []) => utils().getSelectedSourceIds(fallback);
     const applySelection = ids => utils().setSelectedSourceIds(ids);
     const isPlayableMediaUrl = url => utils().isPlayableMediaUrl(url);
+    const buildVodApiUrl = (baseUrl, params) => {
+        if (typeof utils()?.buildVodApiUrl === 'function') {
+            return utils().buildVodApiUrl(baseUrl, params);
+        }
+        const rawBase = String(baseUrl || '').trim();
+        if (!rawBase) return '';
+        const entries = typeof params === 'string'
+            ? String(params).replace(/^[?&]+/, '').split('&').filter(Boolean).map(part => {
+                const eq = part.indexOf('=');
+                const dec = v => { try { return decodeURIComponent(v.replace(/\+/g, ' ')); } catch { return v; } };
+                return [dec(eq >= 0 ? part.slice(0, eq) : part), dec(eq >= 0 ? part.slice(eq + 1) : '')];
+            })
+            : Object.entries(params || {}).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)]);
+        if (typeof URL === 'function') {
+            try {
+                const parsed = new URL(rawBase);
+                for (const [key, value] of entries) parsed.searchParams.set(key, value);
+                return parsed.toString();
+            } catch { /* fall through */ }
+        }
+        const sep = rawBase.includes('?') ? (/[?&]$/.test(rawBase) ? '' : '&') : '?';
+        return `${rawBase}${sep}${entries.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&')}`;
+    };
 
     function sourceName(id, customFallback = '') {
         if (typeof utils()?.getSourceName === 'function') {
@@ -351,7 +374,8 @@
                 if (context && fetchJson) {
                     const headers = window.API_CONFIG?.search?.headers
                         || (typeof API_CONFIG !== 'undefined' ? API_CONFIG.search?.headers : undefined);
-                    const latestData = await fetchJson(`${context.apiBaseUrl}?ac=videolist&pg=1`, headers, signal);
+                    const latestUrl = buildVodApiUrl(context.apiBaseUrl, { ac: 'videolist', pg: 1 });
+                    const latestData = await fetchJson(latestUrl, headers, signal);
                     if (latestData === null && isAuthBlocked()) {
                         result.authExpired = true;
                         result.message = '登录已过期，请重新验证';
@@ -420,6 +444,12 @@
         return { total, ok, degraded, failed, successRate };
     }
 
+    let manualHealthController = null;
+
+    function cancelSourceHealthCheck() {
+        manualHealthController?.abort();
+    }
+
     async function runSourceHealthCheck(sourceIds = getHealthSourceIds()) {
         if (isAuthBlocked()) {
             window.showPasswordModal?.();
@@ -441,24 +471,25 @@
                 }
                 let authExpired = false;
                 const runController = typeof AbortController === 'function' ? new AbortController() : null;
+                manualHealthController = runController;
                 const triggerAuthAbort = () => {
                     authExpired = true;
                     runController?.abort();
                 };
                 const rawSources = await utils().mapWithConcurrency(sourceList, SOURCE_HEALTH_CONCURRENCY, async sourceId => {
-                    if (authExpired || isAuthBlocked()) {
+                    if (authExpired || runController?.signal?.aborted || isAuthBlocked()) {
                         triggerAuthAbort();
                         return null;
                     }
                     const result = await probeSourceHealth(sourceId, runController?.signal || null);
-                    if (result?.authExpired || isAuthBlocked()) {
-                        triggerAuthAbort();
+                    if (result?.authExpired || runController?.signal?.aborted || isAuthBlocked()) {
+                        if (result?.authExpired || isAuthBlocked()) triggerAuthAbort();
                         return null;
                     }
                     return result;
                 }, (_result, _index, completedSources) => {
-                    if (authExpired || isAuthBlocked()) {
-                        triggerAuthAbort();
+                    if (authExpired || runController?.signal?.aborted || isAuthBlocked()) {
+                        if (isAuthBlocked()) triggerAuthAbort();
                         return;
                     }
                     const validSources = completedSources.filter(Boolean);
@@ -471,6 +502,9 @@
                 });
                 if (authExpired || isAuthBlocked()) {
                     window.showPasswordModal?.();
+                    return null;
+                }
+                if (runController?.signal?.aborted) {
                     return null;
                 }
                 const sources = rawSources.filter(Boolean);
@@ -497,6 +531,7 @@
                 return report;
             });
         } finally {
+            manualHealthController = null;
             if (button) {
                 button.disabled = false;
                 button.textContent = '检测源';
@@ -675,24 +710,31 @@
 
     async function probeAutopilotSource(id, signal) {
         const context = window.getApiSearchContext?.(id);
-        if (!context || signal?.aborted) return null;
+        if (!context || signal?.aborted || isAuthBlocked()) return null;
         const started = performance.now();
         let data = null;
         try {
-            const path = isAdultSource(id)
-                ? '?ac=videolist&pg=1'
-                : (API_CONFIG.search.path + encodeURIComponent(PROBE_QUERY));
+            const url = isAdultSource(id)
+                ? buildVodApiUrl(context.apiBaseUrl, { ac: 'videolist', pg: 1 })
+                : buildVodApiUrl(context.apiBaseUrl, API_CONFIG.search.path + encodeURIComponent(PROBE_QUERY));
             data = await window.fetchVodApiJson(
-                context.apiBaseUrl + path,
+                url,
                 API_CONFIG.search.headers,
                 signal
             );
+            if (data === null && isAuthBlocked()) {
+                autopilotController?.abort();
+                return null;
+            }
             if (!signal?.aborted) window.SourceHosts?.learnItems(data?.list);
         } catch {
-            if (signal?.aborted) return null;
+            if (signal?.aborted || isAuthBlocked()) {
+                if (isAuthBlocked()) autopilotController?.abort();
+                return null;
+            }
             data = null;
         }
-        if (signal?.aborted) return null;
+        if (signal?.aborted || isAuthBlocked()) return null;
         return { ...classify(data), latencyMs: Math.round(performance.now() - started) };
     }
 
@@ -747,10 +789,16 @@
             target.appendChild(row);
         };
         const autopilotName = id => sourceName(id, '自定义资源');
+        const yellowFiltered = isYellowFilterOn();
+        const visibleId = id => !yellowFiltered || !isAdultSource(id);
         for (const [id, info] of Object.entries(state.disabled || {})) {
             if (now - info.at > NOTICE_MS || (!sites()[id] && !id.startsWith('custom_'))) continue;
+            if (!visibleId(id)) continue;
             if (currentSelected().includes(id)) continue;
-            addRow(`已自动停用「${autopilotName(id)}」：${info.reason}${info.replacement ? `，已换用同源的「${autopilotName(info.replacement)}」` : ''}`, [
+            const replacementText = info.replacement && visibleId(info.replacement)
+                ? `，已换用同源的「${autopilotName(info.replacement)}」`
+                : '';
+            addRow(`已自动停用「${autopilotName(id)}」：${info.reason}${replacementText}`, [
                 ['恢复', () => {
                     setSelected(id, true);
                     const latest = readJson(AUTOPILOT_STATE_KEY, {});
@@ -768,7 +816,7 @@
             ]);
         }
         for (const id of state.suggestions || []) {
-            if (!sites()[id] || currentSelected().includes(id)) continue;
+            if (!sites()[id] || !visibleId(id) || currentSelected().includes(id)) continue;
             addRow(`推荐启用「${autopilotName(id)}」：最近几次体检都正常`, [
                 ['启用', () => {
                     setSelected(id, true);
@@ -791,6 +839,10 @@
     }
 
     let autopilotController = null;
+
+    function cancelAutopilot() {
+        autopilotController?.abort();
+    }
 
     function applyAutopilotResults(results) {
         if (!results.length || isOutage(results)) return null;
@@ -870,12 +922,18 @@
                 const targets = autopilotTargets();
                 const results = [];
                 await utils().mapWithConcurrency(targets, AUTOPILOT_CONCURRENCY, async id => {
-                    if (controller.signal.aborted) return;
+                    if (controller.signal.aborted || isAuthBlocked()) {
+                        controller.abort();
+                        return;
+                    }
                     const result = await probeAutopilotSource(id, controller.signal);
-                    if (controller.signal.aborted) return;
+                    if (controller.signal.aborted || isAuthBlocked()) {
+                        controller.abort();
+                        return;
+                    }
                     if (result) results.push([id, result]);
                 });
-                if (controller.signal.aborted) return null;
+                if (controller.signal.aborted || isAuthBlocked()) return null;
                 return applyAutopilotResults(results);
             } finally {
                 if (autopilotController === controller) autopilotController = null;
@@ -1000,16 +1058,30 @@
         try {
             const queries = isAdultSource(id) ? [null] : BENCHMARK_PROBE_QUERIES;
             for (const query of queries) {
-                const path = query === null ? '?ac=videolist&pg=1' : API_CONFIG.search.path + encodeURIComponent(query);
+                if (signal?.aborted || isAuthBlocked()) {
+                    benchmarkAbortController?.abort();
+                    const authErr = new Error('aborted');
+                    if (isAuthBlocked()) authErr.authExpired = true;
+                    throw authErr;
+                }
+                const url = query === null
+                    ? buildVodApiUrl(context.apiBaseUrl, { ac: 'videolist', pg: 1 })
+                    : buildVodApiUrl(context.apiBaseUrl, API_CONFIG.search.path + encodeURIComponent(query));
                 const linked = linkBenchmarkSignal(signal, BENCHMARK_PROBE_TIMEOUT_MS);
                 let data;
                 try {
-                    data = await window.fetchVodApiJson(context.apiBaseUrl + path, API_CONFIG.search.headers, linked.signal);
+                    data = await window.fetchVodApiJson(url, API_CONFIG.search.headers, linked.signal);
                 } finally {
                     linked.dispose();
                 }
                 searchMs = Math.round(performance.now() - startedAt);
                 if (data === null) {
+                    if (isAuthBlocked()) {
+                        benchmarkAbortController?.abort();
+                        const authErr = new Error('auth_expired');
+                        authErr.authExpired = true;
+                        throw authErr;
+                    }
                     if (signal?.aborted) throw new Error('aborted');
                     return { ok: false, reason: UNREACHABLE, at: Date.now() };
                 }
@@ -1022,6 +1094,13 @@
                 lastForbidden = FORBIDDEN.test(String(data?.msg || ''));
             }
         } catch (error) {
+            if (error?.authExpired || isAuthBlocked()) {
+                benchmarkAbortController?.abort();
+                if (error?.authExpired) throw error;
+                const authErr = new Error('auth_expired');
+                authErr.authExpired = true;
+                throw authErr;
+            }
             if (signal?.aborted) throw error;
             return { ok: false, reason: UNREACHABLE, at: Date.now() };
         }
@@ -1035,6 +1114,12 @@
             const speed = await window.SourceSpeed.probeEpisodeUrl(episodeUrl, { signal, quick: true });
             return { ok: true, searchOk: true, searchMs, kbps: speed.kbps, latencyMs: speed.latencyMs, transport: speed.transport, at: Date.now() };
         } catch (error) {
+            if (isAuthBlocked()) {
+                benchmarkAbortController?.abort();
+                const authErr = new Error('auth_expired');
+                authErr.authExpired = true;
+                throw authErr;
+            }
             if (signal?.aborted) throw error;
             return { ok: false, searchOk: true, reason: '视频加载失败', searchMs, at: Date.now() };
         }
@@ -1061,18 +1146,26 @@
         }
     }
 
+    function cancelBenchmark() {
+        benchmarkAbortController?.abort();
+    }
+
     async function benchmark({ ids = benchmarkTargetIds(), onProgress, signal, light = savingData() } = {}) {
         const results = {};
         let done = 0;
         if (!signal?.aborted) onProgress?.({ done: 0, total: ids.length });
         await utils().mapWithConcurrency(ids, BENCHMARK_SEARCH_CONCURRENCY, async id => {
-            if (signal?.aborted) return;
-            try {
-                results[id] = await probeBenchmarkSource(id, { signal, light });
-            } catch {
+            if (signal?.aborted || isAuthBlocked()) {
+                benchmarkAbortController?.abort();
                 return;
             }
-            if (signal?.aborted) return;
+            try {
+                results[id] = await probeBenchmarkSource(id, { signal, light });
+            } catch (error) {
+                if (error?.authExpired || isAuthBlocked()) benchmarkAbortController?.abort();
+                return;
+            }
+            if (signal?.aborted || isAuthBlocked()) return;
             done++;
             onProgress?.({ done, total: ids.length, id, result: results[id] });
         });
@@ -1117,7 +1210,7 @@
                 }
                 const before = currentSelected();
                 const { results, light } = await benchmark({ signal: controller.signal, onProgress: emitBenchmarkProgress });
-                if (controller.signal.aborted) {
+                if (controller.signal.aborted || isAuthBlocked()) {
                     return { selected: [...before], added: [], removed: [], changed: false, swaps: [], aborted: true, mode, results, light };
                 }
                 const siteMap = sites();
@@ -1180,7 +1273,7 @@
     }
 
     function summaryText(outcome, mode) {
-        if (!outcome) return '';
+        if (!outcome || outcome.aborted) return '';
         if (outcome.outage) return mode === 'weekly' ? '' : '当前网络异常，未覆盖原有测速记录。';
         const siteMap = sites();
         const yellowFiltered = isYellowFilterOn();
@@ -1243,7 +1336,9 @@
                 mode: 'manual',
                 onProgress: ({ done, total }) => { button.textContent = `正在测速 ${done}/${total}…`; }
             });
-            window.showToast?.(summaryText(outcome, 'manual') || '测速完成', outcome?.changed ? 'success' : 'info');
+            if (!outcome?.aborted && !isAuthBlocked()) {
+                window.showToast?.(summaryText(outcome, 'manual') || '测速完成', outcome?.changed ? 'success' : 'info');
+            }
         } catch (error) {
             window.showToast?.(`测速失败：${error.message}`, 'error');
         } finally {
@@ -1329,11 +1424,13 @@
         getSourceIds: getHealthSourceIds,
         probe: probeSourceHealth,
         run: runSourceHealthCheck,
+        cancel: cancelSourceHealthCheck,
         renderSummary: renderSourceHealthSummary,
         isPlayableMediaUrl
     };
     window.SourceAutopilot = {
         run: runAutopilot,
+        cancel: cancelAutopilot,
         rank,
         score: autopilotScore,
         renderHealthDots,
@@ -1342,7 +1439,9 @@
     };
     window.SourceBenchmark = {
         optimize,
+        cancel: cancelBenchmark,
         undo,
+        renderNotice: renderBenchmarkNotice,
         speedOf,
         qualityOf,
         formatSpeed,

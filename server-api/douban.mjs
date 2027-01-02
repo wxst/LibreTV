@@ -502,24 +502,29 @@ function matchesBrowseFilters(item, { genres, excludeGenres, minRating, maxRatin
   return true;
 }
 
-async function isTitlePlayable(item, fetchText, outerSignal, deadlineMs) {
+async function isTitlePlayable(item, fetchText, outerSignal, taskSignal, deadlineMs) {
+  if (outerSignal?.aborted) return 'aborted';
+  if (taskSignal?.aborted) return 'cancelled';
   const remaining = deadlineMs - Date.now();
-  if (remaining <= 0 || outerSignal?.aborted) return null;
+  if (remaining <= 0) return 'aborted';
   const timeout = Math.min(PLAYABLE_ITEM_TIMEOUT_MS, remaining);
-  const { signal, cleanup } = combineSignal(timeout, outerSignal);
+  const { signal: parentSignal, cleanup: cleanupParent } = combineSignal(outerSignal, taskSignal);
+  const { signal, cleanup: cleanupTimeout } = combineSignal(timeout, parentSignal);
   try {
     const titleNorm = catalog.normalizeTitle(item.title);
-    if (!titleNorm) return false;
+    if (!titleNorm) return 'unplayable';
     const itemYear = validApiYear(item.year);
     const groups = await catalog.searchTitles(item.title, fetchText, signal, {
       year: itemYear,
       yearSlack: 1,
       graceMs: 0
     });
-    if (outerSignal?.aborted) return null;
+    if (outerSignal?.aborted) return 'aborted';
     if (!groups.length) {
-      if (signal?.aborted || Date.now() >= deadlineMs) return null;
-      return false;
+      if (taskSignal?.aborted) return 'cancelled';
+      if (Date.now() >= deadlineMs) return 'aborted';
+      if (signal?.aborted) return 'item_timeout';
+      return 'unplayable';
     }
     const matched = groups.some(group => {
       const nameOk = group.some(entry => {
@@ -537,49 +542,100 @@ async function isTitlePlayable(item, fetchText, outerSignal, deadlineMs) {
         return !entryYear || Math.abs(entryYear - itemYear) <= 1;
       });
     });
-    if (matched) return true;
-    if (signal?.aborted || outerSignal?.aborted || Date.now() >= deadlineMs) return null;
-    return false;
+    if (matched) return 'playable';
+    if (outerSignal?.aborted) return 'aborted';
+    if (taskSignal?.aborted) return 'cancelled';
+    if (Date.now() >= deadlineMs) return 'aborted';
+    if (signal?.aborted) return 'item_timeout';
+    return 'unplayable';
   } catch (error) {
-    if (
-      signal?.aborted ||
-      outerSignal?.aborted ||
-      Date.now() >= deadlineMs ||
-      error?.code === 'upstream_unavailable'
-    ) {
-      return null;
+    if (outerSignal?.aborted) return 'aborted';
+    if (taskSignal?.aborted) return 'cancelled';
+    if (Date.now() >= deadlineMs || error?.code === 'upstream_unavailable') {
+      return 'aborted';
     }
-    return false;
+    if (signal?.aborted) return 'item_timeout';
+    return 'unplayable';
   } finally {
-    cleanup();
+    cleanupTimeout();
+    cleanupParent();
   }
 }
 
 async function filterPlayableWithBudget(candidates, neededCount, fetchText, outerSignal, deadlineMs) {
+  if (neededCount <= 0 || !candidates.length) {
+    return { items: [], partial: false, aborted: false };
+  }
   const accepted = [];
+  const activeTasks = new Set();
   let cursor = 0;
   let partial = false;
-  let stop = false;
+  let aborted = false;
+  let stopNew = false;
+
+  const getQuotaCutoff = () => {
+    if (accepted.length < neededCount) return Infinity;
+    accepted.sort((a, b) => a.index - b.index);
+    return accepted[neededCount - 1].index;
+  };
+
+  const abortTasksAfterCutoff = cutoff => {
+    for (const task of activeTasks) {
+      if (task.index > cutoff) {
+        task.cancelledByQuota = true;
+        task.controller.abort();
+      }
+    }
+  };
+
+  const abortAllTasks = () => {
+    for (const task of activeTasks) {
+      task.controller.abort();
+    }
+  };
 
   const worker = async () => {
-    while (!stop && cursor < candidates.length) {
+    while (!stopNew && cursor < candidates.length) {
       if (Date.now() >= deadlineMs || outerSignal?.aborted) {
         partial = true;
-        stop = true;
+        aborted = true;
+        stopNew = true;
         break;
       }
       const index = cursor++;
-      const item = candidates[index];
-      const ok = await isTitlePlayable(item, fetchText, outerSignal, deadlineMs);
-      if (ok === null) {
-        partial = true;
-        stop = true;
+      if (index > getQuotaCutoff()) {
+        stopNew = true;
         break;
       }
-      if (ok) {
+      const item = candidates[index];
+      const task = { index, controller: new AbortController(), cancelledByQuota: false };
+      activeTasks.add(task);
+      let status;
+      try {
+        status = await isTitlePlayable(item, fetchText, outerSignal, task.controller.signal, deadlineMs);
+      } finally {
+        activeTasks.delete(task);
+      }
+      if (task.cancelledByQuota || status === 'cancelled') {
+        break;
+      }
+      if (status === 'aborted') {
+        partial = true;
+        aborted = true;
+        stopNew = true;
+        abortAllTasks();
+        break;
+      }
+      if (status === 'item_timeout') {
+        partial = true;
+        continue;
+      }
+      if (status === 'playable') {
         accepted.push({ index, item });
-        if (accepted.length >= neededCount) {
-          stop = true;
+        const cutoff = getQuotaCutoff();
+        if (cutoff < Infinity) {
+          stopNew = true;
+          abortTasksAfterCutoff(cutoff);
           break;
         }
       }
@@ -589,7 +645,7 @@ async function filterPlayableWithBudget(candidates, neededCount, fetchText, oute
   const count = Math.min(PLAYABLE_CONCURRENCY, candidates.length);
   await Promise.all(Array.from({ length: count }, () => worker()));
   accepted.sort((a, b) => a.index - b.index);
-  return { items: accepted.map(entry => entry.item), partial };
+  return { items: accepted.map(entry => entry.item), partial, aborted };
 }
 
 export async function browseDouban(params, { fetchText, signal } = {}) {
@@ -670,6 +726,7 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
   let rawStart = 0;
   let exhausted = false;
   let partial = false;
+  let aborted = false;
 
   // 豆瓣 sort=score 按最高分降序，max_rating=9.2 这类小数区间会被前 120+ 条 9.3–9.8 高分片挡住。
   // - 跨整数档（如 8.5..9.2）：并发抓取 [floor(min), floor(max)]（sort=S）与 [floor(max), ceil(max)]（sort=U），去重合并按评分降序；
@@ -725,6 +782,7 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
       const checked = await filterPlayableWithBudget(pool, targetCount, fetchText, signal, deadlineMs);
       matched = checked.items;
       if (checked.partial) partial = true;
+      if (checked.aborted) aborted = true;
     } else {
       matched = pool;
     }
@@ -734,7 +792,7 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
     if (lowerItems.length === 0 || (lowerTotal > 0 && rawStart >= lowerTotal)) {
       exhausted = true;
     }
-    if (matched.length >= targetCount || partial || exhausted) {
+    if (matched.length >= targetCount || aborted || exhausted) {
       return {
         kind: params.kind,
         page: params.page,
@@ -782,6 +840,7 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
       const checked = await filterPlayableWithBudget(batch, remainingNeed, fetchText, signal, deadlineMs);
       matched.push(...checked.items);
       if (checked.partial) partial = true;
+      if (checked.aborted) aborted = true;
     } else {
       matched.push(...batch);
     }
@@ -791,7 +850,7 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
       exhausted = true;
       break;
     }
-    if (partial || (!fixedFractionalWindow && matched.length >= targetCount)) {
+    if (aborted || (!fixedFractionalWindow && matched.length >= targetCount)) {
       break;
     }
   }
@@ -833,7 +892,14 @@ function hasExplicitSeason(title) {
   return /第\s*[\d零一二三四五六七八九十]+\s*[季部]/.test(String(title || '').normalize('NFKC'));
 }
 
-export async function resolveDoubanSubjectByTitleYear(title, year, kind, fetchText, signal, { failOpen = false } = {}) {
+export async function resolveDoubanSubjectByTitleYear(
+  title,
+  year,
+  kind,
+  fetchText,
+  signal,
+  { failOpen = false, returnAmbiguous = false } = {}
+) {
   const cleanTitle = cleanText(title);
   const wanted = catalog.normalizeTitle(cleanTitle);
   if (!wanted) return null;
@@ -891,18 +957,20 @@ export async function resolveDoubanSubjectByTitleYear(title, year, kind, fetchTe
   }
 
   if (!matches.length) return null;
+  let pool = matches;
   if (wantedYear) {
     const exact = matches.filter(item => item.yearDiff === 0);
-    const pool = exact.length ? exact : matches;
-    if (pool.length === 1) {
-      const { yearDiff: _diff, ...chosen } = pool[0];
-      return chosen;
-    }
-    return null;
+    pool = exact.length ? exact : matches;
   }
-  if (matches.length === 1) {
-    const { yearDiff: _diff, ...chosen } = matches[0];
+  if (pool.length === 1) {
+    const { yearDiff: _diff, ...chosen } = pool[0];
     return chosen;
+  }
+  if (returnAmbiguous) {
+    return {
+      ambiguous: true,
+      candidates: pool.slice(0, 6).map(({ yearDiff: _diff, ...cand }) => cand)
+    };
   }
   return null;
 }
@@ -1004,8 +1072,27 @@ export async function getSimilar({ douban_id: rawDoubanId, title, year, kind, li
   let sourceMeta = null;
 
   if (!doubanId) {
-    const resolved = await resolveDoubanSubjectByTitleYear(title, year, kind, fetchText, signal);
+    const resolved = await resolveDoubanSubjectByTitleYear(title, year, kind, fetchText, signal, {
+      returnAmbiguous: true
+    });
     if (!resolved) return { notFound: true };
+    if (resolved.ambiguous) {
+      return {
+        ambiguous: true,
+        candidates: resolved.candidates.map(cand => ({
+          douban_id: cand.douban_id,
+          title: cand.title,
+          year: cand.year,
+          kind: cand.kind || inferDoubanKind({ type: cand.type }),
+          poster_path: cand.posterUrl ? `/api/v1/poster?douban_id=${encodeURIComponent(cand.douban_id)}` : null,
+          similar_path: buildQueryPath('/similar', {
+            douban_id: cand.douban_id,
+            family: family === '1' ? '1' : null,
+            limit: limit === 10 ? null : limit
+          })
+        }))
+      };
+    }
     doubanId = resolved.douban_id;
     sourceMeta = {
       douban_id: resolved.douban_id,
@@ -1074,8 +1161,23 @@ export async function getSimilar({ douban_id: rawDoubanId, title, year, kind, li
 export async function getSubjectInfo({ douban_id: rawDoubanId, title, year, kind }, { fetchText, signal } = {}) {
   let doubanId = rawDoubanId || null;
   if (!doubanId) {
-    const resolved = await resolveDoubanSubjectByTitleYear(title, year, kind, fetchText, signal);
+    const resolved = await resolveDoubanSubjectByTitleYear(title, year, kind, fetchText, signal, {
+      returnAmbiguous: true
+    });
     if (!resolved) return { notFound: true };
+    if (resolved.ambiguous) {
+      return {
+        ambiguous: true,
+        candidates: resolved.candidates.map(cand => ({
+          douban_id: cand.douban_id,
+          title: cand.title,
+          year: cand.year,
+          kind: cand.kind || inferDoubanKind({ type: cand.type }),
+          poster_path: cand.posterUrl ? `/api/v1/poster?douban_id=${encodeURIComponent(cand.douban_id)}` : null,
+          info_path: buildQueryPath('/info', { douban_id: cand.douban_id })
+        }))
+      };
+    }
     doubanId = resolved.douban_id;
   }
 

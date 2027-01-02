@@ -8,6 +8,7 @@ import {
 
 export const ALLOWED_STATIC_DIRS = Object.freeze(['css', 'js', 'libs', 'image', 'download']);
 export const ALLOWED_STATIC_PREFIXES = Object.freeze(ALLOWED_STATIC_DIRS.map(dir => `/${dir}/`));
+export const MIN_API_KEY_LENGTH = 16;
 
 export const ALLOWED_ROOT_FILES = Object.freeze([
   'about.html',
@@ -97,6 +98,12 @@ export function isStealthMode(envOrFlag) {
     return parseBooleanEnv(envOrFlag.STEALTH_MODE);
   }
   return parseBooleanEnv(envOrFlag);
+}
+
+export function isStealthApiHidden(stealthMode, apiKey = '') {
+  const stealth = isStealthMode(stealthMode);
+  const key = typeof apiKey === 'string' ? apiKey.trim() : String(apiKey ?? '').trim();
+  return stealth && key.length < MIN_API_KEY_LENGTH;
 }
 
 export function stealthErrorText(stealthMode, defaultMessage, neutralMessage) {
