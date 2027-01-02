@@ -1,10 +1,10 @@
 package io.github.wxst.libretv;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
-import android.content.pm.SigningInfo;
 import android.os.Build;
 
 import java.io.ByteArrayOutputStream;
@@ -120,6 +120,17 @@ final class AppUpdater {
         }
     }
 
+    private static boolean isValidDownloadApkSuffix(String suffix) {
+        if (suffix == null) return false;
+        if (suffix.length() <= "download/.apk".length()) return false;
+        if (!suffix.regionMatches(true, 0, "download/", 0, "download/".length())) return false;
+        String fileName = suffix.substring("download/".length());
+        return !fileName.isEmpty()
+                && !fileName.contains("/")
+                && fileName.length() > 4
+                && fileName.toLowerCase(Locale.ROOT).endsWith(".apk");
+    }
+
     static String resolveApkUrl(String siteUrl, String apkPath) {
         if (siteUrl == null || apkPath == null) return null;
         String trimmedSite = siteUrl.trim();
@@ -138,15 +149,30 @@ final class AppUpdater {
         if (trimmedPath.startsWith("//") || trimmedPath.matches("(?i)^[a-z][a-z0-9+.-]*:.*")) {
             return null;
         }
-        String relative = trimmedPath.startsWith("/") ? trimmedPath : "/" + trimmedPath;
         try {
-            URI base = new URI(trimmedSite);
+            URI base = new URI(trimmedSite).normalize();
             if (!MainActivity.isHttpScheme(base.getScheme()) || base.getHost() == null) return null;
-            URI resolved = base.resolve(relative).normalize();
+            String rawBasePath = base.getRawPath();
+            String baseDirPath;
+            if (rawBasePath == null || rawBasePath.isEmpty()) {
+                baseDirPath = "/";
+            } else if (rawBasePath.endsWith("/")) {
+                baseDirPath = rawBasePath;
+            } else {
+                int lastSlash = rawBasePath.lastIndexOf('/');
+                baseDirPath = lastSlash >= 0 ? rawBasePath.substring(0, lastSlash + 1) : "/";
+            }
+            if (baseDirPath.contains("..")) return null;
+
+            URI resolved = base.resolve(trimmedPath).normalize();
+            if (resolved.getRawQuery() != null || resolved.getRawFragment() != null) return null;
             String resolvedPath = resolved.getRawPath();
             if (resolvedPath == null || resolvedPath.contains("..")) return null;
-            String lowerResolvedPath = resolvedPath.toLowerCase(Locale.ROOT);
-            if (!lowerResolvedPath.startsWith("/download/") || !lowerResolvedPath.endsWith(".apk")) {
+            boolean underSiteDownload = resolvedPath.startsWith(baseDirPath)
+                    && isValidDownloadApkSuffix(resolvedPath.substring(baseDirPath.length()));
+            boolean underRootDownload = resolvedPath.startsWith("/")
+                    && isValidDownloadApkSuffix(resolvedPath.substring(1));
+            if (!underSiteDownload && !underRootDownload) {
                 return null;
             }
             String fullUrl = resolved.toString();
@@ -202,6 +228,41 @@ final class AppUpdater {
         return installed.equals(archive);
     }
 
+    /**
+     * 校验安装包签名变更是否合法：
+     * - 多签 APK 必须与当前活动签名集合完全一致；
+     * - 单签 APK 除活动签名完全一致外，也允许通过 APK v3 证书轮换链升级（已安装活动签名完全包含在目标包历史链中）。
+     */
+    static boolean isCompatibleSignerChange(
+            Set<String> installedSigners,
+            Set<String> archiveSigners,
+            Set<String> archiveHistory,
+            boolean archiveHasMultipleSigners
+    ) {
+        if (installedSigners == null || archiveSigners == null
+                || installedSigners.isEmpty() || archiveSigners.isEmpty()) {
+            return false;
+        }
+        if (sameSignerSets(installedSigners, archiveSigners)) {
+            return true;
+        }
+        if (archiveHasMultipleSigners || installedSigners.size() != 1 || archiveSigners.size() != 1) {
+            return false;
+        }
+        return archiveHistory != null && archiveHistory.containsAll(installedSigners);
+    }
+
+    static String truncateNotes(String notes, int maxChars) {
+        if (notes == null || maxChars <= 0) return "";
+        if (notes.length() <= maxChars) return notes;
+        int end = maxChars;
+        if (Character.isHighSurrogate(notes.charAt(end - 1))
+                && Character.isLowSurrogate(notes.charAt(end))) {
+            end--;
+        }
+        return notes.substring(0, end);
+    }
+
     static UpdateInfo parseUpdateManifest(String json, String flavor, String expectedPackageName, String siteUrl)
             throws IOException {
         if (json == null || json.trim().isEmpty()) {
@@ -217,7 +278,7 @@ final class AppUpdater {
             throw new IOException("当前包名不可用");
         }
         Map<String, Object> root = parseJsonObject(json);
-        int schema = (int) optLong(root, "schema", -1L);
+        long schema = optLong(root, "schema", -1L);
         if (schema != SCHEMA_VERSION) {
             throw new IOException("不支持的更新清单版本");
         }
@@ -250,8 +311,7 @@ final class AppUpdater {
         if (!SHA256_HEX.matcher(sha256).matches()) {
             throw new IOException("更新包校验值无效");
         }
-        String notes = optString(root, "notes").trim();
-        if (notes.length() > 500) notes = notes.substring(0, 500);
+        String notes = truncateNotes(optString(root, "notes").trim(), 500);
         String updatedAt = optString(root, "updatedAt").trim();
         return new UpdateInfo(flavor, appId, versionCode, versionName, path, apkUrl, size, sha256, notes, updatedAt);
     }
@@ -294,6 +354,9 @@ final class AppUpdater {
 
         MiniJsonReader(String src) {
             this.src = src;
+            if (!src.isEmpty() && src.charAt(0) == '\uFEFF') {
+                this.pos = 1;
+            }
         }
 
         void skipWhitespace() {
@@ -380,13 +443,14 @@ final class AppUpdater {
                         case 't': sb.append('\t'); break;
                         case 'u':
                             if (pos + 4 > src.length()) throw new IOException("更新清单格式错误");
-                            String hex = src.substring(pos, pos + 4);
-                            pos += 4;
-                            try {
-                                sb.append((char) Integer.parseInt(hex, 16));
-                            } catch (NumberFormatException e) {
-                                throw new IOException("更新清单格式错误", e);
+                            int codeUnit = 0;
+                            for (int i = 0; i < 4; i++) {
+                                int digit = hexDigitValue(src.charAt(pos + i));
+                                if (digit < 0) throw new IOException("更新清单格式错误");
+                                codeUnit = (codeUnit << 4) | digit;
                             }
+                            pos += 4;
+                            sb.append((char) codeUnit);
                             break;
                         default:
                             throw new IOException("更新清单格式错误");
@@ -400,12 +464,23 @@ final class AppUpdater {
             throw new IOException("更新清单格式错误");
         }
 
+        private static int hexDigitValue(char ch) {
+            if (ch >= '0' && ch <= '9') return ch - '0';
+            if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+            if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+            return -1;
+        }
+
         private Object readNumber() throws IOException {
             int start = pos;
             if (src.charAt(pos) == '-') pos++;
             int digitsStart = pos;
             while (pos < src.length() && src.charAt(pos) >= '0' && src.charAt(pos) <= '9') pos++;
             if (pos == digitsStart) throw new IOException("更新清单格式错误");
+            // RFC 8259 禁止整数部分前导零（如 01、-01）
+            if (src.charAt(digitsStart) == '0' && pos - digitsStart > 1) {
+                throw new IOException("更新清单格式错误");
+            }
             boolean isFloat = false;
             if (pos < src.length() && src.charAt(pos) == '.') {
                 isFloat = true;
@@ -424,9 +499,20 @@ final class AppUpdater {
             }
             String token = src.substring(start, pos);
             try {
-                if (isFloat) return Double.parseDouble(token);
+                if (isFloat) {
+                    double value = Double.parseDouble(token);
+                    if (!Double.isFinite(value)) throw new IOException("更新清单格式错误");
+                    return value;
+                }
                 return Long.parseLong(token);
             } catch (NumberFormatException e) {
+                if (!isFloat) {
+                    try {
+                        double fallback = Double.parseDouble(token);
+                        if (Double.isFinite(fallback)) return fallback;
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
                 throw new IOException("更新清单格式错误", e);
             }
         }
@@ -441,28 +527,42 @@ final class AppUpdater {
         return info.versionCode;
     }
 
-    @SuppressWarnings("deprecation")
-    private static int signerFlags() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            return PackageManager.GET_SIGNING_CERTIFICATES;
-        }
-        return PackageManager.GET_SIGNATURES;
+    interface FlaggedLoader<T> {
+        T load(int flags);
     }
 
+    interface SignerPresenceCheck<T> {
+        boolean hasSigners(T info);
+    }
+
+    interface ArchiveVerifier {
+        void verify(File apkFile, long currentVersionCode) throws IOException;
+    }
+
+    /**
+     * 兼容 AOSP Issue #159537841（Android 9/10 上 getPackageArchiveInfo 仅传 GET_SIGNING_CERTIFICATES
+     * 时 signingInfo 恒为 null）：API 28+ 先传 GET_SIGNING_CERTIFICATES，无有效签名时再单次重试 GET_SIGNATURES
+     * （不将两 flag 同时传入）。
+     */
+    @SuppressLint("InlinedApi")
     @SuppressWarnings("deprecation")
-    static Set<String> extractSignerSha256Set(PackageInfo info) {
-        if (info == null) return Collections.emptySet();
-        Signature[] signatures = null;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            SigningInfo signingInfo = info.signingInfo;
-            if (signingInfo != null) {
-                signatures = signingInfo.hasMultipleSigners()
-                        ? signingInfo.getApkContentsSigners()
-                        : signingInfo.getSigningCertificateHistory();
-            }
-        } else {
-            signatures = info.signatures;
+    static <T> T loadWithSignatureFallback(
+            boolean useSigningCertificatesApi,
+            FlaggedLoader<T> loader,
+            SignerPresenceCheck<T> hasSigners
+    ) {
+        if (!useSigningCertificatesApi) {
+            return loader.load(PackageManager.GET_SIGNATURES);
         }
+        T primary = loader.load(PackageManager.GET_SIGNING_CERTIFICATES);
+        if (primary != null && hasSigners.hasSigners(primary)) {
+            return primary;
+        }
+        T fallback = loader.load(PackageManager.GET_SIGNATURES);
+        return fallback != null ? fallback : primary;
+    }
+
+    private static Set<String> signaturesToSha256Set(Signature[] signatures) {
         if (signatures == null || signatures.length == 0) {
             return Collections.emptySet();
         }
@@ -477,6 +577,67 @@ final class AppUpdater {
             return Collections.emptySet();
         }
         return result;
+    }
+
+    @SuppressWarnings("deprecation")
+    static Set<String> extractSignerSha256Set(PackageInfo info) {
+        if (info == null) return Collections.emptySet();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && info.signingInfo != null) {
+            Set<String> active = signaturesToSha256Set(info.signingInfo.getApkContentsSigners());
+            if (!active.isEmpty()) {
+                return active;
+            }
+        }
+        return signaturesToSha256Set(info.signatures);
+    }
+
+    static Set<String> extractSignerHistorySha256Set(PackageInfo info) {
+        if (info == null) return Collections.emptySet();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                && info.signingInfo != null
+                && !info.signingInfo.hasMultipleSigners()) {
+            return signaturesToSha256Set(info.signingInfo.getSigningCertificateHistory());
+        }
+        return Collections.emptySet();
+    }
+
+    private static boolean hasMultipleSigners(PackageInfo info, Set<String> activeSigners) {
+        if (info != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && info.signingInfo != null) {
+            return info.signingInfo.hasMultipleSigners();
+        }
+        return activeSigners != null && activeSigners.size() > 1;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static PackageInfo loadInstalledPackageInfo(PackageManager pm, String packageName) throws IOException {
+        final IOException[] error = new IOException[1];
+        PackageInfo info = loadWithSignatureFallback(
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P,
+                flags -> {
+                    try {
+                        return pm.getPackageInfo(packageName, flags);
+                    } catch (PackageManager.NameNotFoundException e) {
+                        error[0] = new IOException("无法读取当前应用签名", e);
+                        return null;
+                    }
+                },
+                pkg -> !extractSignerSha256Set(pkg).isEmpty()
+        );
+        if (info == null) {
+            if (error[0] != null) throw error[0];
+            throw new IOException("无法读取当前应用签名");
+        }
+        return info;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static PackageInfo loadArchivePackageInfo(PackageManager pm, String apkPath) {
+        return loadWithSignatureFallback(
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P,
+                flags -> pm.getPackageArchiveInfo(apkPath, flags),
+                pkg -> (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || pkg.signingInfo != null)
+                        && !extractSignerSha256Set(pkg).isEmpty()
+        );
     }
 
     static boolean verifyFileMatchesSha256(File file, long expectedSize, String expectedSha256) {
@@ -503,14 +664,8 @@ final class AppUpdater {
     static void verifyArchiveMatchesInstalled(Context context, File apkFile, long currentVersionCode) throws IOException {
         PackageManager pm = context.getPackageManager();
         String expectedPackage = context.getPackageName();
-        int flags = signerFlags();
-        PackageInfo installedInfo;
-        try {
-            installedInfo = pm.getPackageInfo(expectedPackage, flags);
-        } catch (PackageManager.NameNotFoundException e) {
-            throw new IOException("无法读取当前应用签名", e);
-        }
-        PackageInfo archiveInfo = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), flags);
+        PackageInfo installedInfo = loadInstalledPackageInfo(pm, expectedPackage);
+        PackageInfo archiveInfo = loadArchivePackageInfo(pm, apkFile.getAbsolutePath());
         if (archiveInfo == null) {
             throw new IOException("下载的安装包已损坏或无法解析");
         }
@@ -523,7 +678,9 @@ final class AppUpdater {
         }
         Set<String> installedSigners = extractSignerSha256Set(installedInfo);
         Set<String> archiveSigners = extractSignerSha256Set(archiveInfo);
-        if (!sameSignerSets(installedSigners, archiveSigners)) {
+        Set<String> archiveHistory = extractSignerHistorySha256Set(archiveInfo);
+        boolean archiveHasMultipleSigners = hasMultipleSigners(archiveInfo, archiveSigners);
+        if (!isCompatibleSignerChange(installedSigners, archiveSigners, archiveHistory, archiveHasMultipleSigners)) {
             throw new IOException("安装包签名校验失败，已拒绝安装");
         }
     }
@@ -539,6 +696,7 @@ final class AppUpdater {
             String siteUrl,
             String cookie,
             String userAgent,
+            boolean identityEncoding,
             AtomicReference<HttpURLConnection> activeConn,
             AtomicBoolean cancelled
     ) throws IOException {
@@ -555,6 +713,9 @@ final class AppUpdater {
             conn.setUseCaches(false);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("Cache-Control", "no-cache");
+            if (identityEncoding) {
+                conn.setRequestProperty("Accept-Encoding", "identity");
+            }
             if (userAgent != null && !userAgent.isEmpty()) {
                 conn.setRequestProperty("User-Agent", userAgent);
             }
@@ -563,7 +724,9 @@ final class AppUpdater {
             }
             if (activeConn != null) activeConn.set(conn);
             try {
+                checkCancelled(cancelled);
                 int code = conn.getResponseCode();
+                checkCancelled(cancelled);
                 if (code == HttpURLConnection.HTTP_MOVED_PERM
                         || code == HttpURLConnection.HTTP_MOVED_TEMP
                         || code == HttpURLConnection.HTTP_SEE_OTHER
@@ -593,9 +756,14 @@ final class AppUpdater {
                     throw new HttpStatusException(code, "更新请求失败（HTTP " + code + "）");
                 }
                 return conn;
-            } catch (IOException e) {
+            } catch (UpdateCancelledException e) {
                 conn.disconnect();
                 if (activeConn != null) activeConn.compareAndSet(conn, null);
+                throw e;
+            } catch (IOException | RuntimeException e) {
+                conn.disconnect();
+                if (activeConn != null) activeConn.compareAndSet(conn, null);
+                checkCancelled(cancelled);
                 throw e;
             }
         }
@@ -615,7 +783,7 @@ final class AppUpdater {
         if (manifestUrl == null) {
             throw new IOException("站点地址无效");
         }
-        HttpURLConnection conn = openWithRedirects(manifestUrl, siteUrl, cookie, userAgent, activeConn, cancelled);
+        HttpURLConnection conn = openWithRedirects(manifestUrl, siteUrl, cookie, userAgent, false, activeConn, cancelled);
         try (InputStream in = conn.getInputStream()) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
@@ -629,15 +797,22 @@ final class AppUpdater {
                 }
                 out.write(buf, 0, read);
             }
+            checkCancelled(cancelled);
             String json = new String(out.toByteArray(), StandardCharsets.UTF_8);
             return parseUpdateManifest(json, flavor, expectedPackageName, siteUrl);
+        } catch (UpdateCancelledException e) {
+            throw e;
+        } catch (IOException | RuntimeException e) {
+            checkCancelled(cancelled);
+            throw e;
         } finally {
             conn.disconnect();
             if (activeConn != null) activeConn.compareAndSet(conn, null);
         }
     }
 
-    private static void replaceFile(File src, File dest) throws IOException {
+    static void replaceFile(File src, File dest) throws IOException {
+        if (src.renameTo(dest)) return;
         if (dest.exists() && !dest.delete()) {
             throw new IOException("无法清理旧更新文件");
         }
@@ -666,22 +841,53 @@ final class AppUpdater {
             AtomicReference<HttpURLConnection> activeConn,
             ProgressListener listener
     ) throws IOException {
+        return downloadAndVerifyApk(
+                ApkUpdateProvider.getUpdatesDir(appContext),
+                ApkUpdateProvider.getUpdateFile(appContext),
+                ApkUpdateProvider.getUpdatePartFile(appContext),
+                info,
+                currentVersionCode,
+                siteUrl,
+                cookie,
+                userAgent,
+                cancelled,
+                activeConn,
+                listener,
+                (file, curVersionCode) -> verifyArchiveMatchesInstalled(appContext, file, curVersionCode)
+        );
+    }
+
+    static File downloadAndVerifyApk(
+            File dir,
+            File apkFile,
+            File partFile,
+            UpdateInfo info,
+            long currentVersionCode,
+            String siteUrl,
+            String cookie,
+            String userAgent,
+            AtomicBoolean cancelled,
+            AtomicReference<HttpURLConnection> activeConn,
+            ProgressListener listener,
+            ArchiveVerifier archiveVerifier
+    ) throws IOException {
         if (info == null) throw new IOException("缺少更新信息");
         if (!isNewerVersionCode(info.versionCode, currentVersionCode)) {
             throw new IOException("当前已是最新版本");
         }
-        File dir = ApkUpdateProvider.getUpdatesDir(appContext);
+        if (dir == null || apkFile == null || partFile == null || archiveVerifier == null) {
+            throw new IOException("更新缓存路径不可用");
+        }
         if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
             throw new IOException("无法创建更新缓存目录");
         }
-        File apkFile = ApkUpdateProvider.getUpdateFile(appContext);
-        File partFile = ApkUpdateProvider.getUpdatePartFile(appContext);
 
         // 若本地已有通过校验的同版本包则直接复用，免去重复下载
         if (verifyFileMatchesSha256(apkFile, info.size, info.sha256)) {
+            checkCancelled(cancelled);
             if (listener != null) listener.onVerifying();
             try {
-                verifyArchiveMatchesInstalled(appContext, apkFile, currentVersionCode);
+                archiveVerifier.verify(apkFile, currentVersionCode);
                 return apkFile;
             } catch (IOException ignored) {
                 //noinspection ResultOfMethodCallIgnored
@@ -695,8 +901,9 @@ final class AppUpdater {
         boolean promoted = false;
         HttpURLConnection conn = null;
         try {
+            checkCancelled(cancelled);
             if (listener != null) listener.onProgress(0L, info.size, 0);
-            conn = openWithRedirects(info.apkUrl, siteUrl, cookie, userAgent, activeConn, cancelled);
+            conn = openWithRedirects(info.apkUrl, siteUrl, cookie, userAgent, true, activeConn, cancelled);
             long contentLength = conn.getContentLengthLong();
             if (contentLength > 0 && contentLength != info.size) {
                 throw new IOException("服务器返回的更新包大小不匹配");
@@ -743,10 +950,15 @@ final class AppUpdater {
                 throw new IOException("更新包 SHA-256 校验失败");
             }
             if (listener != null) listener.onVerifying();
-            verifyArchiveMatchesInstalled(appContext, partFile, currentVersionCode);
+            archiveVerifier.verify(partFile, currentVersionCode);
             replaceFile(partFile, apkFile);
             promoted = true;
             return apkFile;
+        } catch (UpdateCancelledException e) {
+            throw e;
+        } catch (IOException | RuntimeException e) {
+            checkCancelled(cancelled);
+            throw e;
         } finally {
             if (conn != null) {
                 conn.disconnect();
@@ -756,6 +968,25 @@ final class AppUpdater {
                 //noinspection ResultOfMethodCallIgnored
                 partFile.delete();
             }
+        }
+    }
+
+    static void deleteUpdateCacheFiles(Context appContext) {
+        if (appContext == null) return;
+        deleteUpdateCacheFilesInDir(ApkUpdateProvider.getUpdatesDir(appContext));
+    }
+
+    static void deleteUpdateCacheFilesInDir(File updatesDir) {
+        if (updatesDir == null) return;
+        File partFile = new File(updatesDir, ApkUpdateProvider.UPDATE_PART_FILE_NAME);
+        if (partFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            partFile.delete();
+        }
+        File apkFile = new File(updatesDir, ApkUpdateProvider.UPDATE_FILE_NAME);
+        if (apkFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            apkFile.delete();
         }
     }
 
@@ -770,7 +1001,7 @@ final class AppUpdater {
         if (!apkFile.isFile()) return;
         try {
             PackageInfo archiveInfo = appContext.getPackageManager()
-                    .getPackageArchiveInfo(apkFile.getAbsolutePath(), signerFlags());
+                    .getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
             if (archiveInfo == null
                     || !appContext.getPackageName().equals(archiveInfo.packageName)
                     || !isNewerVersionCode(getLongVersionCodeCompat(archiveInfo), currentVersionCode)) {

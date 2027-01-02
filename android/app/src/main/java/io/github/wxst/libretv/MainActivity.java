@@ -78,6 +78,19 @@ import java.util.concurrent.atomic.AtomicReference;
 public class MainActivity extends Activity {
     private static final String PREFS = "libretv";
     private static final String KEY_SITE = "site_url";
+    private static final String KEY_PENDING_INSTALL_SITE = "pending_install_site_url";
+    private static final String KEY_PENDING_INSTALL_VERSION_CODE = "pending_install_version_code";
+    private static final String KEY_PENDING_INSTALL_VERSION_NAME = "pending_install_version_name";
+    private static final String KEY_PENDING_INSTALL_SIZE = "pending_install_size";
+    private static final String KEY_PENDING_INSTALL_SHA256 = "pending_install_sha256";
+    private static final String KEY_PENDING_INSTALL_PATH = "pending_install_path";
+    private static final String KEY_PENDING_INSTALL_NOTES = "pending_install_notes";
+    private static final String KEY_PENDING_INSTALL_UPDATED_AT = "pending_install_updated_at";
+    private static final String KEY_PENDING_INSTALL_SAVED_AT = "pending_install_saved_at_ms";
+    private static final String KEY_PENDING_INSTALL_MODE = "pending_install_mode";
+    static final long PENDING_INSTALL_TTL_MS = 15L * 60L * 1000L;
+    static final String PENDING_INSTALL_MODE_PERMISSION = "permission";
+    static final String PENDING_INSTALL_MODE_BACKGROUND = "background";
     private static final int FILE_CHOOSER_REQUEST = 41;
     private static final int SAVE_DOCUMENT_REQUEST = 42;
     private static final int INSTALL_PERMISSION_REQUEST = 43;
@@ -122,18 +135,385 @@ public class MainActivity extends Activity {
     private boolean saveClosed;
     private String pendingSaveContent;
     private String pendingSaveFileName;
-    private final Object updateLock = new Object();
-    private boolean updateClosed;
-    private boolean updateBusy;
-    private boolean pendingInstallAfterPermission;
-    private AppUpdater.UpdateInfo latestAvailableUpdate;
-    private String verifiedUpdateSha256;
-    private long verifiedUpdateSize;
-    private long verifiedUpdateVersionCode;
-    private final AtomicBoolean updateCancelled = new AtomicBoolean(false);
-    private final AtomicReference<HttpURLConnection> activeUpdateConn = new AtomicReference<>();
-    private String siteUrl;
+    private final UpdateTaskCoordinator updateCoordinator = new UpdateTaskCoordinator();
+    private volatile boolean activityResumed;
+    private volatile String siteUrl;
     private volatile String currentUrl;
+
+    static final class UpdateTask {
+        final int generation;
+        final AtomicBoolean cancelled;
+        final AtomicReference<HttpURLConnection> conn;
+        final AtomicBoolean prevCancelled;
+        final AtomicReference<HttpURLConnection> prevConn;
+        final AppUpdater.UpdateInfo cachedAvailable;
+
+        UpdateTask(
+                int generation,
+                AtomicBoolean cancelled,
+                AtomicReference<HttpURLConnection> conn,
+                AtomicBoolean prevCancelled,
+                AtomicReference<HttpURLConnection> prevConn,
+                AppUpdater.UpdateInfo cachedAvailable
+        ) {
+            this.generation = generation;
+            this.cancelled = cancelled;
+            this.conn = conn;
+            this.prevCancelled = prevCancelled;
+            this.prevConn = prevConn;
+            this.cachedAvailable = cachedAvailable;
+        }
+    }
+
+    static final class CancelSnapshot {
+        final AtomicBoolean prevCancelled;
+        final AtomicReference<HttpURLConnection> prevConn;
+        final AppUpdater.UpdateInfo latestAvailable;
+
+        CancelSnapshot(
+                AtomicBoolean prevCancelled,
+                AtomicReference<HttpURLConnection> prevConn,
+                AppUpdater.UpdateInfo latestAvailable
+        ) {
+            this.prevCancelled = prevCancelled;
+            this.prevConn = prevConn;
+            this.latestAvailable = latestAvailable;
+        }
+    }
+
+    /**
+     * 自更新并发代次与忙态协调器：
+     * 保证取消/重下/恢复安装与后台自动检查之间的严格互斥，并在跨主线程交接（main.post）期间
+     * 保持 busy=true，防止并发 checkAppUpdate 递增代次打断已验签安装拉起。
+     */
+    static final class UpdateTaskCoordinator {
+        private final Object updateLock = new Object();
+        private final AtomicInteger updateGeneration = new AtomicInteger();
+        private boolean updateClosed;
+        private boolean updateBusy;
+        private AtomicBoolean activeUpdateCancelled;
+        private AtomicReference<HttpURLConnection> activeUpdateConn;
+        private AppUpdater.UpdateInfo latestAvailableUpdate;
+        private String verifiedUpdateSha256;
+        private long verifiedUpdateSize;
+        private long verifiedUpdateVersionCode;
+
+        boolean isBusy() {
+            synchronized (updateLock) {
+                return updateBusy;
+            }
+        }
+
+        int currentGeneration() {
+            return updateGeneration.get();
+        }
+
+        AppUpdater.UpdateInfo latestAvailableUpdate() {
+            synchronized (updateLock) {
+                return latestAvailableUpdate;
+            }
+        }
+
+        boolean isStale(UpdateTask task) {
+            return task == null || task.cancelled.get() || task.generation != updateGeneration.get();
+        }
+
+        UpdateTask tryBeginCheck() {
+            synchronized (updateLock) {
+                if (updateClosed || updateBusy) return null;
+                AtomicBoolean prevCancelled = activeUpdateCancelled;
+                AtomicReference<HttpURLConnection> prevConn = activeUpdateConn;
+                int gen = updateGeneration.incrementAndGet();
+                AtomicBoolean taskCancelled = new AtomicBoolean(false);
+                AtomicReference<HttpURLConnection> taskConn = new AtomicReference<>();
+                activeUpdateCancelled = taskCancelled;
+                activeUpdateConn = taskConn;
+                return new UpdateTask(gen, taskCancelled, taskConn, prevCancelled, prevConn, null);
+            }
+        }
+
+        UpdateTask tryBeginBusy(AppUpdater.UpdateInfo overrideAvailable, String targetSiteUrl) {
+            synchronized (updateLock) {
+                if (updateClosed || updateBusy) return null;
+                updateBusy = true;
+                AtomicBoolean prevCancelled = activeUpdateCancelled;
+                AtomicReference<HttpURLConnection> prevConn = activeUpdateConn;
+                int gen = updateGeneration.incrementAndGet();
+                AtomicBoolean taskCancelled = new AtomicBoolean(false);
+                AtomicReference<HttpURLConnection> taskConn = new AtomicReference<>();
+                activeUpdateCancelled = taskCancelled;
+                activeUpdateConn = taskConn;
+                if (overrideAvailable != null) {
+                    latestAvailableUpdate = overrideAvailable;
+                }
+                AppUpdater.UpdateInfo cached = null;
+                if (overrideAvailable == null
+                        && latestAvailableUpdate != null
+                        && targetSiteUrl != null
+                        && isSameSite(targetSiteUrl, latestAvailableUpdate.apkUrl)) {
+                    cached = latestAvailableUpdate;
+                }
+                return new UpdateTask(gen, taskCancelled, taskConn, prevCancelled, prevConn, cached);
+            }
+        }
+
+        void restoreAvailableIfOpen(AppUpdater.UpdateInfo info) {
+            synchronized (updateLock) {
+                if (!updateClosed) {
+                    latestAvailableUpdate = info;
+                }
+            }
+        }
+
+        boolean setLatestAvailableIfCurrent(UpdateTask task, AppUpdater.UpdateInfo info) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task)) return false;
+                latestAvailableUpdate = info;
+                return true;
+            }
+        }
+
+        boolean finishCheck(UpdateTask task, AppUpdater.UpdateInfo info, boolean isNewer, boolean siteMatches) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task) || !siteMatches) {
+                    if (task != null && task.generation == updateGeneration.get()) {
+                        activeUpdateCancelled = null;
+                        activeUpdateConn = null;
+                    }
+                    return false;
+                }
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                latestAvailableUpdate = isNewer ? info : null;
+                return true;
+            }
+        }
+
+        boolean finishCheckOnError(UpdateTask task) {
+            synchronized (updateLock) {
+                if (isStale(task)) return false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return !updateClosed;
+            }
+        }
+
+        void finishCheckOnCancel(UpdateTask task) {
+            synchronized (updateLock) {
+                if (task != null && task.generation == updateGeneration.get()) {
+                    activeUpdateCancelled = null;
+                    activeUpdateConn = null;
+                }
+            }
+        }
+
+        boolean finishBusyUpToDate(UpdateTask task) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task)) return false;
+                latestAvailableUpdate = null;
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return true;
+            }
+        }
+
+        boolean markVerifiedKeepingBusy(UpdateTask task, AppUpdater.UpdateInfo info, boolean siteMatches) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task)) {
+                    return false;
+                }
+                if (!siteMatches) {
+                    updateBusy = false;
+                    activeUpdateCancelled = null;
+                    activeUpdateConn = null;
+                    return false;
+                }
+                verifiedUpdateSha256 = info.sha256;
+                verifiedUpdateSize = info.size;
+                verifiedUpdateVersionCode = info.versionCode;
+                return true;
+            }
+        }
+
+        boolean finishBusyOnMain(UpdateTask task) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task)) {
+                    return false;
+                }
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return true;
+            }
+        }
+
+        boolean finishBusyOnError(UpdateTask task) {
+            synchronized (updateLock) {
+                if (isStale(task)) {
+                    return false;
+                }
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return !updateClosed;
+            }
+        }
+
+        boolean finishBusyOnCancelException(UpdateTask task) {
+            synchronized (updateLock) {
+                if (task == null || task.generation != updateGeneration.get()) {
+                    return false;
+                }
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return !updateClosed && !task.cancelled.get();
+            }
+        }
+
+        boolean releaseBusyIfCurrent(UpdateTask task) {
+            synchronized (updateLock) {
+                if (task == null || task.generation != updateGeneration.get()) {
+                    return false;
+                }
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return true;
+            }
+        }
+
+        void clearCachedMetadata() {
+            synchronized (updateLock) {
+                latestAvailableUpdate = null;
+                verifiedUpdateSha256 = null;
+                verifiedUpdateSize = 0L;
+                verifiedUpdateVersionCode = 0L;
+            }
+        }
+
+        CancelSnapshot cancelActive() {
+            synchronized (updateLock) {
+                updateGeneration.incrementAndGet();
+                AtomicBoolean prevCancelled = activeUpdateCancelled;
+                AtomicReference<HttpURLConnection> prevConn = activeUpdateConn;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                updateBusy = false;
+                return new CancelSnapshot(prevCancelled, prevConn, latestAvailableUpdate);
+            }
+        }
+
+        CancelSnapshot closeAll() {
+            synchronized (updateLock) {
+                updateClosed = true;
+                updateBusy = false;
+                updateGeneration.incrementAndGet();
+                AtomicBoolean prevCancelled = activeUpdateCancelled;
+                AtomicReference<HttpURLConnection> prevConn = activeUpdateConn;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                latestAvailableUpdate = null;
+                verifiedUpdateSha256 = null;
+                verifiedUpdateSize = 0L;
+                verifiedUpdateVersionCode = 0L;
+                return new CancelSnapshot(prevCancelled, prevConn, null);
+            }
+        }
+    }
+
+    static final class PendingInstallState {
+        final String siteUrl;
+        final long versionCode;
+        final String versionName;
+        final long size;
+        final String sha256;
+        final String path;
+        final String notes;
+        final String updatedAt;
+        final long savedAtMs;
+        final String mode;
+
+        PendingInstallState(
+                String siteUrl,
+                long versionCode,
+                String versionName,
+                long size,
+                String sha256,
+                String path,
+                String notes,
+                String updatedAt,
+                long savedAtMs,
+                String mode
+        ) {
+            this.siteUrl = siteUrl;
+            this.versionCode = versionCode;
+            this.versionName = versionName;
+            this.size = size;
+            this.sha256 = sha256;
+            this.path = path;
+            this.notes = notes == null ? "" : notes;
+            this.updatedAt = updatedAt == null ? "" : updatedAt;
+            this.savedAtMs = savedAtMs;
+            this.mode = mode;
+        }
+
+        AppUpdater.UpdateInfo toUpdateInfo(String flavor, String applicationId) {
+            String apkUrl = AppUpdater.resolveApkUrl(siteUrl, path);
+            if (apkUrl == null) return null;
+            return new AppUpdater.UpdateInfo(
+                    flavor,
+                    applicationId,
+                    versionCode,
+                    versionName,
+                    path,
+                    apkUrl,
+                    size,
+                    sha256,
+                    notes,
+                    updatedAt
+            );
+        }
+    }
+
+    static boolean isValidPendingInstall(
+            PendingInstallState pending,
+            String currentSiteUrl,
+            long currentVersionCode,
+            long nowMs
+    ) {
+        if (pending == null) return false;
+        if (currentSiteUrl == null || currentSiteUrl.isEmpty() || !currentSiteUrl.equals(pending.siteUrl)) {
+            return false;
+        }
+        if (!PENDING_INSTALL_MODE_PERMISSION.equals(pending.mode)
+                && !PENDING_INSTALL_MODE_BACKGROUND.equals(pending.mode)) {
+            return false;
+        }
+        if (pending.savedAtMs <= 0L) return false;
+        long ageMs = nowMs - pending.savedAtMs;
+        if (ageMs > PENDING_INSTALL_TTL_MS || ageMs < -60_000L) {
+            return false;
+        }
+        if (!AppUpdater.isNewerVersionCode(pending.versionCode, currentVersionCode)) {
+            return false;
+        }
+        if (pending.versionName == null || pending.versionName.trim().isEmpty()) {
+            return false;
+        }
+        if (pending.size <= 0L || pending.size > AppUpdater.MAX_APK_BYTES) {
+            return false;
+        }
+        if (pending.sha256 == null || !pending.sha256.matches("^[0-9a-fA-F]{64}$")) {
+            return false;
+        }
+        return AppUpdater.resolveApkUrl(pending.siteUrl, pending.path) != null;
+    }
+
+    static boolean shouldKeepScreenOn(boolean isTv, boolean requestedOn) {
+        return isTv || requestedOn;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -175,6 +555,7 @@ public class MainActivity extends Activity {
         cancelActiveUpdate(false);
         clearPendingBack();
         clearPendingSave();
+        resetUpdateStateAndCache();
         exitFullscreen();
         currentUrl = null;
         if (webView != null) {
@@ -725,24 +1106,86 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void cancelActiveUpdate(boolean notifyPage) {
-        updateCancelled.set(true);
-        HttpURLConnection conn = activeUpdateConn.getAndSet(null);
+    private void savePendingInstall(AppUpdater.UpdateInfo info, String targetSiteUrl, String mode) {
+        if (info == null || targetSiteUrl == null || targetSiteUrl.isEmpty() || mode == null) return;
+        prefs().edit()
+                .putString(KEY_PENDING_INSTALL_SITE, targetSiteUrl)
+                .putLong(KEY_PENDING_INSTALL_VERSION_CODE, info.versionCode)
+                .putString(KEY_PENDING_INSTALL_VERSION_NAME, info.versionName)
+                .putLong(KEY_PENDING_INSTALL_SIZE, info.size)
+                .putString(KEY_PENDING_INSTALL_SHA256, info.sha256)
+                .putString(KEY_PENDING_INSTALL_PATH, info.path)
+                .putString(KEY_PENDING_INSTALL_NOTES, info.notes)
+                .putString(KEY_PENDING_INSTALL_UPDATED_AT, info.updatedAt)
+                .putLong(KEY_PENDING_INSTALL_SAVED_AT, System.currentTimeMillis())
+                .putString(KEY_PENDING_INSTALL_MODE, mode)
+                .apply();
+    }
+
+    private PendingInstallState loadPendingInstall() {
+        SharedPreferences p = prefs();
+        String mode = p.getString(KEY_PENDING_INSTALL_MODE, "");
+        if (mode == null || mode.isEmpty()) return null;
+        return new PendingInstallState(
+                p.getString(KEY_PENDING_INSTALL_SITE, ""),
+                p.getLong(KEY_PENDING_INSTALL_VERSION_CODE, -1L),
+                p.getString(KEY_PENDING_INSTALL_VERSION_NAME, ""),
+                p.getLong(KEY_PENDING_INSTALL_SIZE, -1L),
+                p.getString(KEY_PENDING_INSTALL_SHA256, ""),
+                p.getString(KEY_PENDING_INSTALL_PATH, ""),
+                p.getString(KEY_PENDING_INSTALL_NOTES, ""),
+                p.getString(KEY_PENDING_INSTALL_UPDATED_AT, ""),
+                p.getLong(KEY_PENDING_INSTALL_SAVED_AT, 0L),
+                mode
+        );
+    }
+
+    private void clearPendingInstall() {
+        prefs().edit()
+                .remove(KEY_PENDING_INSTALL_SITE)
+                .remove(KEY_PENDING_INSTALL_VERSION_CODE)
+                .remove(KEY_PENDING_INSTALL_VERSION_NAME)
+                .remove(KEY_PENDING_INSTALL_SIZE)
+                .remove(KEY_PENDING_INSTALL_SHA256)
+                .remove(KEY_PENDING_INSTALL_PATH)
+                .remove(KEY_PENDING_INSTALL_NOTES)
+                .remove(KEY_PENDING_INSTALL_UPDATED_AT)
+                .remove(KEY_PENDING_INSTALL_SAVED_AT)
+                .remove(KEY_PENDING_INSTALL_MODE)
+                .apply();
+    }
+
+    private void resetUpdateStateAndCache() {
+        clearPendingInstall();
+        updateCoordinator.clearCachedMetadata();
+        final Context appContext = getApplicationContext();
+        try {
+            updateExecutor.execute(() -> AppUpdater.deleteUpdateCacheFiles(appContext));
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private void disconnectQuietly(AtomicReference<HttpURLConnection> connRef) {
+        if (connRef == null) return;
+        HttpURLConnection conn = connRef.getAndSet(null);
         if (conn != null) {
             try {
                 conn.disconnect();
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
         }
-        AppUpdater.UpdateInfo info;
-        synchronized (updateLock) {
-            info = latestAvailableUpdate;
-            updateBusy = false;
-            pendingInstallAfterPermission = false;
+    }
+
+    private void cancelActiveUpdate(boolean notifyPage) {
+        CancelSnapshot snapshot = updateCoordinator.cancelActive();
+        clearPendingInstall();
+        if (snapshot.prevCancelled != null) {
+            snapshot.prevCancelled.set(true);
         }
+        disconnectQuietly(snapshot.prevConn);
         dismissInstallPermissionDialog();
         if (notifyPage) {
-            callUpdatePage(updatePayload("cancelled", info, -1, -1, -1, "", true));
+            callUpdatePage(updatePayload("cancelled", snapshot.latestAvailable, -1, -1, -1, "", true));
         }
     }
 
@@ -756,46 +1199,41 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void requestInstallOrLaunch(AppUpdater.UpdateInfo info) {
-        if (isFinishing() || isDestroyed()) return;
+    private void requestInstallOrLaunch(AppUpdater.UpdateInfo info, String targetSiteUrl) {
+        if (info == null || isFinishing() || isDestroyed()) return;
+        if (targetSiteUrl == null || !targetSiteUrl.equals(siteUrl)) return;
+        if (!activityResumed) {
+            savePendingInstall(info, targetSiteUrl, PENDING_INSTALL_MODE_BACKGROUND);
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
-            synchronized (updateLock) {
-                pendingInstallAfterPermission = true;
-            }
             callUpdatePage(updatePayload("permission_required", info, 100, info.size, info.size, "", true));
             dismissInstallPermissionDialog();
             AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
                     .setTitle("需要允许安装更新")
                     .setMessage("请允许 LibreTV 安装来自此应用的应用更新，授权后将自动继续安装 v" + info.versionName + "。")
                     .setPositiveButton("去开启", (d, w) -> {
+                        savePendingInstall(info, targetSiteUrl, PENDING_INSTALL_MODE_PERMISSION);
                         try {
                             Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                     Uri.parse("package:" + getPackageName()));
                             startActivityForResult(intent, INSTALL_PERMISSION_REQUEST);
                         } catch (ActivityNotFoundException e) {
-                            synchronized (updateLock) {
-                                pendingInstallAfterPermission = false;
-                            }
-                            launchApkInstaller(info);
+                            clearPendingInstall();
+                            launchApkInstaller(info, targetSiteUrl);
                         } catch (Exception e) {
-                            synchronized (updateLock) {
-                                pendingInstallAfterPermission = false;
-                            }
+                            clearPendingInstall();
                             String msg = formatExceptionMessage(e);
                             callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
                             showToast("无法打开授权设置：" + msg);
                         }
                     })
                     .setNegativeButton("取消", (d, w) -> {
-                        synchronized (updateLock) {
-                            pendingInstallAfterPermission = false;
-                        }
+                        clearPendingInstall();
                         callUpdatePage(updatePayload("cancelled", info, -1, -1, -1, "", true));
                     })
                     .setOnCancelListener(d -> {
-                        synchronized (updateLock) {
-                            pendingInstallAfterPermission = false;
-                        }
+                        clearPendingInstall();
                         callUpdatePage(updatePayload("cancelled", info, -1, -1, -1, "", true));
                     })
                     .setCancelable(true)
@@ -807,11 +1245,17 @@ public class MainActivity extends Activity {
             dialog.show();
             return;
         }
-        launchApkInstaller(info);
+        clearPendingInstall();
+        launchApkInstaller(info, targetSiteUrl);
     }
 
-    private void launchApkInstaller(AppUpdater.UpdateInfo info) {
-        if (isFinishing() || isDestroyed()) return;
+    private void launchApkInstaller(AppUpdater.UpdateInfo info, String targetSiteUrl) {
+        if (info == null || isFinishing() || isDestroyed()) return;
+        if (targetSiteUrl == null || !targetSiteUrl.equals(siteUrl)) return;
+        if (!activityResumed) {
+            savePendingInstall(info, targetSiteUrl, PENDING_INSTALL_MODE_BACKGROUND);
+            return;
+        }
         File apkFile = ApkUpdateProvider.getUpdateFile(getApplicationContext());
         if (!apkFile.isFile()) {
             String msg = "更新安装包不存在，请重新下载";
@@ -823,13 +1267,106 @@ public class MainActivity extends Activity {
             Uri uri = ApkUpdateProvider.getUpdateUri(getApplicationContext());
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(uri, ApkUpdateProvider.MIME_TYPE_APK);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(intent);
             callUpdatePage(updatePayload("installing", info, 100, info.size, info.size, "", true));
         } catch (Exception e) {
             String msg = "无法拉起系统安装器：" + formatExceptionMessage(e);
             callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
             showToast(msg);
+        }
+    }
+
+    private void resumePendingInstallIfNeeded() {
+        if (!activityResumed || isFinishing() || isDestroyed()) return;
+        final PendingInstallState pending = loadPendingInstall();
+        if (pending == null) return;
+        final String currentSite = siteUrl;
+        final long currentVersionCode = appVersionCode();
+        if (!isValidPendingInstall(pending, currentSite, currentVersionCode, System.currentTimeMillis())) {
+            clearPendingInstall();
+            return;
+        }
+        final AppUpdater.UpdateInfo info = pending.toUpdateInfo(appFlavor(), getPackageName());
+        if (info == null) {
+            clearPendingInstall();
+            return;
+        }
+        if (PENDING_INSTALL_MODE_PERMISSION.equals(pending.mode)
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !getPackageManager().canRequestPackageInstalls()) {
+            clearPendingInstall();
+            updateCoordinator.restoreAvailableIfOpen(info);
+            String msg = "未开启允许安装应用权限，请开启后重试";
+            callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
+            showToast(msg);
+            return;
+        }
+        final UpdateTask task = updateCoordinator.tryBeginBusy(info, null);
+        if (task == null) return;
+        if (task.prevCancelled != null) task.prevCancelled.set(true);
+        disconnectQuietly(task.prevConn);
+
+        final Context appContext = getApplicationContext();
+        try {
+            updateExecutor.execute(() -> {
+                try {
+                    if (updateCoordinator.isStale(task)) return;
+                    callUpdatePage(updatePayload("verifying", info, 100, info.size, info.size, "", true));
+                    File apkFile = ApkUpdateProvider.getUpdateFile(appContext);
+                    if (!AppUpdater.verifyFileMatchesSha256(apkFile, pending.size, pending.sha256)) {
+                        if (!updateCoordinator.finishBusyOnError(task)) return;
+                        clearPendingInstall();
+                        String msg = "更新包校验已失效，请重新下载";
+                        callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
+                        showToast(msg);
+                        return;
+                    }
+                    try {
+                        AppUpdater.verifyArchiveMatchesInstalled(appContext, apkFile, currentVersionCode);
+                    } catch (IOException e) {
+                        if (!updateCoordinator.finishBusyOnError(task)) return;
+                        clearPendingInstall();
+                        String msg = formatExceptionMessage(e);
+                        callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
+                        showToast(msg);
+                        return;
+                    }
+                    if (!updateCoordinator.markVerifiedKeepingBusy(task, info, pending.siteUrl.equals(siteUrl))) {
+                        return;
+                    }
+                    Runnable launchTask = () -> {
+                        if (!updateCoordinator.finishBusyOnMain(task)) {
+                            return;
+                        }
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (!pending.siteUrl.equals(siteUrl)) {
+                            clearPendingInstall();
+                            return;
+                        }
+                        if (!activityResumed) {
+                            savePendingInstall(info, pending.siteUrl, PENDING_INSTALL_MODE_BACKGROUND);
+                            return;
+                        }
+                        clearPendingInstall();
+                        requestInstallOrLaunch(info, pending.siteUrl);
+                    };
+                    if (!main.post(launchTask)) {
+                        updateCoordinator.releaseBusyIfCurrent(task);
+                    }
+                } catch (Exception e) {
+                    if (updateCoordinator.finishBusyOnError(task)) {
+                        clearPendingInstall();
+                        String msg = formatExceptionMessage(e);
+                        callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
+                        showToast(msg);
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            updateCoordinator.releaseBusyIfCurrent(task);
         }
     }
 
@@ -1073,51 +1610,8 @@ public class MainActivity extends Activity {
             return;
         }
         if (requestCode == INSTALL_PERMISSION_REQUEST) {
-            boolean waiting;
-            AppUpdater.UpdateInfo info;
-            String expectedSha;
-            long expectedSize;
-            long expectedVersionCode;
-            synchronized (updateLock) {
-                waiting = pendingInstallAfterPermission;
-                pendingInstallAfterPermission = false;
-                info = latestAvailableUpdate;
-                expectedSha = verifiedUpdateSha256;
-                expectedSize = verifiedUpdateSize;
-                expectedVersionCode = verifiedUpdateVersionCode;
-            }
-            if (!waiting || info == null) return;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
-                String msg = "未开启允许安装应用权限，已取消更新";
-                callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
-                showToast(msg);
-                return;
-            }
-            final Context appContext = getApplicationContext();
-            final long currentVersionCode = appVersionCode();
-            try {
-                updateExecutor.execute(() -> {
-                    File apkFile = ApkUpdateProvider.getUpdateFile(appContext);
-                    if (expectedSha == null
-                            || expectedVersionCode != info.versionCode
-                            || !AppUpdater.verifyFileMatchesSha256(apkFile, expectedSize, expectedSha)) {
-                        String msg = "更新包校验已失效，请重新下载";
-                        callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
-                        showToast(msg);
-                        return;
-                    }
-                    try {
-                        AppUpdater.verifyArchiveMatchesInstalled(appContext, apkFile, currentVersionCode);
-                    } catch (IOException e) {
-                        String msg = formatExceptionMessage(e);
-                        callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
-                        showToast(msg);
-                        return;
-                    }
-                    main.post(() -> launchApkInstaller(info));
-                });
-            } catch (RejectedExecutionException ignored) {
-            }
+            // 部分国产 ROM / TV 的系统设置页为 singleTask，会在打开设置时立即回调 RESULT_CANCELED；
+            // 权限授权结果与安装恢复统一在 onResume() 读取持久化待安装记录处理，并兼容 Android 11 杀进程重启。
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
@@ -1179,11 +1673,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         if (webView != null) webView.onResume();
+        resumePendingInstallIfNeeded();
     }
 
     @Override
     protected void onPause() {
+        activityResumed = false;
         clearPendingBack();
         if (webView != null) webView.onPause();
         flushCookies();
@@ -1196,6 +1693,7 @@ public class MainActivity extends Activity {
         dismissErrorDialog();
         dismissInstallPermissionDialog();
         clearPendingBack();
+        activityResumed = false;
         if (fileCallback != null) {
             fileCallback.onReceiveValue(null);
             fileCallback = null;
@@ -1208,23 +1706,11 @@ public class MainActivity extends Activity {
             pendingSaveContent = null;
             pendingSaveFileName = null;
         }
-        synchronized (updateLock) {
-            updateClosed = true;
-            updateBusy = false;
-            pendingInstallAfterPermission = false;
-            latestAvailableUpdate = null;
-            verifiedUpdateSha256 = null;
-            verifiedUpdateSize = 0L;
-            verifiedUpdateVersionCode = 0L;
+        CancelSnapshot snapshot = updateCoordinator.closeAll();
+        if (snapshot.prevCancelled != null) {
+            snapshot.prevCancelled.set(true);
         }
-        updateCancelled.set(true);
-        HttpURLConnection updateConn = activeUpdateConn.getAndSet(null);
-        if (updateConn != null) {
-            try {
-                updateConn.disconnect();
-            } catch (Exception ignored) {
-            }
-        }
+        disconnectQuietly(snapshot.prevConn);
         discoverGeneration.incrementAndGet();
         synchronized (discoverLock) {
             if (activeDiscover != null) {
@@ -1294,44 +1780,45 @@ public class MainActivity extends Activity {
                 final String flavor = appFlavor();
                 final String pkg = getPackageName();
                 final long currentCode = appVersionCode();
-                synchronized (updateLock) {
-                    if (updateClosed || updateBusy) return;
-                }
+                final UpdateTask task = updateCoordinator.tryBeginCheck();
+                if (task == null) return;
+                if (task.prevCancelled != null) task.prevCancelled.set(true);
+                disconnectQuietly(task.prevConn);
                 if (manual) {
                     callUpdatePage(updatePayload("checking", null, -1, -1, -1, "", true));
                 }
                 try {
                     updateExecutor.execute(() -> {
                         try {
+                            if (updateCoordinator.isStale(task)) return;
                             AppUpdater.UpdateInfo info = AppUpdater.fetchManifest(
-                                    targetSiteUrl, flavor, pkg, cookie, ua, null, activeUpdateConn);
-                            if (AppUpdater.isNewerVersionCode(info.versionCode, currentCode)) {
-                                synchronized (updateLock) {
-                                    latestAvailableUpdate = info;
-                                }
-                                callUpdatePage(updatePayload("available", info, -1, -1, info.size, "", manual));
-                            } else {
-                                synchronized (updateLock) {
-                                    latestAvailableUpdate = null;
-                                }
-                                if (manual) {
-                                    callUpdatePage(updatePayload("up_to_date", null, -1, -1, -1, "", true));
-                                }
+                                    targetSiteUrl, flavor, pkg, cookie, ua, task.cancelled, task.conn);
+                            boolean isNewer = AppUpdater.isNewerVersionCode(info.versionCode, currentCode);
+                            if (!updateCoordinator.finishCheck(task, info, isNewer, targetSiteUrl.equals(siteUrl))) {
+                                return;
                             }
+                            if (isNewer) {
+                                callUpdatePage(updatePayload("available", info, -1, -1, info.size, "", manual));
+                            } else if (manual) {
+                                callUpdatePage(updatePayload("up_to_date", null, -1, -1, -1, "", true));
+                            }
+                        } catch (AppUpdater.UpdateCancelledException ignored) {
+                            updateCoordinator.finishCheckOnCancel(task);
                         } catch (AppUpdater.HttpStatusException e) {
-                            if (manual) {
+                            if (updateCoordinator.finishCheckOnError(task) && manual) {
                                 String msg = e.statusCode == 404
                                         ? "当前站点未提供 App 更新清单"
                                         : formatExceptionMessage(e);
                                 callUpdatePage(updatePayload("error", null, -1, -1, -1, msg, true));
                             }
                         } catch (Exception e) {
-                            if (manual) {
+                            if (updateCoordinator.finishCheckOnError(task) && manual) {
                                 callUpdatePage(updatePayload("error", null, -1, -1, -1, formatExceptionMessage(e), true));
                             }
                         }
                     });
                 } catch (RejectedExecutionException ignored) {
+                    updateCoordinator.finishCheckOnCancel(task);
                 }
             });
         }
@@ -1342,15 +1829,12 @@ public class MainActivity extends Activity {
             flushCookies();
             main.post(() -> {
                 if (!isWebViewActive() || !isBridgeOriginAllowedOnMain()) return;
-                final AppUpdater.UpdateInfo cachedInfo;
-                synchronized (updateLock) {
-                    if (updateClosed) return;
-                    if (updateBusy) return;
-                    updateBusy = true;
-                    cachedInfo = latestAvailableUpdate;
-                }
-                updateCancelled.set(false);
                 final String targetSiteUrl = siteUrl;
+                final UpdateTask task = updateCoordinator.tryBeginBusy(null, targetSiteUrl);
+                if (task == null) return;
+                if (task.prevCancelled != null) task.prevCancelled.set(true);
+                disconnectQuietly(task.prevConn);
+                final AppUpdater.UpdateInfo cachedInfo = task.cachedAvailable;
                 final String manifestUrl = AppUpdater.resolveManifestUrl(targetSiteUrl);
                 final String cookie = manifestUrl != null ? readWebCookie(manifestUrl) : "";
                 final String ua = webView.getSettings().getUserAgentString();
@@ -1362,20 +1846,19 @@ public class MainActivity extends Activity {
                     updateExecutor.execute(() -> {
                         AppUpdater.UpdateInfo target = cachedInfo;
                         try {
+                            if (updateCoordinator.isStale(task)) return;
                             if (target == null) {
                                 callUpdatePage(updatePayload("checking", null, -1, -1, -1, "", true));
                                 target = AppUpdater.fetchManifest(
-                                        targetSiteUrl, flavor, pkg, cookie, ua, updateCancelled, activeUpdateConn);
+                                        targetSiteUrl, flavor, pkg, cookie, ua, task.cancelled, task.conn);
                                 if (!AppUpdater.isNewerVersionCode(target.versionCode, currentCode)) {
-                                    synchronized (updateLock) {
-                                        latestAvailableUpdate = null;
-                                        updateBusy = false;
+                                    if (updateCoordinator.finishBusyUpToDate(task)) {
+                                        callUpdatePage(updatePayload("up_to_date", null, -1, -1, -1, "", true));
                                     }
-                                    callUpdatePage(updatePayload("up_to_date", null, -1, -1, -1, "", true));
                                     return;
                                 }
-                                synchronized (updateLock) {
-                                    latestAvailableUpdate = target;
+                                if (!updateCoordinator.setLatestAvailableIfCurrent(task, target)) {
+                                    return;
                                 }
                             }
                             final AppUpdater.UpdateInfo finalTarget = target;
@@ -1387,49 +1870,50 @@ public class MainActivity extends Activity {
                                     targetSiteUrl,
                                     apkCookie.isEmpty() ? cookie : apkCookie,
                                     ua,
-                                    updateCancelled,
-                                    activeUpdateConn,
+                                    task.cancelled,
+                                    task.conn,
                                     new AppUpdater.ProgressListener() {
                                         @Override
                                         public void onProgress(long bytesRead, long totalBytes, int percent) {
+                                            if (updateCoordinator.isStale(task)) return;
                                             callUpdatePage(updatePayload("downloading", finalTarget, percent, bytesRead, totalBytes, "", true));
                                         }
 
                                         @Override
                                         public void onVerifying() {
+                                            if (updateCoordinator.isStale(task)) return;
                                             callUpdatePage(updatePayload("verifying", finalTarget, 100, finalTarget.size, finalTarget.size, "", true));
                                         }
                                     }
                             );
-                            synchronized (updateLock) {
-                                if (updateClosed || updateCancelled.get()) {
-                                    updateBusy = false;
+                            if (!updateCoordinator.markVerifiedKeepingBusy(task, finalTarget, targetSiteUrl.equals(siteUrl))) {
+                                return;
+                            }
+                            Runnable launchTask = () -> {
+                                if (!updateCoordinator.finishBusyOnMain(task)) {
                                     return;
                                 }
-                                verifiedUpdateSha256 = finalTarget.sha256;
-                                verifiedUpdateSize = finalTarget.size;
-                                verifiedUpdateVersionCode = finalTarget.versionCode;
-                                updateBusy = false;
+                                if (isFinishing() || isDestroyed() || !targetSiteUrl.equals(siteUrl)) {
+                                    return;
+                                }
+                                requestInstallOrLaunch(finalTarget, targetSiteUrl);
+                            };
+                            if (!main.post(launchTask)) {
+                                updateCoordinator.releaseBusyIfCurrent(task);
                             }
-                            main.post(() -> requestInstallOrLaunch(finalTarget));
                         } catch (AppUpdater.UpdateCancelledException e) {
-                            synchronized (updateLock) {
-                                updateBusy = false;
+                            if (updateCoordinator.finishBusyOnCancelException(task)) {
+                                callUpdatePage(updatePayload("cancelled", target, -1, -1, -1, "", true));
                             }
-                            callUpdatePage(updatePayload("cancelled", target, -1, -1, -1, "", true));
                         } catch (Exception e) {
-                            synchronized (updateLock) {
-                                updateBusy = false;
-                            }
+                            if (!updateCoordinator.finishBusyOnError(task)) return;
                             String msg = formatExceptionMessage(e);
                             callUpdatePage(updatePayload("error", target, -1, -1, -1, msg, true));
                             showToast("更新失败：" + msg);
                         }
                     });
                 } catch (RejectedExecutionException e) {
-                    synchronized (updateLock) {
-                        updateBusy = false;
-                    }
+                    updateCoordinator.releaseBusyIfCurrent(task);
                 }
             });
         }
@@ -1457,10 +1941,14 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void keepScreenOn(boolean on) {
             if (!isBridgeOriginAllowed()) return;
+            if (BuildConfig.IS_TV && !on) return;
             main.post(() -> {
                 if (isFinishing() || isDestroyed() || !isBridgeOriginAllowedOnMain()) return;
-                if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (shouldKeepScreenOn(BuildConfig.IS_TV, on)) {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
             });
         }
 

@@ -2,7 +2,7 @@
 <!-- 电视版：出现在电视桌面（Leanback），不要求触摸屏 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <!-- 电视版不投屏，不需要组播权限：只剩上网一个权限 -->
+    <!-- 电视版不投屏，移除组播权限；保留上网权限与按需引导开启的安装未知应用权限（应用内自更新） -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" tools:node="remove" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
