@@ -604,24 +604,28 @@ test('v1.10.8 theme.css, index.html, ci.yml and README.md include required guard
 });
 
 test('v1.10.8 sync-android-update.mjs validates embedded APK AXML metadata and CLI option values', async t => {
+  const gradle = await read('android/app/build.gradle');
+  assert.match(gradle, /\bversionCode\s+11\b/);
+  assert.match(gradle, /\bversionName\s+'1\.2\.6'/);
+
   // Real repository APKs (DEFLATE + UTF-16LE AXML)
   const phoneMeta = readApkManifestMetadata(path.join(REPO_ROOT, 'download/LibreTV.apk'));
   const tvMeta = readApkManifestMetadata(path.join(REPO_ROOT, 'download/LibreTV-TV.apk'));
   assert.deepEqual(phoneMeta, {
     packageName: 'io.github.wxst.libretv',
-    versionCode: 10,
-    versionName: '1.2.5'
+    versionCode: 11,
+    versionName: '1.2.6'
   });
   assert.deepEqual(tvMeta, {
     packageName: 'io.github.wxst.libretv.tv',
-    versionCode: 10,
-    versionName: '1.2.5-tv'
+    versionCode: 11,
+    versionName: '1.2.6-tv'
   });
 
   const { stdout } = await execFileAsync('node', ['scripts/sync-android-update.mjs', '--check'], {
     cwd: REPO_ROOT
   });
-  assert.match(stdout, /Android update manifest OK: 1\.2\.5 \(versionCode 10,/);
+  assert.match(stdout, /Android update manifest OK: 1\.2\.6 \(versionCode 11,/);
 
   // Synthetic valid repo (STORE + UTF-16 phone, DEFLATE + UTF-8 TV)
   const validDir = makeTempRepo({

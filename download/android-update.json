@@ -1,21 +1,21 @@
 {
   "schema": 1,
-  "updatedAt": "2027-01-01",
-  "notes": "支持应用内自动检查、带登录态下载、SHA-256 与签名证书校验及一键覆盖安装更新（手机版/电视版通用）",
+  "updatedAt": "2027-01-02",
+  "notes": "修复 Android 9/10 签名校验与 Android 11 权限恢复流程、取消竞态、旧壳隐身站引导、旧 WebView 按钮显隐、TV 焦点与 DLNA 发现阻塞",
   "phone": {
     "applicationId": "io.github.wxst.libretv",
-    "versionCode": 10,
-    "versionName": "1.2.5",
+    "versionCode": 11,
+    "versionName": "1.2.6",
     "path": "/download/LibreTV.apk",
-    "size": 114148,
-    "sha256": "9e7fb169a2bf5926c6ea1b009911d92c254d8cddd8ba2c4dee04f44b1babe8ba"
+    "size": 120460,
+    "sha256": "5374a2a6a3a82df1ce8d486ceb5b56a34a6dd25e895d04ce31d8938553c2a83b"
   },
   "tv": {
     "applicationId": "io.github.wxst.libretv.tv",
-    "versionCode": 10,
-    "versionName": "1.2.5-tv",
+    "versionCode": 11,
+    "versionName": "1.2.6-tv",
     "path": "/download/LibreTV-TV.apk",
-    "size": 122992,
-    "sha256": "9ed239ba0ab72048f54fc7a9f45afc76e3d5d3cae5cea184bf1f113c704bb33d"
+    "size": 129340,
+    "sha256": "497e0d33bb31ef0ceda1fadf60b4e825a32cd4e11c8e127c296994980e13fb8a"
   }
 }

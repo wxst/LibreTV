@@ -123,8 +123,15 @@ test('v1.10.6 Android manifest, provider, updater and MainActivity wire in-app u
     read('android/app/src/main/java/io/github/wxst/libretv/MainActivity.java')
   ]);
 
-  assert.match(gradle, /versionCode\s+10\b/);
-  assert.match(gradle, /versionName\s+'1\.2\.5'/);
+  const versionCodeMatch = gradle.match(/\bversionCode\s+(\d+)\b/);
+  assert.ok(versionCodeMatch && Number(versionCodeMatch[1]) >= 10, `expected versionCode >= 10, got ${versionCodeMatch?.[1]}`);
+  const versionNameMatch = gradle.match(/\bversionName\s+'(\d+)\.(\d+)\.(\d+)'/);
+  assert.ok(versionNameMatch, 'expected numeric semver versionName in build.gradle');
+  const [, major, minor, patch] = versionNameMatch.map(Number);
+  assert.ok(
+    major > 1 || (major === 1 && (minor > 2 || (minor === 2 && patch >= 5))),
+    `expected versionName >= 1.2.5, got ${major}.${minor}.${patch}`
+  );
   assert.match(manifest, /android\.permission\.REQUEST_INSTALL_PACKAGES/);
   assert.match(manifest, /android:name="\.ApkUpdateProvider"/);
   assert.match(manifest, /android:authorities="\$\{applicationId\}\.updateprovider"/);
@@ -345,8 +352,8 @@ test('v1.10.6 server.mjs protects /download/android-update.json under STEALTH_MO
   assert.match(String(authed.headers['cache-control'] || ''), /private,\s*no-store/);
   const manifest = JSON.parse(authed.body);
   assert.equal(manifest.schema, 1);
-  assert.equal(manifest.phone.versionCode, 10);
-  assert.equal(manifest.tv.versionCode, 10);
+  assert.ok(manifest.phone.versionCode >= 10, `expected phone versionCode >= 10, got ${manifest.phone.versionCode}`);
+  assert.ok(manifest.tv.versionCode >= 10, `expected tv versionCode >= 10, got ${manifest.tv.versionCode}`);
 });
 
 test('v1.10.6 sync-android-update.mjs --check passes against repository manifest', async () => {
