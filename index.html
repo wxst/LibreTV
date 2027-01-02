@@ -151,7 +151,7 @@
                             <input type="checkbox" id="customApiIsAdult" class="form-checkbox h-4 w-4">
                             <label for="customApiIsAdult" class="ml-2 text-xs text-pink-400">黄色资源站</label>
                         </div>
-                        <div class="flex space-x-2">
+                        <div id="customApiFormActions" class="flex space-x-2">
                             <button onclick="submitCustomApiForm()" class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded text-xs">添加</button>
                             <button onclick="cancelAddCustomApi()" class="bg-[#444] hover:bg-[#555] text-white px-3 py-1 rounded text-xs">取消</button>
                         </div>
@@ -262,7 +262,7 @@
     <!-- 顶部导航：品牌（返回首页）· 搜索 · 历史 / 设置 -->
     <header class="lt-topbar">
         <div class="lt-topbar-inner">
-            <a href="/" onclick="resetToHome(); return false;" class="lt-topbar-brand" title="返回首页" aria-label="LibreTV 首页">
+            <a href="./" onclick="resetToHome(); return false;" class="lt-topbar-brand" title="返回首页" aria-label="LibreTV 首页">
                 <span class="lt-brand-mark" aria-hidden="true">
                     <svg viewBox="0 0 24 24" fill="currentColor">
                         <path d="M8 5.14v13.72a1 1 0 001.52.85l11.02-6.86a1 1 0 000-1.7L9.52 4.29A1 1 0 008 5.14z"></path>

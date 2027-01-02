@@ -3,7 +3,14 @@
     const currentParams = new URLSearchParams(window.location.search);
     const rawBaseHref = window.location.href || `${window.location.origin}/watch.html`;
     const baseHref = rawBaseHref.replace(/\/watch\/(?=[?#]|$)/i, '/');
-    const playerUrlObj = new URL('player.html', baseHref);
+    const resolveWatchPath = (relPath = '') => {
+        if (typeof window.SourceUtils?.resolveAppPath === 'function') {
+            return window.SourceUtils.resolveAppPath(relPath);
+        }
+        return new URL(relPath || './', baseHref).pathname;
+    };
+    const appHomePath = resolveWatchPath('');
+    const playerUrlObj = new URL(resolveWatchPath('player.html'), window.location.origin);
 
     // 保留所有原始参数
     currentParams.forEach((value, key) => {
@@ -23,7 +30,7 @@
             try {
                 returnUrl = decodeURIComponent(explicitReturn);
             } catch {
-                returnUrl = '/';
+                returnUrl = appHomePath;
             }
         } else {
             returnUrl = explicitReturn;
@@ -31,19 +38,19 @@
     } else if (referrer && referrer.trim() !== '') {
         returnUrl = referrer;
     } else {
-        returnUrl = '/';
+        returnUrl = appHomePath;
     }
 
     // 仅允许同源 http/https 返回地址
     try {
         const parsedReturn = new URL(returnUrl, window.location.origin);
         if (parsedReturn.origin !== window.location.origin || !['http:', 'https:'].includes(parsedReturn.protocol)) {
-            returnUrl = '/';
+            returnUrl = appHomePath;
         } else {
             returnUrl = parsedReturn.toString();
         }
     } catch {
-        returnUrl = '/';
+        returnUrl = appHomePath;
     }
 
     playerUrlObj.searchParams.set('returnUrl', returnUrl);

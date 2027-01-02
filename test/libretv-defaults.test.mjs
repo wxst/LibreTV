@@ -231,9 +231,9 @@ test('Cloudflare Pages proxy preserves binary image/media responses', async () =
 test('manifest exposes installable PWA metadata', async () => {
   const manifest = JSON.parse(await readProjectFile('manifest.json'));
 
-  assert.equal(manifest.id, '/');
-  assert.equal(manifest.start_url, '/');
-  assert.equal(manifest.scope, '/');
+  assert.equal(manifest.id, './');
+  assert.equal(manifest.start_url, './');
+  assert.equal(manifest.scope, './');
   assert.equal(manifest.display, 'standalone');
   assert.equal(manifest.orientation, 'any');
   assert.equal(manifest.lang, 'zh-CN');
@@ -242,10 +242,10 @@ test('manifest exposes installable PWA metadata', async () => {
   const icon192 = manifest.icons.find(icon => icon.sizes === '192x192');
   const icon512Any = manifest.icons.find(icon => icon.sizes === '512x512' && icon.purpose === 'any');
   const icon512Maskable = manifest.icons.find(icon => icon.sizes === '512x512' && icon.purpose === 'maskable');
-  assert.equal(icon192.src, 'image/icon-192.png');
+  assert.equal(icon192.src, './image/icon-192.png');
   assert.equal(icon192.purpose, 'any');
-  assert.equal(icon512Any.src, 'image/logo-black.png');
-  assert.equal(icon512Maskable.src, 'image/icon-512-maskable.png');
+  assert.equal(icon512Any.src, './image/logo-black.png');
+  assert.equal(icon512Maskable.src, './image/icon-512-maskable.png');
   assert.equal(manifest.screenshots, undefined);
 });
 
@@ -286,7 +286,9 @@ test('pages expose PWA metadata and register the service worker', async () => {
 test('PWA registration handles failures and app updates safely', async () => {
   const registration = await readProjectFile('js/pwa-register.js');
 
-  assert.match(registration, /navigator\.serviceWorker\.register\('\/service-worker\.js'\)/);
+  assert.match(registration, /navigator\.serviceWorker\.register\((?:swUrl|'\/service-worker\.js')\)/);
+  assert.match(registration, /resolveAppPath\('service-worker\.js'\)/);
+  assert.match(registration, /'\.\/service-worker\.js'/);
   assert.match(registration, /catch/);
   assert.match(registration, /console\.warn/);
   assert.match(registration, /controllerchange/);

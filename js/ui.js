@@ -12,11 +12,36 @@ const TOP_DIALOG_IDS = new Set([
 ]);
 
 function isElementVisible(el) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.isElementVisible === 'function') {
+        return window.SourceUtils.isElementVisible(el);
+    }
     if (!el || el.hidden) return false;
     const inlineDisplay = el.style?.display;
     if (inlineDisplay === 'none') return false;
     if (inlineDisplay) return true;
     return !el.classList?.contains?.('hidden');
+}
+
+function resolveUiAppPath(relPath) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function') {
+        return window.SourceUtils.resolveAppPath(relPath);
+    }
+    const rel = String(relPath ?? '').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    return rel ? `/${rel}` : '/';
+}
+
+function toUiRelPathname(pathname, loc) {
+    const raw = String(pathname || '');
+    const base = typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function'
+        ? window.SourceUtils.getAppBasePath(loc)
+        : '/';
+    if (base !== '/' && raw.toLowerCase().startsWith(base.toLowerCase())) {
+        return `/${raw.slice(base.length)}`;
+    }
+    if (base !== '/' && `${raw.toLowerCase()}/` === base.toLowerCase()) {
+        return '/';
+    }
+    return raw;
 }
 
 function getClickEventPath(e) {
@@ -81,6 +106,9 @@ function setPanelVisibility(panel, open) {
 }
 
 function isUiAuthBlocked() {
+    if (typeof window !== 'undefined' && typeof window.isUiAuthBlocked === 'function' && window.isUiAuthBlocked !== isUiAuthBlocked) {
+        return Boolean(window.isUiAuthBlocked());
+    }
     if (typeof window !== 'undefined' && typeof window.isAuthReadyForApp === 'function') {
         return !window.isAuthReadyForApp();
     }
@@ -819,7 +847,14 @@ function getSafeHistoryUrl(rawUrl) {
         const base = origin || 'http://localhost';
         const parsed = new URL(trimmed, base);
         if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== base || parsed.username || parsed.password) return '';
-        if (!/^\/(?:player|watch)\.html$/i.test(parsed.pathname)) return '';
+        const appBase = typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function'
+            ? window.SourceUtils.getAppBasePath()
+            : '/';
+        const isRootPlayerPath = /^\/(?:player|watch)\.html$/i.test(parsed.pathname);
+        const isSubpathPlayerPath = appBase !== '/'
+            && parsed.pathname.toLowerCase().startsWith(appBase.toLowerCase())
+            && /^(?:player|watch)\.html$/i.test(parsed.pathname.slice(appBase.length));
+        if (!isRootPlayerPath && !isSubpathPlayerPath) return '';
         const path = isAbsolute ? `${parsed.origin}${parsed.pathname}` : (trimmed.startsWith('/') ? parsed.pathname : parsed.pathname.slice(1));
         return `${path}${parsed.search}${parsed.hash}`;
     } catch {
@@ -857,6 +892,25 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
     playFromHistoryController = controller;
     activePlayFromHistoryKey = requestKey;
     try {
+        const resolvePath = relPath => (typeof resolveUiAppPath === 'function'
+            ? resolveUiAppPath(relPath)
+            : (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
+                ? window.SourceUtils.resolveAppPath(relPath)
+                : `/${String(relPath || '').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '')}`));
+        const toRelPath = (pathname, loc) => {
+            if (typeof toUiRelPathname === 'function') return toUiRelPathname(pathname, loc);
+            const raw = String(pathname || '');
+            const base = typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function'
+                ? window.SourceUtils.getAppBasePath(loc)
+                : '/';
+            if (base !== '/' && raw.toLowerCase().startsWith(base.toLowerCase())) {
+                return `/${raw.slice(base.length)}`;
+            }
+            if (base !== '/' && `${raw.toLowerCase()}/` === base.toLowerCase()) {
+                return '/';
+            }
+            return raw;
+        };
         let episodesList = [];
         let historyItem = null; // To store the full history item
         let syncSuccessful = false;
@@ -904,7 +958,7 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
                         }
                     }
                 }
-                const apiUrl = `/api/detail?id=${encodeURIComponent(historyItem.vod_id)}${detailParams}&_t=${timestamp}`;
+                const apiUrl = `${resolvePath('api/detail')}?id=${encodeURIComponent(historyItem.vod_id)}${detailParams}&_t=${timestamp}`;
 
                 timeoutId = setTimeout(() => controller.abort(), 10000); // 10 second timeout
 
@@ -1004,8 +1058,9 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
 
         // 保存当前页面URL作为返回地址
         let currentPath;
-        if (window.location.pathname.startsWith('/player.html') || window.location.pathname.startsWith('/watch.html')) {
-            currentPath = localStorage.getItem('lastPageUrl') || '/';
+        const currentRelPath = toRelPath(window.location.pathname, window.location).toLowerCase();
+        if (currentRelPath.startsWith('/player.html') || currentRelPath.startsWith('/watch.html')) {
+            currentPath = localStorage.getItem('lastPageUrl') || resolvePath('');
         } else {
             currentPath = window.location.origin + window.location.pathname + window.location.search;
         }
@@ -1019,7 +1074,7 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
         const idForUrl = historyItem ? historyItem.vod_id : '';
 
 
-        const normalizedHistoryPath = parsedHistoryUrl.pathname.toLowerCase();
+        const normalizedHistoryPath = toRelPath(parsedHistoryUrl.pathname, window.location).toLowerCase();
         if (normalizedHistoryPath === '/player.html' || normalizedHistoryPath === '/watch.html') {
             // console.log('检测到嵌套播放链接，解析真实URL');
             try {
@@ -1034,18 +1089,18 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
                     if (sourceNameForUrl && !directWatchUrl.searchParams.get('source')) directWatchUrl.searchParams.set('source', sourceNameForUrl);
                     if (sourceCodeForUrl && !directWatchUrl.searchParams.get('source_code')) directWatchUrl.searchParams.set('source_code', sourceCodeForUrl);
                     if (idForUrl && !directWatchUrl.searchParams.get('id')) directWatchUrl.searchParams.set('id', idForUrl);
-                    playerUrl = `${directWatchUrl.pathname.replace(/^\//, '')}${directWatchUrl.search}${directWatchUrl.hash}`;
+                    playerUrl = `${resolvePath('watch.html')}${directWatchUrl.search}${directWatchUrl.hash}`;
                 } else {
                     const realVideoUrl = rawNestedUrl || safeHistoryUrl;
 
-                    playerUrl = `player.html?url=${encodeURIComponent(realVideoUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
+                    playerUrl = `${resolvePath('player.html')}?url=${encodeURIComponent(realVideoUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
                     if (sourceNameForUrl) playerUrl += `&source=${encodeURIComponent(sourceNameForUrl)}`;
                     if (sourceCodeForUrl) playerUrl += `&source_code=${encodeURIComponent(sourceCodeForUrl)}`;
                     if (idForUrl) playerUrl += `&id=${encodeURIComponent(idForUrl)}`;
                 }
             } catch (e) {
                 // console.error('解析嵌套URL出错:', e);
-                playerUrl = `player.html?url=${encodeURIComponent(safeHistoryUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
+                playerUrl = `${resolvePath('player.html')}?url=${encodeURIComponent(safeHistoryUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
                 if (sourceNameForUrl) playerUrl += `&source=${encodeURIComponent(sourceNameForUrl)}`;
                 if (sourceCodeForUrl) playerUrl += `&source_code=${encodeURIComponent(sourceCodeForUrl)}`;
                 if (idForUrl) playerUrl += `&id=${encodeURIComponent(idForUrl)}`;

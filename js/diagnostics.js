@@ -1,3 +1,13 @@
+function resolveDiagAppPath(relPath) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function') {
+        return window.SourceUtils.resolveAppPath(relPath);
+    }
+    const rel = String(relPath ?? '').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    return rel ? `/${rel}` : '/';
+}
+
+let lastDiagnosticsSnapshot = null;
+
 function setDiagnosticStatus(id, label, state, detail) {
     const el = document.getElementById(id);
     if (!el) return;
@@ -14,7 +24,7 @@ async function getPasswordDiagnostic() {
         if (typeof window.checkSession === 'function') {
             status = await window.checkSession();
         } else {
-            const response = await fetch('/api/auth/status', {
+            const response = await fetch(resolveDiagAppPath('api/auth/status'), {
                 method: 'GET',
                 credentials: 'same-origin',
                 cache: 'no-store'
@@ -33,9 +43,9 @@ async function getPasswordDiagnostic() {
     const verified = typeof status?.authenticated === 'boolean' && !status?.error
         ? status.authenticated
         : Boolean(window.isPasswordVerified?.());
-    if (hasPassword && verified) return { state: 'ok', detail: '已配置，当前会话已验证' };
-    if (hasPassword) return { state: 'warn', detail: '已配置，当前浏览器尚未验证' };
-    return { state: 'fail', detail: '未检测到 PASSWORD 或 PASSWORD_HASH 配置' };
+    if (hasPassword && verified) return { state: 'ok', configured: true, authenticated: true, detail: '已配置，当前会话已验证' };
+    if (hasPassword) return { state: 'warn', configured: true, authenticated: false, detail: '已配置，当前浏览器尚未验证' };
+    return { state: 'fail', configured: false, authenticated: false, detail: '未检测到 PASSWORD 或 PASSWORD_HASH 配置' };
 }
 
 function buildDiagVodUrl(baseUrl, params) {
@@ -147,7 +157,7 @@ async function getProxyDiagnostic(authReady = true) {
     if (controller) activeProxyController = controller;
     const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
     try {
-        const target = '/proxy/' + encodeURIComponent(probe.url);
+        const target = resolveDiagAppPath('proxy/') + encodeURIComponent(probe.url);
         const response = await fetch(target, {
             method: 'GET',
             credentials: 'same-origin',
@@ -180,14 +190,14 @@ async function getProxyDiagnostic(authReady = true) {
                     return { state: 'warn', detail: `代理探测 ${probe.label} 未返回有效的 list 数据` };
                 }
             }
-            return { state: 'ok', detail: `代理可访问（${probe.label}），HTTP ${response.status}` };
+            return { state: 'ok', httpStatus: response.status, label: probe.label, detail: `代理可访问（${probe.label}），HTTP ${response.status}` };
         }
         await response.body?.cancel?.().catch(() => {});
         if (response.status === 401) {
             window.handleAuthExpired?.();
-            return { state: 'warn', detail: '代理返回 HTTP 401（请先登录验证会话）' };
+            return { state: 'warn', httpStatus: 401, label: probe.label, detail: '代理返回 HTTP 401（请先登录验证会话）' };
         }
-        return { state: 'warn', detail: `代理探测 ${probe.label} 返回 HTTP ${response.status}` };
+        return { state: 'warn', httpStatus: response.status, label: probe.label, detail: `代理探测 ${probe.label} 返回 HTTP ${response.status}` };
     } catch (error) {
         const message = error?.name === 'AbortError' ? '代理探测超时' : (error?.message || '代理请求失败');
         return { state: 'fail', detail: message };
@@ -202,7 +212,7 @@ async function getPwaDiagnostic() {
     const controlled = Boolean(navigator.serviceWorker?.controller);
     let manifestOk = false;
     try {
-        const response = await fetch('manifest.json', { cache: 'no-store' });
+        const response = await fetch(resolveDiagAppPath('manifest.json'), { cache: 'no-store' });
         manifestOk = response.ok;
     } catch {
         manifestOk = false;
@@ -256,6 +266,30 @@ async function runDiagnosticsPass(options, seq) {
 
     const source = getSourceDiagnostic();
     setDiagnosticStatus('source-status', '源健康', source.state, source.detail);
+    const report = window.loadSourceHealthReport?.();
+    const summary = report?.summary || null;
+    lastDiagnosticsSnapshot = {
+        checkedAt: new Date().toISOString(),
+        version: String(window.SITE_CONFIG?.version || (typeof SITE_CONFIG !== 'undefined' ? SITE_CONFIG.version : '') || 'unknown'),
+        auth: {
+            state: password.state,
+            configured: Boolean(password.configured),
+            authenticated: Boolean(password.authenticated)
+        },
+        proxy: {
+            state: proxy.state,
+            status: Number.isInteger(proxy.httpStatus) ? proxy.httpStatus : null
+        },
+        pwa: {
+            state: pwa.state
+        },
+        sources: summary ? {
+            ok: Number(summary.ok) || 0,
+            failed: Number(summary.failed) || 0,
+            total: Number(summary.total) || 0,
+            successRate: Number(summary.successRate) || 0
+        } : null
+    };
     lastDiagnosticsAuthKey = authKey;
     window.renderSourceHealthSummary?.();
 }
@@ -294,6 +328,79 @@ function renderDiagnostics(options = {}) {
     return activeDiagnosticsPromise;
 }
 
+function sanitizeSummaryLabel(value) {
+    return String(value ?? '')
+        .replace(/https?:\/\/\S+/gi, '[redacted-url]')
+        .replace(/(?:token|password|cookie|key|auth)=[^&\s]+/gi, '[redacted]')
+        .slice(0, 64);
+}
+
+function buildDiagnosticsSummary() {
+    const snap = lastDiagnosticsSnapshot;
+    const version = sanitizeSummaryLabel(snap?.version || window.SITE_CONFIG?.version || 'unknown');
+    const lines = [
+        `LibreTV 脱敏诊断摘要`,
+        `版本: ${version}`,
+        `时间: ${snap?.checkedAt || '尚未完成检测'}`
+    ];
+    if (snap?.auth) {
+        lines.push(`认证状态: ${snap.auth.state}（已配置=${snap.auth.configured ? '是' : '否'}，已验证=${snap.auth.authenticated ? '是' : '否'}）`);
+    } else {
+        lines.push(`认证状态: 未知`);
+    }
+    if (snap?.proxy) {
+        const httpPart = snap.proxy.status ? ` (HTTP ${snap.proxy.status})` : '';
+        lines.push(`代理状态: ${snap.proxy.state}${httpPart}`);
+    } else {
+        lines.push(`代理状态: 未知`);
+    }
+    lines.push(`PWA 状态: ${snap?.pwa?.state || '未知'}`);
+    if (snap?.sources) {
+        lines.push(`源健康: ${snap.sources.ok}/${snap.sources.total} 可用，失败 ${snap.sources.failed}，成功率 ${snap.sources.successRate}%`);
+    } else {
+        lines.push(`源健康: 尚未检测`);
+    }
+    return lines.join('\n');
+}
+
+async function copyDiagnosticsSummary() {
+    const summary = buildDiagnosticsSummary();
+    const btn = document.getElementById('copyDiagnosticsSummaryBtn');
+    const restoreLabel = () => {
+        if (btn && btn.dataset?.originalLabel) {
+            btn.textContent = btn.dataset.originalLabel;
+        }
+    };
+    if (btn && !btn.dataset?.originalLabel) {
+        if (!btn.dataset) btn.dataset = {};
+        btn.dataset.originalLabel = btn.textContent || '复制脱敏诊断摘要';
+    }
+    let copied = false;
+    try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(summary);
+            copied = true;
+        }
+    } catch {
+        copied = false;
+    }
+    if (copied) {
+        if (btn) {
+            btn.textContent = '已复制';
+            setTimeout(restoreLabel, 2000);
+        }
+        window.showToast?.('已复制脱敏诊断摘要', 'success');
+        return { ok: true, method: 'clipboard', summary };
+    }
+    if (typeof window.prompt === 'function') {
+        window.prompt('请手动复制脱敏诊断摘要：', summary);
+        window.showToast?.('请手动复制弹出的诊断摘要', 'info');
+        return { ok: false, method: 'prompt', summary };
+    }
+    window.showToast?.('当前环境不支持自动复制', 'warning');
+    return { ok: false, method: 'unavailable', summary };
+}
+
 async function runDiagnosticsSourceHealth() {
     await window.runSourceHealthCheck?.();
     await renderDiagnostics({ force: true });
@@ -304,3 +411,5 @@ document.addEventListener('passwordVerified', () => renderDiagnostics({ fromEven
 
 window.renderDiagnostics = renderDiagnostics;
 window.runDiagnosticsSourceHealth = runDiagnosticsSourceHealth;
+window.buildDiagnosticsSummary = buildDiagnosticsSummary;
+window.copyDiagnosticsSummary = copyDiagnosticsSummary;

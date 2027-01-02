@@ -25,6 +25,7 @@ import { SITES } from '../server-api/shared.mjs';
 import { onRequest as cfMiddleware } from '../functions/_middleware.js';
 import { onRequest as cfProxy } from '../functions/proxy/[[path]].js';
 import { onRequest as cfApiV1, onRequestOptions as cfApiV1Options } from '../functions/api/v1/[[path]].js';
+import { rawHttpRequest } from './helpers/server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -55,22 +56,6 @@ async function waitForServer(child, timeoutMs = 10000) {
       clearTimeout(timer);
       reject(new Error(`Server exited early (${code}).\nstdout=${stdout}\nstderr=${stderr}`));
     });
-  });
-}
-
-function rawHttpRequest({ port, host = '127.0.0.1', method = 'GET', path: reqPath = '/', headers = {}, body = '' }) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({ host, port, method, path: reqPath, headers }, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => {
-        const buf = Buffer.concat(chunks);
-        resolve({ status: res.statusCode, headers: res.headers, body: buf.toString('utf8'), buffer: buf });
-      });
-    });
-    req.on('error', reject);
-    if (body) req.write(body);
-    req.end();
   });
 }
 

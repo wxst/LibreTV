@@ -1,10 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { launchSmokeBrowser, loginSmokeContext } from './smoke-helpers.mjs';
-const configSource=await readFile(new URL('../js/config.js',import.meta.url),'utf8');
-const migrationVersionMatch=configSource.match(/const\s+DEFAULT_API_MIGRATION_VERSION\s*=\s*['"]([^'"]+)['"]/);
-if(!migrationVersionMatch){throw new Error('Missing DEFAULT_API_MIGRATION_VERSION in js/config.js');}
-const defaultApiMigrationVersion=migrationVersionMatch[1];
+import { launchSmokeBrowser, loginSmokeContext, readDefaultApiMigrationVersion } from './smoke-helpers.mjs';
+const defaultApiMigrationVersion = await readDefaultApiMigrationVersion();
 const browser=await launchSmokeBrowser();
 const base=process.env.LIBRETV_BASE_URL || 'http://127.0.0.1:8080';
 const password=process.env.LIBRETV_TEST_PASSWORD || 'browser-test-only';

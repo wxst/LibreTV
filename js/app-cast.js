@@ -69,7 +69,11 @@
         if (!resolved) return false;
         try {
             const parsed = new URL(resolved);
-            if (parsed.origin !== window.location.origin || !parsed.pathname.startsWith('/proxy/')) return false;
+            const rawPrefix = typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
+                ? window.SourceUtils.resolveAppPath('proxy/')
+                : '/proxy/';
+            const proxyPrefix = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
+            if (parsed.origin !== window.location.origin || (!parsed.pathname.startsWith(proxyPrefix) && !parsed.pathname.startsWith('/proxy/'))) return false;
             return Boolean(window.isPasswordProtected?.() || window.__ENV__?.PASSWORD_PROTECTED);
         } catch {
             return false;
@@ -144,10 +148,14 @@
 
     function isCastFocusTargetVisible(element) {
         if (!element || element.isConnected === false) return false;
-        if (typeof window !== 'undefined' && typeof window.isElementVisible === 'function') {
+        const checker = typeof window !== 'undefined'
+            && (typeof window.SourceUtils?.isElementVisible === 'function'
+                ? window.SourceUtils.isElementVisible
+                : (typeof window.isElementVisible === 'function' ? window.isElementVisible : null));
+        if (checker) {
             let node = element;
             while (node && node.nodeType !== 9) {
-                if (!window.isElementVisible(node)) return false;
+                if (!checker(node)) return false;
                 node = node.parentElement;
             }
             return true;

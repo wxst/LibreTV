@@ -87,7 +87,29 @@ function isApiSameOriginAuthUrl(rawUrl) {
     }
 }
 
+function resolveApiAppPath(relPath) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function') {
+        return window.SourceUtils.resolveAppPath(relPath);
+    }
+    const rel = String(relPath ?? '').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    return rel ? `/${rel}` : '/';
+}
+
+function toApiRelativePathname(pathname) {
+    const raw = String(pathname || '');
+    const base = typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function'
+        ? window.SourceUtils.getAppBasePath()
+        : '/';
+    if (base !== '/' && raw.startsWith(base)) {
+        return `/${raw.slice(base.length)}`;
+    }
+    return raw;
+}
+
 function createApiRequestGuard(outerSignal, timeoutMs = 10000) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.linkSignals === 'function') {
+        return window.SourceUtils.linkSignals(outerSignal ? [outerSignal] : [], timeoutMs);
+    }
     const controller = new AbortController();
     let timedOut = false;
     let timer = null;
@@ -156,7 +178,7 @@ async function fetchVodDetail(source, id, opts = {}) {
         throw createAbortError();
     }
 
-    const requestUrl = `/api/detail?id=${encodeURIComponent(safeId)}${apiParams}${cacheBust ? `&_t=${Date.now()}` : ''}`;
+    const requestUrl = `${resolveApiAppPath('api/detail')}?id=${encodeURIComponent(safeId)}${apiParams}${cacheBust ? `&_t=${Date.now()}` : ''}`;
     const guard = createApiRequestGuard(signal, timeoutMs);
     try {
         const fetchOptions = {
@@ -245,7 +267,8 @@ async function handleApiRequest(url, options = {}) {
         if (outerSignal?.aborted) {
             throw createAbortError();
         }
-        if (url.pathname === '/api/search') {
+        const apiPathname = toApiRelativePathname(url.pathname);
+        if (apiPathname === '/api/search') {
             const searchQuery = url.searchParams.get('wd');
             if (!searchQuery) {
                 throw createApiError('缺少搜索参数', 400);
@@ -314,7 +337,7 @@ async function handleApiRequest(url, options = {}) {
         }
 
         // 详情处理
-        if (url.pathname === '/api/detail') {
+        if (apiPathname === '/api/detail') {
             const id = url.searchParams.get('id');
             const sourceCode = url.searchParams.get('source') || defaultSource; // 获取源代码
             
@@ -541,7 +564,7 @@ function handleSpecialSourceDetail(id, sourceCode, signal) {
         const callerSignal = init?.signal || (typeof Request !== 'undefined' && input instanceof Request ? input.signal : undefined);
 
         // Only intercept exact client-side API paths; never intercept /api/auth/* or /api/v1/*.
-        if (requestUrl.origin === window.location.origin && INTERCEPTED_API_PATHS.has(requestUrl.pathname)) {
+        if (requestUrl.origin === window.location.origin && INTERCEPTED_API_PATHS.has(toApiRelativePathname(requestUrl.pathname))) {
             if (window.isPasswordProtected && window.isPasswordVerified) {
                 if (window.isPasswordProtected() && !window.isPasswordVerified()) {
                     window.handleAuthExpired?.();

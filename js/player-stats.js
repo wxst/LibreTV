@@ -22,6 +22,8 @@
     }
 
     function formatClock(seconds) {
+        const shared = typeof window !== 'undefined' && window.PlayerEnhancements?.formatMediaTime;
+        if (typeof shared === 'function') return shared(seconds);
         const value = Math.max(0, Math.floor(Number(seconds) || 0));
         const h = Math.floor(value / 3600);
         const m = Math.floor(value / 60) % 60;
@@ -312,10 +314,14 @@
         }
         function isTargetVisible(element) {
             if (!element || element.isConnected === false) return false;
-            if (typeof window !== 'undefined' && typeof window.isElementVisible === 'function') {
+            const checker = typeof window !== 'undefined'
+                && (typeof window.SourceUtils?.isElementVisible === 'function'
+                    ? window.SourceUtils.isElementVisible
+                    : (typeof window.isElementVisible === 'function' ? window.isElementVisible : null));
+            if (checker) {
                 let node = element;
                 while (node && node.nodeType !== 9) {
-                    if (!window.isElementVisible(node)) return false;
+                    if (!checker(node)) return false;
                     node = node.parentElement;
                 }
             } else if (element.hidden || element.closest?.('[hidden]')) {

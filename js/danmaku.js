@@ -9,6 +9,8 @@
     const CATEGORY = { 1: 'movie', 2: 'tv', 3: 'variety', 4: 'anime' };
     const CONCURRENCY = 8;
     const MGTV_CONCURRENCY = 3;
+    const MGTV_EPISODE_PAGE_SIZE = 50;
+    const MGTV_MAX_EPISODE_PAGES = 4;
     const MGTV_WINDOW_BEFORE_MINUTES = 2;
     const MGTV_WINDOW_MINUTES = 12;
     const MGTV_LAZY_STEP_MINUTES = 6;
@@ -180,9 +182,35 @@
             return cached;
         }
         const headers = API_CONFIG.search.headers;
-        const list = await window.fetchVodApiJson(`https://pcweb.api.mgtv.com/episode/list?video_id=${vid}&page=1&size=50`, headers, signal);
-        if (signal?.aborted || !list) return [];
-        const items = Array.isArray(list?.data?.list) ? list.data.list : [];
+        const maxPages = Math.max(1, Number(options.maxPages) || MGTV_MAX_EPISODE_PAGES);
+        const items = [];
+        const seenIds = new Set();
+        let allPagesLoaded = true;
+        for (let page = 1; page <= maxPages; page++) {
+            const list = await window.fetchVodApiJson(
+                `https://pcweb.api.mgtv.com/episode/list?video_id=${vid}&page=${page}&size=${MGTV_EPISODE_PAGE_SIZE}`,
+                headers,
+                signal
+            ).catch(() => null);
+            if (signal?.aborted) return [];
+            if (!list) {
+                if (page === 1) return [];
+                allPagesLoaded = false;
+                break;
+            }
+            const pageItems = Array.isArray(list?.data?.list) ? list.data.list : [];
+            if (!pageItems.length) break;
+            let added = 0;
+            for (const entry of pageItems) {
+                const entryId = entry?.video_id !== undefined && entry?.video_id !== null ? String(entry.video_id) : '';
+                if (entryId && seenIds.has(entryId)) continue;
+                if (entryId) seenIds.add(entryId);
+                items.push(entry);
+                added++;
+            }
+            const totalPage = Number(list?.data?.total_page || list?.data?.totalPage || 0);
+            if ((totalPage > 0 && page >= totalPage) || pageItems.length < MGTV_EPISODE_PAGE_SIZE || added === 0) break;
+        }
         const dates = new Map();
         let allMonthsLoaded = true;
         if (includeDates) {
@@ -208,7 +236,7 @@
             if (date) features.date = date;
             return { features, order, vid: String(item.video_id), name: short, seconds: parseDurationSeconds(item.time), intact: String(item.isIntact) === '1' };
         });
-        if (episodes.length && !signal?.aborted && allMonthsLoaded) {
+        if (episodes.length && !signal?.aborted && allPagesLoaded && allMonthsLoaded) {
             setBounded(mgtvLists, includeDates ? fullKey : simpleKey, episodes, MGTV_LIST_CACHE_LIMIT);
         }
         return episodes;

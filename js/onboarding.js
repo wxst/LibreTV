@@ -11,14 +11,13 @@ function hasSeenFirstRunGuide() {
 }
 
 function isOnboardingModalVisible(modal) {
+    if (typeof window.SourceUtils?.isElementVisible === 'function') {
+        return window.SourceUtils.isElementVisible(modal);
+    }
     if (typeof window.isElementVisible === 'function') {
         return window.isElementVisible(modal);
     }
-    if (!modal || modal.hidden) return false;
-    const inlineDisplay = modal.style?.display;
-    if (inlineDisplay === 'none') return false;
-    if (inlineDisplay) return true;
-    return !modal.classList?.contains?.('hidden');
+    return false;
 }
 
 function isDisclaimerPendingForGuide() {
@@ -74,7 +73,7 @@ function showFirstRunGuide(force = false) {
                 </div>
             </div>
             <div class="first-run-actions">
-                <button type="button" onclick="window.location.href='diagnostics.html'">打开诊断页</button>
+                <button type="button" onclick="window.location.href=(window.SourceUtils?.resolveAppPath?.('diagnostics.html')||'diagnostics.html')">打开诊断页</button>
                 <button type="button" onclick="dismissFirstRunGuide()">知道了</button>
             </div>
         </div>`;
@@ -98,17 +97,16 @@ let firstRunGuideScheduled = false;
 let waitingForDisclaimer = false;
 
 function isOnboardingAuthBlocked() {
+    if (typeof window.isUiAuthBlocked === 'function') {
+        return Boolean(window.isUiAuthBlocked());
+    }
     if (typeof window.isAuthReady === 'function') {
         return !window.isAuthReady();
     }
     if (typeof window.isAuthReadyForApp === 'function') {
         return !window.isAuthReadyForApp();
     }
-    return Boolean(
-        (typeof window.isPasswordRequired === 'function' && window.isPasswordRequired())
-        || (typeof window.isPasswordProtected === 'function' && window.isPasswordProtected()
-            && !(typeof window.isPasswordVerified === 'function' && window.isPasswordVerified()))
-    );
+    return false;
 }
 
 function scheduleFirstRunGuide() {

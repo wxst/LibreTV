@@ -432,7 +432,7 @@ function resetCustomApiFormFields() {
 
 function renderCustomApiFormButtons(isEditing = false) {
     const form = document.getElementById('addCustomApiForm');
-    const buttonContainer = form?.querySelector?.('div:last-child');
+    const buttonContainer = form?.querySelector?.('#customApiFormActions') || form?.querySelector?.('div:last-child');
     if (!buttonContainer) return;
     const primaryLabel = isEditing ? '更新' : '添加';
     const cancelHandler = isEditing ? 'cancelEditCustomApi()' : 'cancelAddCustomApi()';
@@ -440,6 +440,31 @@ function renderCustomApiFormButtons(isEditing = false) {
         <button onclick="submitCustomApiForm()" class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded text-xs">${primaryLabel}</button>
         <button onclick="${cancelHandler}" class="bg-[#444] hover:bg-[#555] text-white px-3 py-1 rounded text-xs">取消</button>
     `;
+}
+
+function bindCustomApiFormEnterSubmit() {
+    for (const id of ['customApiName', 'customApiUrl', 'customApiDetail']) {
+        const input = document.getElementById(id);
+        if (!input || !input.addEventListener) continue;
+        if (input.dataset?.enterBound === 'true') continue;
+        if (!input.dataset) input.dataset = {};
+        input.dataset.enterBound = 'true';
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter' && !event.isComposing) {
+                event.preventDefault?.();
+                submitCustomApiForm();
+            }
+        });
+    }
+}
+
+function revealCustomApiForm(form) {
+    if (!form) return;
+    form.classList.remove('hidden');
+    bindCustomApiFormEnterSubmit();
+    form.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    const nameInput = document.getElementById('customApiName');
+    nameInput?.focus?.();
 }
 
 function submitCustomApiForm() {
@@ -461,8 +486,8 @@ function editCustomApi(index) {
     if (isAdultInput) isAdultInput.checked = api.isAdult || false;
     const form = document.getElementById('addCustomApiForm');
     if (form) {
-        form.classList.remove('hidden');
         renderCustomApiFormButtons(true);
+        revealCustomApiForm(form);
     }
 }
 
@@ -629,7 +654,7 @@ function showAddCustomApiForm() {
     restoreAddCustomApiButtons();
     const form = document.getElementById('addCustomApiForm');
     if (form) {
-        form.classList.remove('hidden');
+        revealCustomApiForm(form);
     }
 }
 
@@ -729,260 +754,226 @@ function invalidateSourceAvailabilityCustomCache(targetId = '') {
     } catch { /* ignore corrupt storage */ }
 }
 
+function updateJsonStorageEntry(key, mutator) {
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    try {
+        const parsed = JSON.parse(raw);
+        const result = mutator(parsed);
+        if (result === true) {
+            localStorage.setItem(key, JSON.stringify(parsed));
+        } else if (result !== false && result !== undefined && result !== parsed) {
+            localStorage.setItem(key, JSON.stringify(result));
+        }
+    } catch { /* ignore corrupt storage */ }
+}
+
 function clearCustomSourceCaches(sourceId) {
     if (!sourceId) return;
     for (const key of ['sourceHealthHistoryV1', 'sourcePlaybackQualityV1', 'sourceSpeedCache']) {
-        const raw = localStorage.getItem(key);
-        if (!raw) continue;
-        try {
-            const parsed = JSON.parse(raw);
+        updateJsonStorageEntry(key, parsed => {
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.prototype.hasOwnProperty.call(parsed, sourceId)) {
                 delete parsed[sourceId];
-                localStorage.setItem(key, JSON.stringify(parsed));
+                return true;
             }
-        } catch { /* ignore corrupt storage */ }
+            return false;
+        });
     }
-    const reportRaw = localStorage.getItem('sourceHealthReport');
-    if (reportRaw) {
-        try {
-            const report = JSON.parse(reportRaw);
-            if (report && typeof report === 'object') {
-                let changed = false;
-                if (Array.isArray(report.sources)) {
-                    const nextSources = report.sources.filter(item => !(item && typeof item === 'object' && item.id === sourceId));
-                    if (nextSources.length !== report.sources.length) {
-                        report.sources = nextSources;
-                        report.summary = summarizeHealthSources(nextSources);
-                        changed = true;
-                    }
-                }
-                for (const listKey of ['failedSourceIds', 'disabledSourceIds']) {
-                    if (Array.isArray(report[listKey])) {
-                        const nextList = report[listKey].filter(id => id !== sourceId);
-                        if (nextList.length !== report[listKey].length) {
-                            report[listKey] = nextList;
-                            changed = true;
-                        }
-                    }
-                }
-                if (changed) localStorage.setItem('sourceHealthReport', JSON.stringify(report));
+    updateJsonStorageEntry('sourceHealthReport', report => {
+        if (!report || typeof report !== 'object') return false;
+        let changed = false;
+        if (Array.isArray(report.sources)) {
+            const nextSources = report.sources.filter(item => !(item && typeof item === 'object' && item.id === sourceId));
+            if (nextSources.length !== report.sources.length) {
+                report.sources = nextSources;
+                report.summary = summarizeHealthSources(nextSources);
+                changed = true;
             }
-        } catch { /* ignore corrupt storage */ }
-    }
-    const autoRaw = localStorage.getItem('sourceAutopilotV1');
-    if (autoRaw) {
-        try {
-            const auto = JSON.parse(autoRaw);
-            if (auto && typeof auto === 'object') {
-                let changed = false;
-                for (const mapKey of ['kept', 'dismissed', 'disabled']) {
-                    if (auto[mapKey] && typeof auto[mapKey] === 'object' && Object.prototype.hasOwnProperty.call(auto[mapKey], sourceId)) {
-                        delete auto[mapKey][sourceId];
-                        changed = true;
-                    }
+        }
+        for (const listKey of ['failedSourceIds', 'disabledSourceIds']) {
+            if (Array.isArray(report[listKey])) {
+                const nextList = report[listKey].filter(id => id !== sourceId);
+                if (nextList.length !== report[listKey].length) {
+                    report[listKey] = nextList;
+                    changed = true;
                 }
-                if (Array.isArray(auto.suggestions)) {
-                    const nextSug = auto.suggestions.filter(id => id !== sourceId);
-                    if (nextSug.length !== auto.suggestions.length) {
-                        auto.suggestions = nextSug;
-                        changed = true;
-                    }
-                }
-                if (changed) localStorage.setItem('sourceAutopilotV1', JSON.stringify(auto));
             }
-        } catch { /* ignore corrupt storage */ }
-    }
-    const benchRaw = localStorage.getItem('sourceBenchmarkV1');
-    if (benchRaw) {
-        try {
-            const bench = JSON.parse(benchRaw);
-            if (bench && typeof bench === 'object' && bench.results && typeof bench.results === 'object'
-                && Object.prototype.hasOwnProperty.call(bench.results, sourceId)) {
-                delete bench.results[sourceId];
-                localStorage.setItem('sourceBenchmarkV1', JSON.stringify(bench));
+        }
+        return changed;
+    });
+    updateJsonStorageEntry('sourceAutopilotV1', auto => {
+        if (!auto || typeof auto !== 'object') return false;
+        let changed = false;
+        for (const mapKey of ['kept', 'dismissed', 'disabled']) {
+            if (auto[mapKey] && typeof auto[mapKey] === 'object' && Object.prototype.hasOwnProperty.call(auto[mapKey], sourceId)) {
+                delete auto[mapKey][sourceId];
+                changed = true;
             }
-        } catch { /* ignore corrupt storage */ }
-    }
+        }
+        if (Array.isArray(auto.suggestions)) {
+            const nextSug = auto.suggestions.filter(id => id !== sourceId);
+            if (nextSug.length !== auto.suggestions.length) {
+                auto.suggestions = nextSug;
+                changed = true;
+            }
+        }
+        return changed;
+    });
+    updateJsonStorageEntry('sourceBenchmarkV1', bench => {
+        if (bench && typeof bench === 'object' && bench.results && typeof bench.results === 'object'
+            && Object.prototype.hasOwnProperty.call(bench.results, sourceId)) {
+            delete bench.results[sourceId];
+            return true;
+        }
+        return false;
+    });
     invalidateSourceAvailabilityCustomCache(sourceId);
 }
 
 function remapCustomSourceStorage(removedIndex) {
     invalidateSourceAvailabilityCustomCache();
     for (const key of ['sourceHealthHistoryV1', 'sourcePlaybackQualityV1', 'sourceSpeedCache']) {
-        const raw = localStorage.getItem(key);
-        if (!raw) continue;
-        try {
-            const parsed = JSON.parse(raw);
-            const next = remapCustomSourceMap(parsed, removedIndex);
-            if (next !== parsed) localStorage.setItem(key, JSON.stringify(next));
-        } catch { /* ignore corrupt storage */ }
+        updateJsonStorageEntry(key, parsed => remapCustomSourceMap(parsed, removedIndex));
     }
 
-    const reportRaw = localStorage.getItem('sourceHealthReport');
-    if (reportRaw) {
-        try {
-            const report = JSON.parse(reportRaw);
-            if (report && typeof report === 'object') {
-                let changed = false;
-                if (Array.isArray(report.sources)) {
-                    const nextSources = [];
-                    for (const item of report.sources) {
-                        if (!item || typeof item !== 'object') { nextSources.push(item); continue; }
-                        const mapped = remapCustomSourceId(item.id, removedIndex);
-                        if (mapped === null) { changed = true; continue; }
-                        if (mapped !== item.id) { changed = true; nextSources.push({ ...item, id: mapped }); }
-                        else nextSources.push(item);
+    updateJsonStorageEntry('sourceHealthReport', report => {
+        if (!report || typeof report !== 'object') return false;
+        let changed = false;
+        if (Array.isArray(report.sources)) {
+            const nextSources = [];
+            for (const item of report.sources) {
+                if (!item || typeof item !== 'object') { nextSources.push(item); continue; }
+                const mapped = remapCustomSourceId(item.id, removedIndex);
+                if (mapped === null) { changed = true; continue; }
+                if (mapped !== item.id) { changed = true; nextSources.push({ ...item, id: mapped }); }
+                else nextSources.push(item);
+            }
+            report.sources = nextSources;
+        }
+        for (const listKey of ['failedSourceIds', 'disabledSourceIds']) {
+            const res = remapCustomSourceList(report[listKey], removedIndex);
+            if (res.changed) { report[listKey] = res.list; changed = true; }
+        }
+        if (changed && Array.isArray(report.sources)) {
+            report.summary = summarizeHealthSources(report.sources);
+        }
+        return changed;
+    });
+
+    updateJsonStorageEntry('sourceAutopilotV1', auto => {
+        if (!auto || typeof auto !== 'object') return false;
+        let changed = false;
+        for (const mapKey of ['kept', 'dismissed', 'disabled']) {
+            if (auto[mapKey] && typeof auto[mapKey] === 'object') {
+                const nextMap = remapCustomSourceMap(auto[mapKey], removedIndex);
+                if (nextMap !== auto[mapKey]) { auto[mapKey] = nextMap; changed = true; }
+            }
+        }
+        if (auto.disabled && typeof auto.disabled === 'object' && !Array.isArray(auto.disabled)) {
+            for (const [key, info] of Object.entries(auto.disabled)) {
+                if (info && typeof info === 'object' && typeof info.replacement === 'string' && info.replacement.startsWith('custom_')) {
+                    const mappedReplacement = remapCustomSourceId(info.replacement, removedIndex);
+                    if (mappedReplacement !== info.replacement) {
+                        auto.disabled[key] = { ...info, replacement: mappedReplacement || '' };
+                        changed = true;
                     }
-                    report.sources = nextSources;
-                }
-                for (const listKey of ['failedSourceIds', 'disabledSourceIds']) {
-                    const res = remapCustomSourceList(report[listKey], removedIndex);
-                    if (res.changed) { report[listKey] = res.list; changed = true; }
-                }
-                if (changed) {
-                    if (Array.isArray(report.sources)) {
-                        report.summary = summarizeHealthSources(report.sources);
-                    }
-                    localStorage.setItem('sourceHealthReport', JSON.stringify(report));
                 }
             }
-        } catch { /* ignore corrupt storage */ }
-    }
+        }
+        const sug = remapCustomSourceList(auto.suggestions, removedIndex);
+        if (sug.changed) { auto.suggestions = sug.list; changed = true; }
+        return changed;
+    });
 
-    const autoRaw = localStorage.getItem('sourceAutopilotV1');
-    if (autoRaw) {
-        try {
-            const auto = JSON.parse(autoRaw);
-            if (auto && typeof auto === 'object') {
-                let changed = false;
-                for (const mapKey of ['kept', 'dismissed', 'disabled']) {
-                    if (auto[mapKey] && typeof auto[mapKey] === 'object') {
-                        const nextMap = remapCustomSourceMap(auto[mapKey], removedIndex);
-                        if (nextMap !== auto[mapKey]) { auto[mapKey] = nextMap; changed = true; }
-                    }
-                }
-                if (auto.disabled && typeof auto.disabled === 'object' && !Array.isArray(auto.disabled)) {
-                    for (const [key, info] of Object.entries(auto.disabled)) {
-                        if (info && typeof info === 'object' && typeof info.replacement === 'string' && info.replacement.startsWith('custom_')) {
-                            const mappedReplacement = remapCustomSourceId(info.replacement, removedIndex);
-                            if (mappedReplacement !== info.replacement) {
-                                auto.disabled[key] = { ...info, replacement: mappedReplacement || '' };
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                const sug = remapCustomSourceList(auto.suggestions, removedIndex);
-                if (sug.changed) { auto.suggestions = sug.list; changed = true; }
-                if (changed) localStorage.setItem('sourceAutopilotV1', JSON.stringify(auto));
+    updateJsonStorageEntry('sourceBenchmarkV1', bench => {
+        if (!bench || typeof bench !== 'object') return false;
+        let changed = false;
+        if (bench.results && typeof bench.results === 'object') {
+            const nextResults = remapCustomSourceMap(bench.results, removedIndex);
+            if (nextResults !== bench.results) { bench.results = nextResults; changed = true; }
+        }
+        if (bench.undo && Array.isArray(bench.undo.selected)) {
+            const sel = remapCustomSourceList(bench.undo.selected, removedIndex);
+            if (sel.changed) { bench.undo.selected = sel.list; changed = true; }
+        }
+        return changed;
+    });
+
+    updateJsonStorageEntry('viewingHistory', history => {
+        if (!Array.isArray(history)) return false;
+        let changed = false;
+        const nextHistory = [];
+        for (const item of history) {
+            if (!item || typeof item !== 'object') { nextHistory.push(item); continue; }
+            const mappedSourceName = remapCustomSourceId(item.sourceName, removedIndex);
+            const mappedSourceCode = remapCustomSourceId(item.sourceCode, removedIndex);
+            if (mappedSourceName === null || mappedSourceCode === null) {
+                changed = true;
+                continue;
             }
-        } catch { /* ignore corrupt storage */ }
-    }
-
-    const benchRaw = localStorage.getItem('sourceBenchmarkV1');
-    if (benchRaw) {
-        try {
-            const bench = JSON.parse(benchRaw);
-            if (bench && typeof bench === 'object') {
-                let changed = false;
-                if (bench.results && typeof bench.results === 'object') {
-                    const nextResults = remapCustomSourceMap(bench.results, removedIndex);
-                    if (nextResults !== bench.results) { bench.results = nextResults; changed = true; }
-                }
-                if (bench.undo && Array.isArray(bench.undo.selected)) {
-                    const sel = remapCustomSourceList(bench.undo.selected, removedIndex);
-                    if (sel.changed) { bench.undo.selected = sel.list; changed = true; }
-                }
-                if (changed) localStorage.setItem('sourceBenchmarkV1', JSON.stringify(bench));
+            let nextItem = item;
+            if (mappedSourceName !== item.sourceName || mappedSourceCode !== item.sourceCode) {
+                changed = true;
+                nextItem = { ...nextItem };
+                if (mappedSourceName !== item.sourceName) nextItem.sourceName = mappedSourceName;
+                if (mappedSourceCode !== item.sourceCode) nextItem.sourceCode = mappedSourceCode;
             }
-        } catch { /* ignore corrupt storage */ }
-    }
-
-    const historyRaw = localStorage.getItem('viewingHistory');
-    if (historyRaw) {
-        try {
-            const history = JSON.parse(historyRaw);
-            if (Array.isArray(history)) {
-                let changed = false;
-                const nextHistory = [];
-                for (const item of history) {
-                    if (!item || typeof item !== 'object') { nextHistory.push(item); continue; }
-                    const mappedSourceName = remapCustomSourceId(item.sourceName, removedIndex);
-                    const mappedSourceCode = remapCustomSourceId(item.sourceCode, removedIndex);
-                    if (mappedSourceName === null || mappedSourceCode === null) {
+            if (typeof nextItem.showIdentifier === 'string' && nextItem.showIdentifier.startsWith('custom_')) {
+                const match = nextItem.showIdentifier.match(/^(custom_\d+)(_.*)?$/);
+                if (match) {
+                    const mappedPrefix = remapCustomSourceId(match[1], removedIndex);
+                    if (mappedPrefix === null) {
                         changed = true;
                         continue;
                     }
-                    let nextItem = item;
-                    if (mappedSourceName !== item.sourceName || mappedSourceCode !== item.sourceCode) {
+                    if (mappedPrefix !== match[1]) {
                         changed = true;
-                        nextItem = { ...nextItem };
-                        if (mappedSourceName !== item.sourceName) nextItem.sourceName = mappedSourceName;
-                        if (mappedSourceCode !== item.sourceCode) nextItem.sourceCode = mappedSourceCode;
+                        nextItem = { ...nextItem, showIdentifier: `${mappedPrefix}${match[2] || ''}` };
                     }
-                    if (typeof nextItem.showIdentifier === 'string' && nextItem.showIdentifier.startsWith('custom_')) {
-                        const match = nextItem.showIdentifier.match(/^(custom_\d+)(_.*)?$/);
-                        if (match) {
-                            const mappedPrefix = remapCustomSourceId(match[1], removedIndex);
-                            if (mappedPrefix === null) {
-                                changed = true;
-                                continue;
-                            }
-                            if (mappedPrefix !== match[1]) {
-                                changed = true;
-                                nextItem = { ...nextItem, showIdentifier: `${mappedPrefix}${match[2] || ''}` };
-                            }
-                        }
-                    }
-                    if (typeof nextItem.url === 'string' && /(?:[?&](?:source|source_code)=custom_\d+(?=&|#|$))/.test(nextItem.url)) {
-                        let deletedViaUrl = false;
-                        const nextUrl = nextItem.url.replace(/([?&](?:source|source_code)=)(custom_\d+)(?=&|#|$)/g, (full, prefix, cid) => {
-                            const mappedUrlId = remapCustomSourceId(cid, removedIndex);
-                            if (mappedUrlId === null) {
-                                deletedViaUrl = true;
-                                return full;
-                            }
-                            return `${prefix}${mappedUrlId}`;
-                        });
-                        if (deletedViaUrl) {
-                            changed = true;
-                            continue;
-                        }
-                        if (nextUrl !== nextItem.url) {
-                            changed = true;
-                            nextItem = { ...nextItem, url: nextUrl };
-                        }
-                    }
-                    nextHistory.push(nextItem);
                 }
-                if (changed) localStorage.setItem('viewingHistory', JSON.stringify(nextHistory));
             }
-        } catch { /* ignore corrupt storage */ }
-    }
-
-    const laterRaw = localStorage.getItem('watchLaterV1');
-    if (laterRaw) {
-        try {
-            const later = JSON.parse(laterRaw);
-            if (Array.isArray(later)) {
-                let changed = false;
-                const nextLater = later.map(item => {
-                    if (!item || typeof item !== 'object' || typeof item.source !== 'string' || !item.source.startsWith('custom_')) return item;
-                    const mapped = remapCustomSourceId(item.source, removedIndex);
-                    if (mapped === null) {
-                        changed = true;
-                        return { ...item, source: '', id: '' };
+            if (typeof nextItem.url === 'string' && /(?:[?&](?:source|source_code)=custom_\d+(?=&|#|$))/.test(nextItem.url)) {
+                let deletedViaUrl = false;
+                const nextUrl = nextItem.url.replace(/([?&](?:source|source_code)=)(custom_\d+)(?=&|#|$)/g, (full, prefix, cid) => {
+                    const mappedUrlId = remapCustomSourceId(cid, removedIndex);
+                    if (mappedUrlId === null) {
+                        deletedViaUrl = true;
+                        return full;
                     }
-                    if (mapped !== item.source) {
-                        changed = true;
-                        return { ...item, source: mapped };
-                    }
-                    return item;
+                    return `${prefix}${mappedUrlId}`;
                 });
-                if (changed) localStorage.setItem('watchLaterV1', JSON.stringify(nextLater));
+                if (deletedViaUrl) {
+                    changed = true;
+                    continue;
+                }
+                if (nextUrl !== nextItem.url) {
+                    changed = true;
+                    nextItem = { ...nextItem, url: nextUrl };
+                }
             }
-        } catch { /* ignore corrupt storage */ }
-    }
+            nextHistory.push(nextItem);
+        }
+        return changed ? nextHistory : false;
+    });
+
+    updateJsonStorageEntry('watchLaterV1', later => {
+        if (!Array.isArray(later)) return false;
+        let changed = false;
+        const nextLater = later.map(item => {
+            if (!item || typeof item !== 'object' || typeof item.source !== 'string' || !item.source.startsWith('custom_')) return item;
+            const mapped = remapCustomSourceId(item.source, removedIndex);
+            if (mapped === null) {
+                changed = true;
+                return { ...item, source: '', id: '' };
+            }
+            if (mapped !== item.source) {
+                changed = true;
+                return { ...item, source: mapped };
+            }
+            return item;
+        });
+        return changed ? nextLater : false;
+    });
 }
 
 // 移除自定义API
@@ -1025,9 +1016,97 @@ function removeCustomApi(index) {
 }
 
 let popStateListenerBound = false;
+let searchShortcutListenerBound = false;
+
+function resolveAppPagePath(relPath) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function') {
+        return window.SourceUtils.resolveAppPath(relPath);
+    }
+    const rel = String(relPath ?? '').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    return rel ? `/${rel}` : '/';
+}
+
+function toAppRelativePathname(loc = window.location) {
+    const pathname = String(loc?.pathname || '');
+    const base = typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function'
+        ? window.SourceUtils.getAppBasePath(loc)
+        : '/';
+    if (base !== '/' && pathname.startsWith(base)) {
+        return `/${pathname.slice(base.length)}`;
+    }
+    if (base !== '/' && `${pathname}/` === base) {
+        return '/';
+    }
+    return pathname;
+}
+
+function isAppAuthBlocked() {
+    if (typeof window !== 'undefined' && typeof window.isUiAuthBlocked === 'function') {
+        return Boolean(window.isUiAuthBlocked());
+    }
+    return typeof window !== 'undefined' && typeof window.isAuthReadyForApp === 'function'
+        ? !window.isAuthReadyForApp()
+        : false;
+}
+
+function isEditableShortcutTarget(target) {
+    if (!target || typeof target !== 'object') return false;
+    if (target.isContentEditable) return true;
+    const tag = String(target.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function isAnyModalOpenForShortcut() {
+    const checkVisible = typeof window !== 'undefined' && typeof window.SourceUtils?.isElementVisible === 'function'
+        ? window.SourceUtils.isElementVisible
+        : (typeof window !== 'undefined' && typeof window.isElementVisible === 'function'
+            ? window.isElementVisible
+            : el => Boolean(el && !el.hidden && el.style?.display !== 'none' && !el.classList?.contains?.('hidden')));
+    const modalIds = [
+        'modal',
+        'passwordModal',
+        'disclaimerModal',
+        'firstRunGuideModal',
+        'showImportBoxModal',
+        'importUrlModal',
+        'tagManageModal',
+        'messageBoxModal'
+    ];
+    for (const id of modalIds) {
+        const el = document.getElementById(id);
+        if (el && checkVisible(el)) return true;
+    }
+    for (const id of ['settingsPanel', 'historyPanel']) {
+        const el = document.getElementById(id);
+        if (el && !el.hidden && el.style?.display !== 'none' && el.classList?.contains?.('show')) {
+            return true;
+        }
+    }
+    const dialogs = document.querySelectorAll?.('[role="dialog"], [aria-modal="true"], .first-run-guide') || [];
+    for (const el of dialogs) {
+        if (checkVisible(el)) return true;
+    }
+    return false;
+}
+
+function handleSearchFocusShortcut(e) {
+    if (!e || e.defaultPrevented || e.isComposing || e.altKey) return;
+    const key = String(e.key || '');
+    const isSlash = key === '/' && !e.metaKey && !e.ctrlKey;
+    const isModK = (key === 'k' || key === 'K') && Boolean(e.metaKey || e.ctrlKey) && !e.shiftKey;
+    if (!isSlash && !isModK) return;
+    if (isEditableShortcutTarget(e.target)) return;
+    if (isAppAuthBlocked()) return;
+    if (isAnyModalOpenForShortcut()) return;
+    const input = document.getElementById('searchInput');
+    if (!input || typeof input.focus !== 'function') return;
+    e.preventDefault?.();
+    input.focus();
+    input.select?.();
+}
 
 function getSearchQueryFromLocation(loc = window.location, state = window.history?.state) {
-    const pathname = String(loc?.pathname || '');
+    const pathname = toAppRelativePathname(loc);
     if (pathname.startsWith('/s=')) {
         try {
             return decodeURIComponent(pathname.slice(3)).trim();
@@ -1068,6 +1147,12 @@ function setupEventListeners() {
             search();
         }
     });
+
+    // 全局搜索聚焦快捷键：/ 或 Cmd/Ctrl+K
+    if (!searchShortcutListenerBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        searchShortcutListenerBound = true;
+        document.addEventListener('keydown', handleSearchFocusShortcut);
+    }
 
     // 浏览器前进/后退时同步首页或对应搜索结果（不再重复 pushState）
     if (!popStateListenerBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -1201,7 +1286,7 @@ function resetSearchArea({ pushHistory = true } = {}) {
     const homeTitle = `LibreTV - 免费在线视频搜索与观看平台`;
     try {
         if (pushHistory) {
-            window.history.pushState({}, homeTitle, `/`);
+            window.history.pushState({}, homeTitle, resolveAppPagePath(''));
         }
         // 更新页面标题
         document.title = homeTitle;
@@ -1276,7 +1361,7 @@ async function search(options = {}) {
     const releaseLoading = () => { if (loadingVisible) { hideLoading(); loadingVisible = false; } };
     try {
         if (!skipHistory) {
-            window.history.pushState({search: query}, `搜索: ${query} - LibreTV`, `/s=${encodeURIComponent(query)}`);
+            window.history.pushState({search: query}, `搜索: ${query} - LibreTV`, resolveAppPagePath(`s=${encodeURIComponent(query)}`));
         }
         document.title = `搜索: ${query} - LibreTV`;
     } catch (error) { console.warn('更新浏览器历史失败:', error); }
@@ -2059,25 +2144,34 @@ function movieDetailParams(sourceCode) {
 
 function loadMovieSourceDetail(session, entry) {
     if (!entry.detailPromise) {
-        let params;
-        try {
-            params = movieDetailParams(entry.sourceCode);
-        } catch (error) {
-            return Promise.reject(error);
+        let promise;
+        if (typeof window !== 'undefined' && typeof window.fetchVodDetail === 'function') {
+            promise = window.fetchVodDetail(entry.sourceCode, entry.vodId, {
+                signal: session.controller.signal,
+                cacheBust: true
+            });
+        } else {
+            let params;
+            try {
+                params = movieDetailParams(entry.sourceCode);
+            } catch (error) {
+                return Promise.reject(error);
+            }
+            promise = fetch(`${resolveAppPagePath('api/detail')}?id=${encodeURIComponent(entry.vodId)}${params}&_t=${Date.now()}`, {
+                signal: session.controller.signal
+            }).then(async response => {
+                if (response.status === 401) window.handleAuthExpired?.();
+                if (!response.ok) throw new Error(`详情请求失败 (${response.status})`);
+                return response.json();
+            });
         }
-        const promise = fetch(`/api/detail?id=${encodeURIComponent(entry.vodId)}${params}&_t=${Date.now()}`, {
-            signal: session.controller.signal
-        }).then(async response => {
-            if (response.status === 401) window.handleAuthExpired?.();
-            if (!response.ok) throw new Error(`详情请求失败 (${response.status})`);
-            return response.json();
-        }).catch(error => {
-            if (entry.detailPromise === promise) {
+        const tracked = promise.catch(error => {
+            if (entry.detailPromise === tracked) {
                 entry.detailPromise = null;
             }
             throw error;
         });
-        entry.detailPromise = promise;
+        entry.detailPromise = tracked;
     }
     return entry.detailPromise;
 }
@@ -2352,7 +2446,7 @@ function playVideo(url, vod_name, sourceCode, episodeIndex = 0, vodId = '', meta
     const currentPath = window.location.href;
 
     // 直接构建播放页面URL（与 quick-play.js 保持一致，避免 watch.html 中转等待）
-    const playerUrlObj = new URL('player.html', window.location.origin);
+    const playerUrlObj = new URL(resolveAppPagePath('player.html'), window.location.origin);
     playerUrlObj.searchParams.set('id', vodId || '');
     playerUrlObj.searchParams.set('source', sourceCode || '');
     playerUrlObj.searchParams.set('url', url || '');
@@ -2594,7 +2688,15 @@ async function importConfigFromUrl() {
     };
 
     const confirmBtn = document.getElementById('confirmUrlImport');
+    const configUrlInput = document.getElementById('configUrl');
     const statusEl = document.getElementById('urlImportStatus');
+    configUrlInput?.addEventListener?.('keydown', event => {
+        if (event.key === 'Enter' && !event.isComposing) {
+            event.preventDefault?.();
+            confirmBtn?.click?.();
+        }
+    });
+    configUrlInput?.focus?.();
     const setBusyState = (busy) => {
         if (confirmBtn) {
             confirmBtn.disabled = busy;

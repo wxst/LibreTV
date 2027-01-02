@@ -860,10 +860,10 @@ test('Wave 2 frontend fixes: watch.js immediate redirect & returnUrl sanitizatio
   const sw = await readProjectFile('service-worker.js');
   const precacheList = sw.match(/const APP_SHELL_ASSETS = \[([\s\S]*?)\];/)?.[1] || '';
   assert.doesNotMatch(precacheList, /'\/libs\//);
-  assert.match(sw, /url\.pathname\.startsWith\('\/libs\/'\)/);
+  assert.match(sw, /const pathname = toAppRelativePathname\(url\.pathname\);[\s\S]*?pathname\.startsWith\('\/libs\/'\)/);
   assert.match(sw, /async function cacheFirst\(request\)/);
   assert.doesNotMatch(sw, /cacheFirstWithRefresh/);
-  assert.match(sw, /cache\.addAll\(APP_SHELL_ASSETS\)/);
+  assert.match(sw, /const shellAssets = APP_SHELL_ASSETS\.map\(resolveAppAsset\);[\s\S]*?cache\.addAll\(shellAssets\)/);
   assert.equal(existsSync(path.join(rootDir, 'libs/mux-mp4.min.js')), true);
 
   // 6) Version consistency across package.json, js/config.js, VERSION.txt, and service-worker.js

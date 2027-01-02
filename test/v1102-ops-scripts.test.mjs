@@ -207,21 +207,22 @@ esac
 });
 
 test('smoke scripts dynamically load DEFAULT_API_MIGRATION_VERSION from js/config.js', async () => {
+  const {
+    DEFAULT_API_MIGRATION_VERSION_RE,
+    readDefaultApiMigrationVersion,
+  } = await import('../scripts/smoke-helpers.mjs');
   const configJs = await readRepoFile('js/config.js');
-  const configMatch = configJs.match(/const\s+DEFAULT_API_MIGRATION_VERSION\s*=\s*['"]([^'"]+)['"]/);
+  const configMatch = configJs.match(DEFAULT_API_MIGRATION_VERSION_RE);
   assert.ok(configMatch, 'DEFAULT_API_MIGRATION_VERSION must exist in js/config.js');
   const currentVersion = configMatch[1];
+  assert.equal(await readDefaultApiMigrationVersion(), currentVersion);
 
   for (const path of ['scripts/smoke-experience.mjs', 'scripts/smoke-quick-play.mjs']) {
     const src = await readRepoFile(path);
     assert.equal(src.includes('20260511-sources-v2'), false, `${path} must not hardcode stale migration version`);
-    assert.match(src, /new URL\('\.\.\/js\/config\.js',\s*import\.meta\.url\)/);
-    const reMatch = src.match(/configSource\.match\((\/.*\/)\)/);
-    assert.ok(reMatch, `${path} must extract DEFAULT_API_MIGRATION_VERSION with regex`);
-    const literal = reMatch[1];
-    const parsedRe = new RegExp(literal.slice(1, literal.lastIndexOf('/')), literal.slice(literal.lastIndexOf('/') + 1));
-    const parsed = configJs.match(parsedRe);
-    assert.equal(parsed?.[1], currentVersion, `${path} regex must parse current version from js/config.js`);
+    assert.equal(src.includes('DEFAULT_API_MIGRATION_VERSION'), false, `${path} must delegate migration version lookup to smoke-helpers.mjs`);
+    assert.match(src, /import\s*\{[^}]*\breadDefaultApiMigrationVersion\b[^}]*\}\s*from\s*'\.\/smoke-helpers\.mjs'/);
+    assert.match(src, /\bawait\s+readDefaultApiMigrationVersion\s*\(\s*\)/);
     assert.match(src, /localStorage\.setItem\('defaultApiMigrationVersion',migrationVersion\)/);
   }
 });

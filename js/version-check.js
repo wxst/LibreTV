@@ -82,6 +82,9 @@ function shouldSkipRemoteVersionCheck() {
     if (isStealthModeEnabled()) return true;
     if (isPasswordModalActive()) return true;
     if (typeof window !== 'undefined') {
+        if (typeof window.isUiAuthBlocked === 'function') {
+            return Boolean(window.isUiAuthBlocked());
+        }
         if (typeof window.isPasswordRequired === 'function' && window.isPasswordRequired()) return true;
         if (typeof window.isPasswordProtected === 'function' && window.isPasswordProtected()
             && !(typeof window.isPasswordVerified === 'function' && window.isPasswordVerified())) {
@@ -128,7 +131,10 @@ async function fetchLatestVersion() {
 async function checkForUpdates() {
     try {
         // 获取当前版本
-        const currentVersion = await fetchVersion('/VERSION.txt', '获取当前版本失败', {
+        const versionPath = (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function')
+            ? window.SourceUtils.resolveAppPath('VERSION.txt')
+            : '/VERSION.txt';
+        const currentVersion = await fetchVersion(versionPath, '获取当前版本失败', {
             cache: 'no-store'
         });
         
@@ -222,14 +228,7 @@ function addVersionInfoToFooter() {
     versionFooterRendered = true;
     checkForUpdates().then(result => {
         if (isStealthModeEnabled()) return;
-        if (!result) {
-            // 如果版本检测失败，显示错误信息
-            const versionElement = createErrorVersionElement();
-            // 在页脚显示错误元素
-            displayVersionElement(versionElement);
-            return;
-        }
-        
+
         // 创建版本信息元素
         const versionElement = document.createElement('p');
         versionElement.className = 'text-gray-500 text-sm mt-1 text-center md:text-left';

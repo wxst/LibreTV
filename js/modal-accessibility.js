@@ -1,14 +1,16 @@
 (() => {
     // Shared visibility helper exported for other frontend modules without polluting global lexical scope.
-    const isElementVisible = typeof window !== 'undefined' && typeof window.isElementVisible === 'function'
-        ? window.isElementVisible
-        : el => {
-            if (!el || el.hidden) return false;
-            const inlineDisplay = el.style?.display;
-            if (inlineDisplay === 'none') return false;
-            if (inlineDisplay) return true;
-            return !el.classList?.contains?.('hidden');
-        };
+    const isElementVisible = typeof window !== 'undefined' && typeof window.SourceUtils?.isElementVisible === 'function'
+        ? window.SourceUtils.isElementVisible
+        : (typeof window !== 'undefined' && typeof window.isElementVisible === 'function'
+            ? window.isElementVisible
+            : el => {
+                if (!el || el.hidden) return false;
+                const inlineDisplay = el.style?.display;
+                if (inlineDisplay === 'none') return false;
+                if (inlineDisplay) return true;
+                return !el.classList?.contains?.('hidden');
+            });
     if (typeof window !== 'undefined' && typeof window.isElementVisible !== 'function') {
         window.isElementVisible = isElementVisible;
     }
@@ -22,13 +24,10 @@
         else modal.remove();
     };
     const isAuthBlocked = () => {
-        if (typeof window.isAuthReadyForApp === 'function') {
-            return !window.isAuthReadyForApp();
+        if (typeof window.isUiAuthBlocked === 'function') {
+            return Boolean(window.isUiAuthBlocked());
         }
-        return Boolean(
-            window.isPasswordRequired?.()
-            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
-        );
+        return typeof window.isAuthReadyForApp === 'function' ? !window.isAuthReadyForApp() : false;
     };
 
     const MODAL_CONFIGS = {

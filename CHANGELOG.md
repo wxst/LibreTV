@@ -2,6 +2,15 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.15 - 2027-01-02
+
+### 修复与优化
+
+- **子路径部署全链路适配与 PWA/路由收口（`js/config.js`、`js/api.js`、`js/password.js`、`js/index-page.js`、`js/douban.js`、`js/ui.js`、`js/config-manager.js`、`js/version-check.js`、`js/diagnostics.js`、`js/android-app.js`、`js/watch.js`、`js/player.js`、`js/quick-play.js`、`js/player-download.js`、`js/player-enhancements.js`、`js/app-cast.js`、`js/pwa-register.js`、`service-worker.js`、`manifest.json`、`offline.html`、`about.html`、`diagnostics.html`、`index.html`、`player.html`）**：新增 `SourceUtils.getAppBasePath()` 与 `SourceUtils.resolveAppPath()` 统一解析根路径与子路径部署（兼容 `/index.html`、`/player.html`、`/watch`、`/watch/`、`/s=...`、`/libretv/` 等），同步支持 `PROXY_URL`、`parseProxyUrl`、`isSameOriginAuthUrl` 与子路径 `/proxy/` 前缀校验（避免重复包裹）；`manifest.json` 改用相对路径 `./`，`service-worker.js` 按注册 scope 动态派生 `APP_SHELL_ASSETS` 与路由相对路径并保留 `VERSIONED_APP_ASSETS`；`pwa-register.js` 与 `offline.html` 剥离 `/watch/` 后缀并改用子路径 SW/首页链接，各子页顶部返回链接改用 `./`；`android-app.js`、`config-manager.js`、`ui.js`、`douban.js`、`index-page.js`、`password.js`、`version-check.js`、`diagnostics.js`、`watch.js` 与 `player.js`/`quick-play.js` 全量对齐子路径 API、鉴权、`/s=` 路由、`VERSION.txt` 及历史记录跳转。
+- **首页键盘/表单/诊断与离线页 UX 增强（`js/app.js`、`js/douban-filter.js`、`js/diagnostics.js`、`diagnostics.html`、`offline.html`）**：新增 `/` 与 `Cmd/Ctrl+K` 搜索快捷键并在 `#settingsPanel`、`#historyPanel` 抽屉或模态框打开时屏蔽触发；补齐 `#configUrl` 与 `#addCustomApiForm` 回车提交（新增 `#customApiFormActions` 容器）并复用 `fetchVodDetail` 加载详情；`douban-filter.js` 选中标签自动 `scrollIntoView`（带降级回退）；`diagnostics.html`/`js/diagnostics.js` 新增「复制脱敏诊断摘要」（`buildDiagnosticsSummary`/`copyDiagnosticsSummary`，不泄漏密钥/Token/Cookie/认证 URL）；`offline.html` 监听 `online`/`offline` 状态变化更新提示条。
+- **播放器手势、历史、快捷键、弹幕与安全去重（`js/mobile-fullscreen.js`、`js/player.js`、`js/player-enhancements.js`、`js/player-stats.js`、`js/danmaku.js`、`js/app.js`、`js/modal-accessibility.js`、`js/onboarding.js`、`js/ios-install.js`、`js/source-health.js`、`scripts/smoke-*.mjs`、`test/*`）**：`mobile-fullscreen.js` 拖动进度条期间 `input` 仅更新预览时间并在 `timeupdate` 保持预览值、`change` 提交跳转、`cancel` 复原状态；`player.js` 在 `video:ended` 清除 `?position=`、`pagehide`/`visibilitychange` 刷新播放历史、补齐 `copyLinks()` 降级回退与暂停态长按 `ArrowRight` 连发，统一 `PlayerEnhancements.formatMediaTime()`（支持 `h:mm:ss`）以及 `buildPlaybackRateControl`/`findCurrentHistoryIndex`/`getSourceDisplayName`；`danmaku.js` `mgtvEpisodes()` 支持最多 4 页翻页去重并在部分分片失败时不污染缓存；全站复用 `SourceUtils.isElementVisible()`、`SourceUtils.linkSignals()`、`window.isUiAuthBlocked()` 与 `updateJsonStorageEntry()` 消除重复逻辑；精简 `scripts/smoke-experience.mjs`、`scripts/smoke-quick-play.mjs` 与历史测试中的 `rawHttpRequest`/迁移版本读取样板。
+- **回归测试（`test/v11015-web-subpath-ux.test.mjs`、`test/v11015-player-subpath-ux.test.mjs`）**：新增 Web 与播放器子路径/UX/去重回归测试套件，校验 6 个 HTML 页面零顶层词法重声明、子路径 PWA/代理/路由、抽屉快捷键守卫、脱敏诊断摘要、进度条拖动语义与芒果弹幕翻页去重。
+
 ## 1.10.14 - 2027-01-02
 
 ### 修复与优化
