@@ -46,6 +46,7 @@ public final class DlnaClient {
     private static final int HTTP_TIMEOUT_MS = 4000;
     private static final int STOP_HTTP_TIMEOUT_MS = 2000;
     private static final int DESCRIBE_CONCURRENCY = 4;
+    private static final int MAX_DISCOVER_LOCATIONS = 64;
     private static final int MAX_HTTP_RESPONSE_BYTES = 1024 * 1024;
     private static final int INITIAL_SEEK_DELAY_MS = 1500;
     private static final int INITIAL_SEEK_MAX_ATTEMPTS = 4;
@@ -181,9 +182,9 @@ public final class DlnaClient {
                     continue;
                 }
                 String location = header(new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8), "LOCATION");
-                if (location != null) {
+                if (location != null && locations.size() < MAX_DISCOVER_LOCATIONS) {
                     String trimmed = location.trim();
-                    if (isAllowedLanUrl(trimmed)) locations.add(trimmed);
+                    if (isCandidateLocationUrl(trimmed)) locations.add(trimmed);
                 }
             }
         }
@@ -212,8 +213,12 @@ public final class DlnaClient {
         }
         List<Device> found = new ArrayList<>();
         if (locations.size() == 1) {
+            String single = locations.get(0);
+            if (!isAllowedLanUrl(single)) {
+                return found;
+            }
             try {
-                Device device = describer.describe(locations.get(0));
+                Device device = describer.describe(single);
                 if (device != null && !isCancelled.getAsBoolean()) found.add(device);
             } catch (IOException ignored) {
                 // 有的设备描述地址打不开（不是电视、已离线），跳过
@@ -231,6 +236,9 @@ public final class DlnaClient {
             for (String location : locations) {
                 futures.add(pool.submit(() -> {
                     if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                        return null;
+                    }
+                    if (!isAllowedLanUrl(location)) {
                         return null;
                     }
                     try {
@@ -443,6 +451,30 @@ public final class DlnaClient {
         if (first == 10) return true;
         if (first == 172 && second >= 16 && second <= 31) return true;
         return first == 192 && second == 168;
+    }
+
+    /**
+     * 轻量 SSDP LOCATION 语法与协议校验（不触发 DNS 解析，避免慢域名阻塞 4s SSDP 接收循环）。
+     */
+    static boolean isCandidateLocationUrl(String rawUrl) {
+        if (rawUrl == null) return false;
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty()) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (ch <= 0x20 || ch == 0x7f || Character.isISOControl(ch)) return false;
+        }
+        try {
+            URL url = new URL(trimmed);
+            String protocol = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(Locale.ROOT);
+            if (!"http".equals(protocol) && !"https".equals(protocol)) return false;
+            String host = url.getHost();
+            if (host == null || host.isEmpty()) return false;
+            int port = url.getPort();
+            return port == -1 || (port >= 1 && port <= 65535);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /** 校验 URL 为 http/https 且其解析出的全部地址均为私网 IPv4。 */

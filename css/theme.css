@@ -222,7 +222,8 @@ html body .gradient-text {
 }
 
 .lt-btn:active:not(:disabled):not([aria-busy="true"]) { transform: scale(0.97); }
-.lt-btn.hidden { display: none; }
+.lt-btn.hidden,
+.lt-btn[hidden] { display: none; }
 
 .lt-btn-sm {
     padding: 0.3rem 0.65rem;

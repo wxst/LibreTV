@@ -165,4 +165,57 @@ public class DlnaClientTest {
         assertFalse(DlnaClient.isAllowedLanAddress(InetAddress.getByName("172.32.0.1")));
         assertFalse(DlnaClient.isAllowedLanAddress(InetAddress.getByName("::1")));
     }
+
+    @Test
+    public void candidateLocationUrl_validatesSyntaxWithoutBlockingDns() {
+        assertTrue(DlnaClient.isCandidateLocationUrl("http://192.168.1.5:49152/desc.xml"));
+        assertTrue(DlnaClient.isCandidateLocationUrl("https://10.0.10.2:8443/desc.xml"));
+        // 含未解析域名仍只做轻量语法检查，不在 SSDP 接收循环中阻塞 DNS
+        assertTrue(DlnaClient.isCandidateLocationUrl("http://unresolvable-slow-host.invalid:49152/desc.xml"));
+
+        assertFalse(DlnaClient.isCandidateLocationUrl(null));
+        assertFalse(DlnaClient.isCandidateLocationUrl(""));
+        assertFalse(DlnaClient.isCandidateLocationUrl("   "));
+        assertFalse(DlnaClient.isCandidateLocationUrl("file:///etc/passwd"));
+        assertFalse(DlnaClient.isCandidateLocationUrl("ftp://192.168.1.5/desc.xml"));
+        assertFalse(DlnaClient.isCandidateLocationUrl("javascript:alert(1)"));
+        assertFalse(DlnaClient.isCandidateLocationUrl("http:///no-host"));
+        assertFalse(DlnaClient.isCandidateLocationUrl("http://192.168.1.5/has space.xml"));
+        assertFalse(DlnaClient.isCandidateLocationUrl("http://192.168.1.5/bad\r\nheader"));
+        assertFalse(DlnaClient.isCandidateLocationUrl("http://192.168.1.5:99999/desc.xml"));
+    }
+
+    @Test
+    public void describeLocations_enforcesLanCheckBeforeCallingDescriber() {
+        AtomicInteger describedCalls = new AtomicInteger();
+        List<String> mixed = Arrays.asList(
+                "http://127.0.0.1:49152/local.xml",
+                "http://8.8.8.8:80/public.xml",
+                "http://169.254.169.254/latest/meta-data/",
+                "file:///etc/passwd",
+                "http://192.168.1.42:49152/tv.xml"
+        );
+        List<DlnaClient.Device> found = DlnaClient.describeLocations(mixed, location -> {
+            describedCalls.incrementAndGet();
+            assertEquals("http://192.168.1.42:49152/tv.xml", location);
+            return new DlnaClient.Device("uuid:lan-tv", "LAN TV", "", "http://192.168.1.42:49152/ctl");
+        }, () -> false);
+
+        assertEquals(1, found.size());
+        assertEquals("uuid:lan-tv", found.get(0).id);
+        assertEquals(1, describedCalls.get());
+
+        // 单个非局域网地址同样直接过滤，不调用 describer
+        AtomicInteger singleCalls = new AtomicInteger();
+        List<DlnaClient.Device> blockedSingle = DlnaClient.describeLocations(
+                Collections.singletonList("http://8.8.8.8/desc.xml"),
+                location -> {
+                    singleCalls.incrementAndGet();
+                    return new DlnaClient.Device("uuid:evil", "Evil", "", location);
+                },
+                () -> false
+        );
+        assertEquals(Collections.emptyList(), blockedSingle);
+        assertEquals(0, singleCalls.get());
+    }
 }

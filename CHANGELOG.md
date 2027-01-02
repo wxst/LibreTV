@@ -2,6 +2,16 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.8 - 2027-01-02
+
+### 修复与优化
+
+- **Android 应用内更新签名校验、权限恢复与竞态加固（`AppUpdater.java`、`MainActivity.java`）**：兼容 Android 9/10 `GET_SIGNATURES` 回退与单签 APK v3 证书轮换，收紧清单解析（`schema` 溢出、Unicode 转义、大整数与代理项 `notes`）、子路径下载及 `Accept-Encoding: identity`，确保失败/取消时原子替换与 `.part` 清理；引入 `UpdateTaskCoordinator` 统一协调 `updateBusy` / `updateGeneration` / 每任务取消与连接，在 `resumePendingInstallIfNeeded()` 与 `startAppUpdate()` 验签通过后保持 `updateBusy` 跨越 `main.post(...)` 交接窗口，阻断 Android 11 授权重启期间并发自动检查抢占并妥善处理站点变更与投递失败兜底；补齐 `AppUpdaterTest.java` 与 `MainActivityBridgeTest.java` 回归测试。
+- **DLNA 发现并发去重与非阻塞校验（`DlnaClient.java`、`DlnaClientTest.java`）**：SSDP/描述拉取阶段改为语法级 `candidateLocationUrl` 预筛避免阻塞 DNS，并发描述设备并保留顺序与去重，在调用描述器前强制校验私有局域网 IPv4 且支持取消中断。
+- **更新前端旧壳/隐身站引导、焦点转移与旧 WebView CSS（`js/android-app.js`、`index.html`、`css/theme.css`）**：识别 `<= 1.2.3` 旧壳与隐身站 `1.2.4`，隐藏失效/404 直链按钮并给出系统浏览器或 U 盘覆盖安装中文引导，兼容 `/` 与 `/sub/` 子路径及严格 `safeApkPath`；完善 `installing`/`permission_required`/横幅 `error` 重试与关闭恢复、焦点自动转移与 TV 版文案（移除「投屏」）；在 `css/theme.css` 补齐 `.lt-btn.hidden, .lt-btn[hidden] { display: none; }` 修复旧 WebView 按钮显隐问题，并同步 TV 权限注释与文档。
+- **纯 Node AXML APK 校验与 CI `android-update:check` 护栏（`scripts/sync-android-update.mjs`、`.github/workflows/ci.yml`、`README.md`）**：基于 `node:zlib` 零外部依赖解析 APK 内嵌 `AndroidManifest.xml`（支持 STORE/DEFLATE 与 UTF-16LE/UTF-8），强制校验 `package`/`versionCode`/`versionName` 与 `android/app/build.gradle` 一致，修复 CLI 缺值报错与无效日期报告；在 CI `version:check` 后接入 `npm run android-update:check` 并新增 `test/v1108-android-update-ui-ci.test.mjs`。
+- **发布 Android Phone/TV 壳 `1.2.6`（`versionCode 11`）签名 APK**：使用官方发布签名证书（SHA-256 `17af9ca2...1ea7d9`）编译更新 `download/LibreTV.apk`（`120460` B，`1.2.6`）与 `download/LibreTV-TV.apk`（`129340` B，`1.2.6-tv`），同步生成 `download/android-update.json` 并放宽 `test/v1106-android-updater.test.mjs` 版本基线断言（由 `test/v1108-android-update-ui-ci.test.mjs` 锁定 `1.2.6` / `11`）。
+
 ## 1.10.7 - 2027-01-02
 
 ### 修复与优化

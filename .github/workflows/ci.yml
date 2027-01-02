@@ -46,6 +46,9 @@ jobs:
       - name: Check version consistency
         run: npm run version:check
 
+      - name: Check Android update manifest
+        run: npm run android-update:check
+
       - name: Check JavaScript and shell syntax
         run: |
           set -euo pipefail
