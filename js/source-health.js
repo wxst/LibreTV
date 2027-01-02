@@ -78,7 +78,10 @@
     }
 
     function isAuthBlocked() {
-        if (typeof window.isAuthReadyForApp === 'function') {
+        if (typeof window !== 'undefined' && typeof window.isUiAuthBlocked === 'function') {
+            return Boolean(window.isUiAuthBlocked());
+        }
+        if (typeof window !== 'undefined' && typeof window.isAuthReadyForApp === 'function') {
             return !window.isAuthReadyForApp();
         }
         return Boolean(
@@ -139,8 +142,23 @@
     }
 
     async function fetchWithTimeout(url, options = {}, timeoutMs = 12000, consume = null) {
-        const controller = new AbortController();
         const outerSignal = options?.signal || null;
+        if (typeof utils()?.linkSignals === 'function') {
+            const linked = utils().linkSignals(outerSignal ? [outerSignal] : [], timeoutMs);
+            try {
+                const response = await fetch(url, {
+                    ...options,
+                    signal: linked.signal
+                });
+                if (typeof consume === 'function') {
+                    return await consume(response);
+                }
+                return response;
+            } finally {
+                linked.cleanup?.();
+            }
+        }
+        const controller = new AbortController();
         const onOuterAbort = () => controller.abort();
         if (outerSignal?.aborted) {
             controller.abort();
@@ -282,7 +300,7 @@
         }
 
         try {
-            const proxyUrl = window.PROXY_URL || '/proxy/';
+            const proxyUrl = window.PROXY_URL || utils()?.resolveAppPath?.('proxy/') || '/proxy/';
             const proxiedUrl = `${proxyUrl}${encodeURIComponent(url)}?probe=1`;
             return await fetchWithTimeout(proxiedUrl, {
                 headers: {
@@ -410,7 +428,8 @@
                 result.message = '资源站配置无效或已删除';
                 return finalizeSourceHealthResult(result, startedAt);
             }
-            const detail = await fetchApiJson(`/api/detail?id=${encodeURIComponent(sample.vod_id)}${detailParams}&_t=${Date.now()}`, signal);
+            const detailPath = utils()?.resolveAppPath?.('api/detail') || '/api/detail';
+            const detail = await fetchApiJson(`${detailPath}?id=${encodeURIComponent(sample.vod_id)}${detailParams}&_t=${Date.now()}`, signal);
             const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
             result.detailOk = detail?.code === 200 && episodes.length > 0;
             if (!result.detailOk) {

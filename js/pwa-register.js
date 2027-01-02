@@ -50,8 +50,50 @@
         document.body.appendChild(banner);
     }
 
+    function getAppBasePath() {
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function') {
+            return window.SourceUtils.getAppBasePath();
+        }
+        try {
+            const href = typeof window !== 'undefined' ? window.location?.href : '';
+            if (href) {
+                let pathname = new URL(href).pathname || '/';
+                const searchIdx = pathname.indexOf('/s=');
+                if (searchIdx >= 0) return pathname.slice(0, searchIdx + 1) || '/';
+                const pageMatch = pathname.match(/^(.*)\/(?:index|player|watch|cast|about|diagnostics|offline)\.html$/i)
+                    || pathname.match(/^(.*)\/[^/]+\.html?$/i);
+                if (pageMatch) return `${pageMatch[1] || ''}/`;
+                if (pathname === '/') return '/';
+                return pathname.endsWith('/') ? pathname : `${pathname}/`;
+            }
+        } catch {
+            // ignore
+        }
+        return '/';
+    }
+
+    function rewriteRootLinksForSubpath() {
+        if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+        const basePath = getAppBasePath();
+        if (basePath === '/') return;
+        for (const link of document.querySelectorAll('a[href="/"]')) {
+            link.setAttribute?.('href', basePath);
+        }
+    }
+
+    if (typeof document !== 'undefined') {
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', rewriteRootLinksForSubpath, { once: true });
+        } else {
+            rewriteRootLinksForSubpath();
+        }
+    }
+
     window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/service-worker.js')
+        const swUrl = typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
+            ? window.SourceUtils.resolveAppPath('service-worker.js')
+            : './service-worker.js';
+        navigator.serviceWorker.register(swUrl)
             .catch(error => {
                 console.warn('Service Worker 注册失败:', error);
             });

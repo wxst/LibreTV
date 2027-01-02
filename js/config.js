@@ -4,7 +4,93 @@ if (typeof window !== 'undefined' && typeof window._jsSha256 !== 'function' && t
     window._jsSha256 = window.sha256;
 }
 
-const PROXY_URL = '/proxy/';    // 适用于 Cloudflare Pages、Node 和 Docker 部署
+function getAppBasePath(loc) {
+    let pathname = '';
+    const extractPathname = target => {
+        if (!target) return '';
+        if (typeof target === 'string') {
+            const raw = target.trim();
+            if (!raw) return '';
+            if (/^https?:\/\//i.test(raw)) {
+                try {
+                    return new URL(raw).pathname || '/';
+                } catch {
+                    return '';
+                }
+            }
+            const clean = raw.split('#')[0].split('?')[0];
+            if (!clean) return '';
+            return clean.startsWith('/') ? clean : `/${clean}`;
+        }
+        if (typeof target === 'object') {
+            if (typeof target.pathname === 'string' && target.pathname) {
+                return target.pathname.startsWith('/') ? target.pathname : `/${target.pathname}`;
+            }
+            if (typeof target.href === 'string' && target.href) {
+                return extractPathname(target.href);
+            }
+        }
+        return '';
+    };
+
+    if (loc !== undefined && loc !== null) {
+        pathname = extractPathname(loc);
+    } else {
+        const docBase = typeof document !== 'undefined' && typeof document.baseURI === 'string' && /^https?:\/\//i.test(document.baseURI)
+            ? document.baseURI
+            : '';
+        const winLoc = typeof window !== 'undefined' ? window.location : null;
+        const globalLoc = typeof location !== 'undefined' ? location : null;
+        pathname = extractPathname(docBase || winLoc || globalLoc);
+    }
+
+    if (!pathname || pathname === '/') return '/';
+    pathname = pathname.replace(/\/{2,}/g, '/');
+
+    const searchIdx = pathname.indexOf('/s=');
+    if (searchIdx >= 0) {
+        const base = pathname.slice(0, searchIdx + 1);
+        return base || '/';
+    }
+
+    const knownPageMatch = pathname.match(/^(.*)\/(?:index|player|watch|cast|about|diagnostics|offline)\.html$/i);
+    if (knownPageMatch) {
+        return `${knownPageMatch[1] || ''}/`;
+    }
+
+    const watchRouteMatch = pathname.match(/^(.*)\/watch\/?$/i);
+    if (watchRouteMatch) {
+        return `${watchRouteMatch[1] || ''}/`;
+    }
+
+    const knownSubdirMatch = pathname.match(/^(.*)\/(?:api|proxy|download|libs|image|css|js)(?:\/.*)?$/i);
+    if (knownSubdirMatch) {
+        return `${knownSubdirMatch[1] || ''}/`;
+    }
+
+    const htmlFileMatch = pathname.match(/^(.*)\/[^/]+\.html?$/i);
+    if (htmlFileMatch) {
+        return `${htmlFileMatch[1] || ''}/`;
+    }
+
+    return pathname.endsWith('/') ? pathname : `${pathname}/`;
+}
+
+function resolveAppPath(relPath = '', loc) {
+    const base = getAppBasePath(loc);
+    const rel = String(relPath ?? '').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    return rel ? `${base}${rel}` : base;
+}
+
+function isElementVisible(el) {
+    if (!el || el.hidden) return false;
+    const inlineDisplay = el.style?.display;
+    if (inlineDisplay === 'none') return false;
+    if (inlineDisplay) return true;
+    return !el.classList?.contains?.('hidden');
+}
+
+const PROXY_URL = resolveAppPath('proxy/');    // 适用于 Cloudflare Pages、Node 和 Docker 部署（兼容子路径部署）
 const SEARCH_HISTORY_KEY = 'videoSearchHistory';
 const MAX_HISTORY_ITEMS = 5;
 
@@ -251,8 +337,12 @@ function parseProxyUrl(url, baseOrigin) {
         return null;
     }
     if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== parseBase) return null;
-    if (!parsed.pathname.startsWith('/proxy/')) return null;
-    const encoded = parsed.pathname.slice('/proxy/'.length);
+    const baseProxyPrefix = resolveAppPath('proxy/');
+    const matchedPrefix = parsed.pathname.startsWith(baseProxyPrefix)
+        ? baseProxyPrefix
+        : (parsed.pathname.startsWith('/proxy/') ? '/proxy/' : '');
+    if (!matchedPrefix) return null;
+    const encoded = parsed.pathname.slice(matchedPrefix.length);
     if (!encoded) return null;
     let targetUrl = '';
     try {
@@ -279,7 +369,13 @@ function isSameOriginAuthUrl(rawUrl, baseOrigin) {
         if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
             return false;
         }
-        return parsed.pathname.startsWith('/proxy/') || parsed.pathname === '/proxy'
+        const matchesPrefix = (pathname, segment) => {
+            const prefix = resolveAppPath(segment);
+            const bare = prefix.endsWith('/') ? prefix.slice(0, -1) : prefix;
+            return pathname.startsWith(prefix) || pathname === bare;
+        };
+        return matchesPrefix(parsed.pathname, 'proxy/') || matchesPrefix(parsed.pathname, 'api/')
+            || parsed.pathname.startsWith('/proxy/') || parsed.pathname === '/proxy'
             || parsed.pathname.startsWith('/api/') || parsed.pathname === '/api';
     } catch {
         return false;
@@ -503,6 +599,9 @@ function buildVodApiUrl(baseUrl, params = {}) {
 const SourceUtils = {
     PLAYABLE_URL_PATTERN: PLAYABLE_MEDIA_URL_PATTERN,
     PLAYABLE_IN_TEXT_PATTERN,
+    getAppBasePath,
+    resolveAppPath,
+    isElementVisible,
     readJson: readJsonStorage,
     writeJson: writeJsonStorage,
     buildVodApiUrl,
@@ -538,6 +637,7 @@ window.setImagePlaceholder = setImagePlaceholder;
 window.getCustomApiInfo = getCustomApiInfo;
 window.getDetailApiParamsForSource = getDetailApiParamsForSource;
 window.isYellowFilterEnabled = isYellowFilterEnabled;
+window.isElementVisible = isElementVisible;
 window.SourceUtils = SourceUtils;
 
 
