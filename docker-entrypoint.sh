@@ -1,203 +1,108 @@
 #!/bin/sh
 set -eu
 
-has_unsafe_chars() {
-  value="$1"
-  cleaned="$(printf '%s' "$value" | LC_ALL=C tr -d '[:space:][:cntrl:]')"
-  [ "$cleaned" != "$value" ]
-}
-
-percent_decode() {
-  input="$1"
-  case "$input" in
-    *%*) ;;
-    *)
-      printf '%s' "$input"
-      return 0
-      ;;
-  esac
-
-  out=""
-  rem="$input"
-  while [ -n "$rem" ]; do
-    case "$rem" in
-      %*)
-        prefix=""
-        rest_after="${rem#%}"
-        ;;
-      *%*)
-        prefix="${rem%%\%*}"
-        rest_after="${rem#*\%}"
-        ;;
-      *)
-        out="${out}${rem}"
-        break
-        ;;
-    esac
-    out="${out}${prefix}"
-
-    if [ "${#rest_after}" -ge 2 ]; then
-      c1="${rest_after%"${rest_after#?}"}"
-      tail1="${rest_after#?}"
-      c2="${tail1%"${tail1#?}"}"
-      hex="${c1}${c2}"
-      case "$hex" in
-        [0-9A-Fa-f][0-9A-Fa-f])
-          # 拒绝解码出 NUL、控制字符或空白（防 proxychains.conf 配置注入）
-          case "$hex" in
-            0[0-9A-Fa-f]|1[0-9A-Fa-f]|20|7[fF])
-              return 1
-              ;;
-          esac
-          oct="$(printf '%03o' "$((0x$hex))")"
-          ch="$(printf "\\$oct")"
-          out="${out}${ch}"
-          rem="${tail1#?}"
-          continue
-          ;;
-      esac
-    fi
-    out="${out}%"
-    rem="$rest_after"
-  done
-  printf '%s' "$out"
-}
-
 if [ -n "${PROXY_URL:-}" ]; then
-  if has_unsafe_chars "$PROXY_URL"; then
-    echo "Invalid PROXY_URL" >&2
-    exit 1
-  fi
+  proxy_entry="$(node -e '
+const raw = process.env.PROXY_URL || "";
+const unsafeRe = /[\s\x00-\x1f\x7f]/;
+const fail = (msg) => { process.stderr.write(msg + "\n"); process.exit(1); };
+const percentDecode = (input) => {
+  if (!input.includes("%")) return input;
+  let out = "";
+  for (let i = 0; i < input.length; i += 1) {
+    if (input[i] === "%" && i + 2 < input.length) {
+      const hex = input.slice(i + 1, i + 3);
+      if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
+        const code = parseInt(hex, 16);
+        if (code <= 0x20 || code === 0x7f) return null;
+        out += String.fromCharCode(code);
+        i += 2;
+        continue;
+      }
+    }
+    out += input[i];
+  }
+  return out;
+};
 
-  case "$PROXY_URL" in
-    *://*) ;;
-    *)
-      echo "Invalid PROXY_URL, expected protocol://[user:pass@]host:port" >&2
-      exit 1
-      ;;
-  esac
+if (unsafeRe.test(raw)) fail("Invalid PROXY_URL");
+const schemeIdx = raw.indexOf("://");
+if (schemeIdx <= 0) fail("Invalid PROXY_URL, expected protocol://[user:pass@]host:port");
 
-  protocol="$(printf '%s' "${PROXY_URL%%://*}" | LC_ALL=C tr 'A-Z' 'a-z')"
-  case "$protocol" in
-    http|socks4|socks5) ;;
-    *)
-      echo "Unsupported PROXY_URL protocol" >&2
-      exit 1
-      ;;
-  esac
+const protocol = raw.slice(0, schemeIdx).toLowerCase();
+if (!["http", "socks4", "socks5"].includes(protocol)) fail("Unsupported PROXY_URL protocol");
 
-  rest="${PROXY_URL#*://}"
+const rest = raw.slice(schemeIdx + 3);
+let userinfo = "";
+let hostport = "";
+if (rest.includes("@")) {
+  const lastAt = rest.lastIndexOf("@");
+  const suffix = rest.slice(lastAt + 1);
+  const hostportCand = suffix.split(/[/?#]/, 1)[0];
+  if (hostportCand.includes(":")) {
+    userinfo = rest.slice(0, lastAt);
+    hostport = hostportCand;
+  } else {
+    const authority = rest.split(/[/?#]/, 1)[0];
+    const authAt = authority.lastIndexOf("@");
+    if (authAt >= 0) {
+      userinfo = authority.slice(0, authAt);
+      hostport = authority.slice(authAt + 1);
+    } else {
+      hostport = authority;
+    }
+  }
+} else {
+  hostport = rest.split(/[/?#]/, 1)[0];
+}
 
-  # 支持密码中直接包含 / ? # @，同时兼容 host:port 后的可选 /path?query#frag
-  case "$rest" in
-    *@*)
-      prefix_cand="${rest%@*}"
-      suffix_cand="${rest##*@}"
-      hostport_cand="${suffix_cand%%[/?#]*}"
-      case "$hostport_cand" in
-        *:*)
-          userinfo="$prefix_cand"
-          hostport="$hostport_cand"
-          ;;
-        *)
-          authority="${rest%%[/?#]*}"
-          case "$authority" in
-            *@*)
-              userinfo="${authority%@*}"
-              hostport="${authority##*@}"
-              ;;
-            *)
-              userinfo=""
-              hostport="$authority"
-              ;;
-          esac
-          ;;
-      esac
-      ;;
-    *)
-      userinfo=""
-      hostport="${rest%%[/?#]*}"
-      ;;
-  esac
+let proxyUser = "";
+let proxyPass = "";
+if (userinfo) {
+  const colonIdx = userinfo.indexOf(":");
+  const rawUser = colonIdx >= 0 ? userinfo.slice(0, colonIdx) : userinfo;
+  const rawPass = colonIdx >= 0 ? userinfo.slice(colonIdx + 1) : "";
+  const decodedUser = percentDecode(rawUser);
+  const decodedPass = percentDecode(rawPass);
+  if (decodedUser === null || decodedPass === null || unsafeRe.test(decodedUser) || unsafeRe.test(decodedPass)) {
+    fail("Invalid PROXY_URL credentials");
+  }
+  proxyUser = decodedUser;
+  proxyPass = decodedPass;
+}
 
-  proxy_user=""
-  proxy_pass=""
-  if [ -n "$userinfo" ]; then
-    case "$userinfo" in
-      *:*)
-        proxy_user="${userinfo%%:*}"
-        proxy_pass="${userinfo#*:}"
-        ;;
-      *)
-        proxy_user="$userinfo"
-        ;;
-    esac
-    if ! proxy_user="$(percent_decode "$proxy_user")" || ! proxy_pass="$(percent_decode "$proxy_pass")"; then
-      echo "Invalid PROXY_URL credentials" >&2
-      exit 1
-    fi
-    if has_unsafe_chars "$proxy_user" || has_unsafe_chars "$proxy_pass"; then
-      echo "Invalid PROXY_URL credentials" >&2
-      exit 1
-    fi
-  fi
+let portText = "";
+if (hostport.startsWith("[")) {
+  const closeIdx = hostport.indexOf("]:");
+  if (closeIdx > 0) portText = hostport.slice(closeIdx + 2);
+} else {
+  const colonIdx = hostport.lastIndexOf(":");
+  if (colonIdx > 0 && hostport.indexOf(":") === colonIdx) portText = hostport.slice(colonIdx + 1);
+}
+if (!portText) fail("Invalid PROXY_URL, expected protocol://[user:pass@]host:port");
+if (!/^[0-9]+$/.test(portText)) fail("Invalid PROXY_URL port");
+const portNum = Number(portText);
+if (portNum < 1 || portNum > 65535) fail("Invalid PROXY_URL port");
 
-  case "$hostport" in
-    \[*\]:*)
-      host="${hostport%%]:*}"
-      host="${host#\[}"
-      port="${hostport##*]:}"
-      ;;
-    \[*\])
-      host=""
-      port=""
-      ;;
-    *:*)
-      host="${hostport%:*}"
-      port="${hostport##*:}"
-      case "$host" in
-        *:*)
-          host=""
-          port=""
-          ;;
-      esac
-      ;;
-    *)
-      host=""
-      port=""
-      ;;
-  esac
+let parsed;
+try {
+  parsed = new URL("http://" + hostport);
+} catch {
+  fail("Invalid PROXY_URL, expected protocol://[user:pass@]host:port");
+}
+if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+  fail("Invalid PROXY_URL host");
+}
+const host = parsed.hostname.replace(/^\[|\]$/g, "");
+if (!host || unsafeRe.test(host) || /[\[\]/@]/.test(host)) fail("Invalid PROXY_URL host");
 
-  if [ -z "$host" ] || [ -z "$port" ] || has_unsafe_chars "$host"; then
-    echo "Invalid PROXY_URL, expected protocol://[user:pass@]host:port" >&2
-    exit 1
-  fi
-
-  case "$host" in
-    *'['*|*']'*|*'/'*|*'@'*)
-      echo "Invalid PROXY_URL host" >&2
-      exit 1
-      ;;
-  esac
-
-  case "$port" in
-    ''|*[!0-9]*)
-      echo "Invalid PROXY_URL port" >&2
-      exit 1
-      ;;
-  esac
-
-  if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
-    echo "Invalid PROXY_URL port" >&2
-    exit 1
-  fi
-
-  proxy_entry="$protocol $host $port"
-  if [ -n "$proxy_user" ] && [ -n "$proxy_pass" ]; then
-    proxy_entry="$proxy_entry $proxy_user $proxy_pass"
-  elif [ -n "$proxy_user" ]; then
-    proxy_entry="$proxy_entry $proxy_user"
-  fi
+const parts = [protocol, host, String(portNum)];
+if (proxyUser) {
+  parts.push(proxyUser);
+  if (proxyPass) parts.push(proxyPass);
+}
+process.stdout.write(parts.join(" "));
+')"
 
   conf="/tmp/proxychains.conf"
   rm -f "$conf"

@@ -81,6 +81,9 @@ function setPanelVisibility(panel, open) {
 }
 
 function isUiAuthBlocked() {
+    if (typeof window !== 'undefined' && typeof window.isAuthReadyForApp === 'function') {
+        return !window.isAuthReadyForApp();
+    }
     if (typeof window !== 'undefined' && typeof window.isPasswordRequired === 'function' && window.isPasswordRequired()) {
         return true;
     }
@@ -91,6 +94,9 @@ function isUiAuthBlocked() {
 }
 
 function resolveHistorySourceName(rawSource) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.getSourceName === 'function') {
+        return window.SourceUtils.getSourceName(rawSource);
+    }
     const key = String(rawSource || '').trim();
     if (!key) return '未知来源';
     const sites = typeof window !== 'undefined' && window.API_SITES
@@ -197,6 +203,8 @@ function showToast(message, type = 'error') {
     if (!toast) {
         toast = document.createElement('div');
         toast.id = 'toast';
+        toast.setAttribute?.('role', 'status');
+        toast.setAttribute?.('aria-live', 'polite');
         toast.className = 'fixed top-4 left-1/2 -translate-x-1/2 px-6 py-3 rounded-lg shadow-lg transform transition-all duration-300 z-50 opacity-0';
         toast.style = 'z-index: 2147483647'
         toastMessage = document.createElement('p');
@@ -407,37 +415,41 @@ function renderSearchHistory() {
     `;
 
     history.forEach(item => {
-        const tag = document.createElement('button');
+        const tag = document.createElement('div');
         tag.className = 'search-tag flex items-center gap-1';
-        const textSpan = document.createElement('span');
-        textSpan.textContent = item.text;
-        tag.appendChild(textSpan);
 
-        // 添加删除按钮
-        const deleteButton = document.createElement('span');
-        deleteButton.className = 'pl-1 text-gray-500 hover:text-red-500 transition-colors';
-        deleteButton.innerHTML = '<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>';
-        deleteButton.onclick = function(e) {
-            // 阻止事件冒泡，避免触发搜索
-            e.stopPropagation();
-            // 删除对应历史记录
-            deleteSingleSearchHistory(item.text);
-            // 重新渲染搜索历史
-            renderSearchHistory();
-        };
-        tag.appendChild(deleteButton);
-
-        // 添加时间提示（如果有时间戳）
+        const queryButton = document.createElement('button');
+        queryButton.type = 'button';
+        queryButton.className = 'search-tag-query';
+        queryButton.textContent = item.text;
         if (item.timestamp) {
             const date = new Date(item.timestamp);
-            tag.title = `搜索于: ${date.toLocaleString()}`;
+            queryButton.title = `搜索于: ${date.toLocaleString()}`;
         }
-
-        tag.onclick = function() {
-            document.getElementById('searchInput').value = item.text;
+        queryButton.onclick = function() {
+            const input = document.getElementById('searchInput');
+            if (input) input.value = item.text;
             setRecentSearchesOpen(false);
             search();
         };
+        tag.appendChild(queryButton);
+
+        // 独立的删除按钮（禁止在 <button> 内嵌套交互元素）
+        const deleteButton = document.createElement('button');
+        deleteButton.type = 'button';
+        deleteButton.className = 'search-tag-delete pl-1 text-gray-500 hover:text-red-500 transition-colors';
+        deleteButton.setAttribute?.('aria-label', `删除搜索历史 ${item.text}`);
+        deleteButton.title = `删除搜索历史 ${item.text}`;
+        deleteButton.innerHTML = '<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>';
+        deleteButton.onclick = function(e) {
+            e.stopPropagation();
+            deleteSingleSearchHistory(item.text);
+            renderSearchHistory();
+            const nextFocus = historyContainer.querySelector?.('.search-tag-query') || document.getElementById('searchInput');
+            nextFocus?.focus?.();
+        };
+        tag.appendChild(deleteButton);
+
         historyContainer.appendChild(tag);
     });
 }
@@ -459,6 +471,15 @@ function setupRecentSearchesDropdown() {
     input.addEventListener('input', () => setRecentSearchesOpen(false));
     input.addEventListener('keydown', event => {
         if (event.key === 'Enter' || event.key === 'Escape') setRecentSearchesOpen(false);
+    });
+    wrap.addEventListener('focusout', event => {
+        if (event.relatedTarget) {
+            if (!wrap.contains(event.relatedTarget)) setRecentSearchesOpen(false);
+            return;
+        }
+        setTimeout(() => {
+            if (!wrap.contains(document.activeElement)) setRecentSearchesOpen(false);
+        }, 0);
     });
     wrap.querySelector('.lt-search-submit')?.addEventListener('click', () => setRecentSearchesOpen(false));
     document.addEventListener('pointerdown', event => {
@@ -625,7 +646,7 @@ function renderContinueWatching(records = getViewingHistory()) {
         const title = document.createElement('strong');
         title.textContent = item.title;
         const details = document.createElement('span');
-        const episode = item.episodeName || (item.episodes?.length > 1 ? `第 ${Number(item.episodeIndex || 0) + 1} 集` : '正片');
+        const episode = item.episodeName || (item.episodes?.length > 1 || Number(item.episodeIndex) > 0 ? `第 ${Number(item.episodeIndex || 0) + 1} 集` : '正片');
         const percent = item.duration > 0 ? ` · 已看 ${Math.min(99, Math.round(item.playbackPosition / item.duration * 100))}%` : '';
         details.textContent = `${episode}${percent} · 继续播放`;
         card.append(title, details);
@@ -1165,7 +1186,7 @@ function clearLocalStorage() {
 
     modal.innerHTML = `
         <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
-            <button id="closeBoxModal" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl">&times;</button>
+            <button id="closeBoxModal" type="button" aria-label="关闭" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl">&times;</button>
 
             <h3 class="text-xl font-bold text-red-500 mb-4">清除全部本地数据</h3>
 
@@ -1173,8 +1194,8 @@ function clearLocalStorage() {
                 <div class="text-sm font-medium text-gray-300 mb-2">确定要清除本站全部本地数据吗？</div>
                 <div class="text-sm font-medium text-gray-300 mb-4">此操作会清空自定义源、观看历史、稍后看、标签与本地设置（含设置密码），并退出当前登录状态；<span class="text-red-500 font-bold">此操作不可恢复！</span>如只需退出当前会话，请点击「退出登录」。</div>
                 <div class="flex justify-end space-x-2">
-                    <button id="confirmBoxModal" class="ml-2 bg-gray-600 hover:bg-gray-700 text-white px-4 py-1 rounded">确定</button>
-                    <button id="cancelBoxModal" class="ml-2 bg-pink-600 hover:bg-pink-700 text-white px-4 py-1 rounded">取消</button>
+                    <button id="confirmBoxModal" type="button" class="ml-2 bg-gray-600 hover:bg-gray-700 text-white px-4 py-1 rounded">确定</button>
+                    <button id="cancelBoxModal" type="button" class="ml-2 bg-pink-600 hover:bg-pink-700 text-white px-4 py-1 rounded">取消</button>
                 </div>
             </div>
         </div>`;
@@ -1182,15 +1203,29 @@ function clearLocalStorage() {
     // 添加模态框到页面
     document.body.appendChild(modal);
 
+    const findInModal = id => modal.querySelector?.(`#${id}`) || document.getElementById(id);
+    const confirmBtn = findInModal('confirmBoxModal');
+    const cancelBtn = findInModal('cancelBoxModal');
+    const closeBtn = findInModal('closeBoxModal');
+    let closed = false;
+    let confirming = false;
+
     const removeModal = () => {
+        closed = true;
         if (modal.parentNode) modal.parentNode.removeChild(modal);
     };
 
     // 添加事件监听器 - 关闭按钮
-    document.getElementById('closeBoxModal').addEventListener('click', removeModal);
+    closeBtn?.addEventListener('click', removeModal);
 
     // 添加事件监听器 - 确定按钮
-    document.getElementById('confirmBoxModal').addEventListener('click', async function () {
+    confirmBtn?.addEventListener('click', async function () {
+        if (confirming) return;
+        confirming = true;
+        confirmBtn.disabled = true;
+        confirmBtn.setAttribute?.('aria-busy', 'true');
+        if (cancelBtn) cancelBtn.disabled = true;
+
         // 先调用服务端登出接口清除 HttpOnly 会话 Cookie（延后弹出密码框，确保 3 秒刷新提示可见）
         try {
             if (typeof window.logoutPassword === 'function') {
@@ -1216,39 +1251,22 @@ function clearLocalStorage() {
             }
         }
 
-        modal.innerHTML = `
-            <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
-                <button id="closeBoxModal" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl">&times;</button>
-
-                <h3 class="text-xl font-bold text-white mb-4">提示</h3>
-
-                <div class="mb-4">
-                    <div class="text-sm font-medium text-gray-300 mb-4">全部本地数据已清除，<span id="countdown">3</span> 秒后自动刷新本页面。</div>
-                </div>
-            </div>`;
-
-        document.getElementById('closeBoxModal')?.addEventListener('click', function () {
-            clearInterval(countdownInterval);
-            modal.remove();
+        if (closed) {
             window.showPasswordModal?.();
+            return;
+        }
+
+        removeModal();
+        showImportReloadCountdown('全部本地数据已清除', () => window.location.reload(), {
+            title: '提示',
+            cancelAriaLabel: '关闭并取消自动刷新',
+            cancelMessage: '已取消自动刷新，请重新登录或手动刷新页面',
+            onCancel: () => window.showPasswordModal?.()
         });
-
-        let countdown = 3;
-        const countdownElement = document.getElementById('countdown');
-
-        const countdownInterval = setInterval(() => {
-            countdown--;
-            if (countdown >= 0) {
-                if (countdownElement) countdownElement.textContent = countdown;
-            } else {
-                clearInterval(countdownInterval);
-                window.location.reload();
-            }
-        }, 1000);
     });
 
     // 添加事件监听器 - 取消按钮
-    document.getElementById('cancelBoxModal').addEventListener('click', removeModal);
+    cancelBtn?.addEventListener('click', removeModal);
 
     // 添加事件监听器 - 点击模态框外部关闭
     modal.addEventListener('click', function (e) {
@@ -1260,8 +1278,8 @@ function clearLocalStorage() {
 
 let activeImportReloadTimer = null;
 
-// 导入完成后的 3 秒自动刷新倒计时弹窗（支持取消自动刷新）
-function showImportReloadCountdown(message, onReload = () => window.location.reload()) {
+// 导入/清库完成后的 3 秒自动刷新倒计时弹窗（支持取消自动刷新与全关闭途径清定时器）
+function showImportReloadCountdown(message, onReload = () => window.location.reload(), options = {}) {
     if (activeImportReloadTimer !== null) {
         clearInterval(activeImportReloadTimer);
         activeImportReloadTimer = null;
@@ -1272,16 +1290,25 @@ function showImportReloadCountdown(message, onReload = () => window.location.rel
         modal.parentNode.removeChild(modal);
     }
 
+    const {
+        title = '导入成功',
+        cancelAriaLabel = '取消自动刷新',
+        cancelMessage = '已取消自动刷新，可稍后手动刷新页面使配置完全生效',
+        onCancel = null
+    } = options || {};
+
     modal = document.createElement('div');
     modal.id = 'messageBoxModal';
     modal.className = 'fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-[70]';
 
+    const safeTitle = escapeHtmlAttr(String(title));
+    const safeCancelAria = escapeHtmlAttr(String(cancelAriaLabel));
     const safeMessage = escapeHtmlAttr(String(message ?? '配置文件导入成功'));
     modal.innerHTML = `
         <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
-            <button id="closeBoxModal" type="button" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl" aria-label="取消自动刷新">&times;</button>
+            <button id="closeBoxModal" type="button" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl" aria-label="${safeCancelAria}">&times;</button>
 
-            <h3 class="text-xl font-bold text-white mb-4">导入成功</h3>
+            <h3 class="text-xl font-bold text-white mb-4">${safeTitle}</h3>
 
             <div class="mb-4">
                 <div class="text-sm font-medium text-gray-300 mb-4">${safeMessage}，<span id="countdown">3</span> 秒后自动刷新本页面。</div>
@@ -1322,7 +1349,8 @@ function showImportReloadCountdown(message, onReload = () => window.location.rel
             activeImportReloadTimer = null;
         }
         if (modal.parentNode) modal.parentNode.removeChild(modal);
-        showToast('已取消自动刷新，可稍后手动刷新页面使配置完全生效', 'info');
+        if (cancelMessage) showToast(cancelMessage, 'info');
+        onCancel?.();
     };
 
     findInModal('closeBoxModal')?.addEventListener('click', cancelReload);

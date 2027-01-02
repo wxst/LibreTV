@@ -243,6 +243,8 @@
         if (direction) {
             // 竖条（弹幕设置）自己用上下键调大小，左右键照常换焦点
             if ((direction === 'up' || direction === 'down') && target?.closest?.('[data-tv-keys="vertical"]')) return;
+            // 多行文本框（如 OpenClash 规则）上下键交回原生滚行 / 移动光标
+            if (isTyping(target) && (direction === 'up' || direction === 'down') && /^textarea$/i.test(target.tagName || '')) return;
             // 输入框里左右键用来移动光标，到头了才离开（selectionStart 为 null 时不困住焦点）
             if (isTyping(target) && (direction === 'left' || direction === 'right')) {
                 if (typeof target.selectionStart === 'number' && typeof target.selectionEnd === 'number') {
@@ -371,6 +373,11 @@
         }
         if (p?.fullscreenWeb) { p.fullscreenWeb = false; return true; }
         if (p?.fullscreen) { p.fullscreen = false; return true; }
+        const swBanner = document.getElementById('libretv-sw-update-banner');
+        if (swBanner && visible(swBanner)) {
+            swBanner.remove();
+            return true;
+        }
         return false;
     }
     window.LibreTVBack = back;

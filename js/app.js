@@ -407,8 +407,8 @@ function renderCustomAPIsList() {
                 </div>
             </div>
             <div class="flex items-center">
-                <button class="text-blue-500 hover:text-blue-700 text-xs px-1" onclick="editCustomApi(${index})">✎</button>
-                <button class="text-red-500 hover:text-red-700 text-xs px-1" onclick="removeCustomApi(${index})">✕</button>
+                <button type="button" class="text-blue-500 hover:text-blue-700 text-xs px-1" aria-label="编辑自定义API ${escapeHtmlAttr(api.name || '')}" onclick="editCustomApi(${index})">✎</button>
+                <button type="button" class="text-red-500 hover:text-red-700 text-xs px-1" aria-label="删除自定义API ${escapeHtmlAttr(api.name || '')}" onclick="removeCustomApi(${index})">✕</button>
             </div>
         `;
         container.appendChild(apiItem);
@@ -492,6 +492,7 @@ function saveCustomApi(index = null) {
     }
     if (url.endsWith('/')) url = url.slice(0, -1);
     if (detail.endsWith('/')) detail = detail.slice(0, -1);
+    const previous = isEditing ? customAPIs[index] : null;
     const entry = { name, url, detail, isAdult };
     if (isEditing) {
         customAPIs[index] = entry;
@@ -502,9 +503,11 @@ function saveCustomApi(index = null) {
     if (!isEditing) {
         selectedAPIs.push('custom_' + (customAPIs.length - 1));
         localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
+    } else if (previous && (previous.url !== entry.url || (previous.detail || '') !== (entry.detail || ''))) {
+        clearCustomSourceCaches('custom_' + index);
     }
     renderCustomAPIsList();
-    if (!isEditing) updateSelectedApiCount();
+    updateSelectedApiCount();
     checkAdultAPIsSelected();
     window.refreshDoubanAdultTagState?.();
     editingCustomApiIndex = null;
@@ -689,7 +692,122 @@ function remapCustomSourceList(list, removedIndex) {
     return { list: next, changed };
 }
 
+function summarizeHealthSources(sources) {
+    const list = (Array.isArray(sources) ? sources : []).filter(item => item && typeof item === 'object');
+    const total = list.length;
+    const ok = list.filter(item => item.status === 'ok').length;
+    const degraded = list.filter(item => item.status === 'degraded').length;
+    const failed = list.filter(item => item.status === 'failed').length;
+    const successRate = total ? Math.round(list.reduce((sum, item) => sum + (Number(item.successRate) || 0), 0) / total) : 0;
+    return { total, ok, degraded, failed, successRate };
+}
+
+function invalidateSourceAvailabilityCustomCache(targetId = '') {
+    if (typeof window !== 'undefined' && typeof window.SourceAvailability?.invalidateCustomSources === 'function') {
+        window.SourceAvailability.invalidateCustomSources(targetId);
+        return;
+    }
+    if (typeof window !== 'undefined') window.SourceAvailability?.clearQueue?.();
+    const raw = localStorage.getItem('sourceAvailabilityV1');
+    if (!raw) return;
+    try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        const matcher = targetId
+            ? sig => sig.split(',').includes(targetId)
+            : sig => /(?:^|,)custom_\d+(?:,|$)/.test(sig);
+        let changed = false;
+        for (const key of Object.keys(parsed)) {
+            const sep = key.lastIndexOf('|');
+            const signature = sep >= 0 ? key.slice(sep + 1) : '';
+            if (matcher(signature)) {
+                delete parsed[key];
+                changed = true;
+            }
+        }
+        if (changed) localStorage.setItem('sourceAvailabilityV1', JSON.stringify(parsed));
+    } catch { /* ignore corrupt storage */ }
+}
+
+function clearCustomSourceCaches(sourceId) {
+    if (!sourceId) return;
+    for (const key of ['sourceHealthHistoryV1', 'sourcePlaybackQualityV1', 'sourceSpeedCache']) {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.prototype.hasOwnProperty.call(parsed, sourceId)) {
+                delete parsed[sourceId];
+                localStorage.setItem(key, JSON.stringify(parsed));
+            }
+        } catch { /* ignore corrupt storage */ }
+    }
+    const reportRaw = localStorage.getItem('sourceHealthReport');
+    if (reportRaw) {
+        try {
+            const report = JSON.parse(reportRaw);
+            if (report && typeof report === 'object') {
+                let changed = false;
+                if (Array.isArray(report.sources)) {
+                    const nextSources = report.sources.filter(item => !(item && typeof item === 'object' && item.id === sourceId));
+                    if (nextSources.length !== report.sources.length) {
+                        report.sources = nextSources;
+                        report.summary = summarizeHealthSources(nextSources);
+                        changed = true;
+                    }
+                }
+                for (const listKey of ['failedSourceIds', 'disabledSourceIds']) {
+                    if (Array.isArray(report[listKey])) {
+                        const nextList = report[listKey].filter(id => id !== sourceId);
+                        if (nextList.length !== report[listKey].length) {
+                            report[listKey] = nextList;
+                            changed = true;
+                        }
+                    }
+                }
+                if (changed) localStorage.setItem('sourceHealthReport', JSON.stringify(report));
+            }
+        } catch { /* ignore corrupt storage */ }
+    }
+    const autoRaw = localStorage.getItem('sourceAutopilotV1');
+    if (autoRaw) {
+        try {
+            const auto = JSON.parse(autoRaw);
+            if (auto && typeof auto === 'object') {
+                let changed = false;
+                for (const mapKey of ['kept', 'dismissed', 'disabled']) {
+                    if (auto[mapKey] && typeof auto[mapKey] === 'object' && Object.prototype.hasOwnProperty.call(auto[mapKey], sourceId)) {
+                        delete auto[mapKey][sourceId];
+                        changed = true;
+                    }
+                }
+                if (Array.isArray(auto.suggestions)) {
+                    const nextSug = auto.suggestions.filter(id => id !== sourceId);
+                    if (nextSug.length !== auto.suggestions.length) {
+                        auto.suggestions = nextSug;
+                        changed = true;
+                    }
+                }
+                if (changed) localStorage.setItem('sourceAutopilotV1', JSON.stringify(auto));
+            }
+        } catch { /* ignore corrupt storage */ }
+    }
+    const benchRaw = localStorage.getItem('sourceBenchmarkV1');
+    if (benchRaw) {
+        try {
+            const bench = JSON.parse(benchRaw);
+            if (bench && typeof bench === 'object' && bench.results && typeof bench.results === 'object'
+                && Object.prototype.hasOwnProperty.call(bench.results, sourceId)) {
+                delete bench.results[sourceId];
+                localStorage.setItem('sourceBenchmarkV1', JSON.stringify(bench));
+            }
+        } catch { /* ignore corrupt storage */ }
+    }
+    invalidateSourceAvailabilityCustomCache(sourceId);
+}
+
 function remapCustomSourceStorage(removedIndex) {
+    invalidateSourceAvailabilityCustomCache();
     for (const key of ['sourceHealthHistoryV1', 'sourcePlaybackQualityV1', 'sourceSpeedCache']) {
         const raw = localStorage.getItem(key);
         if (!raw) continue;
@@ -721,7 +839,12 @@ function remapCustomSourceStorage(removedIndex) {
                     const res = remapCustomSourceList(report[listKey], removedIndex);
                     if (res.changed) { report[listKey] = res.list; changed = true; }
                 }
-                if (changed) localStorage.setItem('sourceHealthReport', JSON.stringify(report));
+                if (changed) {
+                    if (Array.isArray(report.sources)) {
+                        report.summary = summarizeHealthSources(report.sources);
+                    }
+                    localStorage.setItem('sourceHealthReport', JSON.stringify(report));
+                }
             }
         } catch { /* ignore corrupt storage */ }
     }
@@ -1371,6 +1494,7 @@ function setCardBadge(badgesWrap, name, text, className) {
     if (badge.textContent !== text) badge.textContent = text;
 }
 
+const failedSearchCoverUrls = new WeakMap();
 const SEARCH_CARD_COVER_HTML = '<img data-search-img="true" class="h-full w-full object-cover transition-transform hover:scale-110" loading="lazy" referrerpolicy="no-referrer"><div class="absolute inset-0 bg-gradient-to-r from-black/30 to-transparent"></div>';
 
 function createSearchCoverContainer(coverUrl, name) {
@@ -1394,8 +1518,7 @@ function createSearchResultCard(groupKey) {
     card.className = 'card-hover bg-[#111] rounded-lg overflow-hidden cursor-pointer transition-all hover:scale-[1.02] h-full shadow-sm hover:shadow-md';
     card.dataset.groupKey = groupKey;
     card.setAttribute('data-group-key', groupKey);
-    card.setAttribute('role', 'button');
-    card.tabIndex = 0;
+    card.setAttribute('role', 'article');
 
     const layout = document.createElement('div');
     layout.className = 'flex h-full';
@@ -1409,6 +1532,16 @@ function createSearchResultCard(groupKey) {
 
     const title = document.createElement('h3');
     title.className = 'font-semibold mb-2 break-words line-clamp-2';
+
+    const playBtn = document.createElement('button');
+    playBtn.type = 'button';
+    playBtn.className = 'search-card-primary';
+    playBtn.setAttribute('data-search-action', 'play');
+    playBtn.addEventListener?.('click', event => {
+        event.stopPropagation?.();
+        quickPlaySearchResult(card.dataset?.groupKey || card.getAttribute?.('data-group-key'));
+    });
+    title.appendChild(playBtn);
 
     const badges = document.createElement('div');
     badges.className = 'flex flex-wrap gap-1 mb-2';
@@ -1459,12 +1592,6 @@ function createSearchResultCard(groupKey) {
     card.addEventListener?.('click', () => {
         quickPlaySearchResult(card.dataset?.groupKey || card.getAttribute?.('data-group-key'));
     });
-    card.addEventListener?.('keydown', event => {
-        if (event.target === card && (event.key === 'Enter' || event.key === ' ')) {
-            event.preventDefault?.();
-            quickPlaySearchResult(card.dataset?.groupKey || card.getAttribute?.('data-group-key'));
-        }
-    });
 
     return card;
 }
@@ -1475,9 +1602,14 @@ function updateSearchResultCard(card, group, rating, groupKey) {
     const resultTypeLabel = getResultTypeLabel(item);
     const resultTypeClass = getResultTypeLabelClass(item);
     const sourceText = group.length > 1 ? `${group.length} 个来源` : (item.source_name ? String(item.source_name) : '');
-    const sourceCode = item.source_code || '';
-    const apiBaseUrl = item.api_url || (sourceCode && API_SITES[sourceCode]?.api) || '';
-    const coverUrl = normalizeImageUrl(item.vod_pic, apiBaseUrl);
+    const coverCandidates = [];
+    for (const candidate of group) {
+        const candidateCode = candidate.source_code || '';
+        const candidateBase = candidate.api_url || (candidateCode && API_SITES[candidateCode]?.api) || '';
+        const normalized = normalizeImageUrl(candidate.vod_pic, candidateBase);
+        if (normalized && !coverCandidates.includes(normalized)) coverCandidates.push(normalized);
+    }
+    const coverUrl = coverCandidates[0] || '';
     const hasCover = Boolean(coverUrl);
 
     if (card.dataset) card.dataset.groupKey = groupKey;
@@ -1506,10 +1638,30 @@ function updateSearchResultCard(card, group, rating, groupKey) {
             const img = existingCover.querySelector?.('[data-search-img]') || existingCover.querySelector?.('img');
             if (img) {
                 const currentOrig = img.dataset?.originalSrc || img.getAttribute?.('data-original-src') || '';
-                if (!currentOrig) {
-                    img.src = coverUrl;
-                    if (img.dataset) img.dataset.originalSrc = coverUrl;
-                    img.setAttribute?.('data-original-src', coverUrl);
+                const isPlaceholder = img.dataset?.isPlaceholder === 'true'
+                    || img.getAttribute?.('data-is-placeholder') === 'true'
+                    || /^data:image\/svg\+xml/i.test(String(img.src || ''));
+                let failedSet = failedSearchCoverUrls.get(img);
+                if (isPlaceholder && currentOrig) {
+                    if (!failedSet) {
+                        failedSet = new Set();
+                        failedSearchCoverUrls.set(img, failedSet);
+                    }
+                    failedSet.add(currentOrig);
+                }
+                const replacementUrl = !currentOrig
+                    ? (coverCandidates.find(url => !failedSet?.has(url)) || '')
+                    : (isPlaceholder ? (coverCandidates.find(url => url !== currentOrig && !failedSet?.has(url)) || '') : '');
+                if (replacementUrl) {
+                    img.src = replacementUrl;
+                    if (img.dataset) {
+                        img.dataset.originalSrc = replacementUrl;
+                        delete img.dataset.proxyFallbackTried;
+                        delete img.dataset.isPlaceholder;
+                    }
+                    img.setAttribute?.('data-original-src', replacementUrl);
+                    img.removeAttribute?.('data-is-placeholder');
+                    img.classList?.remove?.('object-contain');
                 }
                 if (img.alt !== name) img.alt = name;
             }
@@ -1520,7 +1672,9 @@ function updateSearchResultCard(card, group, rating, groupKey) {
 
     const title = card.querySelector?.('h3');
     if (title) {
-        if (title.textContent !== name) title.textContent = name;
+        const playBtn = title.querySelector?.('[data-search-action="play"]') || title;
+        if (playBtn.textContent !== name) playBtn.textContent = name;
+        if (playBtn !== title) playBtn.setAttribute?.('aria-label', `播放 ${name}`);
         if (title.getAttribute?.('title') !== name) title.setAttribute?.('title', name);
         title.classList?.toggle?.('text-center', !hasCover);
     }
@@ -1559,6 +1713,11 @@ function updateSearchResultCard(card, group, rating, groupKey) {
     if (detailsBtn) {
         const detailsLabel = group.length > 1 ? '来源' : '详情';
         if (detailsBtn.textContent !== detailsLabel) detailsBtn.textContent = detailsLabel;
+        detailsBtn.setAttribute?.('aria-label', `查看 ${name} ${detailsLabel}`);
+    }
+    const watchLaterBtn = card.querySelector?.('[data-search-action="watch-later"]');
+    if (watchLaterBtn) {
+        watchLaterBtn.setAttribute?.('aria-label', `将 ${name} 加入稍后看`);
     }
 }
 
@@ -1654,9 +1813,10 @@ function toggleClearButton() {
 // 清空搜索框内容
 function clearSearchInput() {
     const searchInput = document.getElementById('searchInput');
-    searchInput.value = '';
+    if (searchInput) searchInput.value = '';
     const clearButton = document.getElementById('clearSearchInput');
-    clearButton.classList.add('hidden');
+    clearButton?.classList?.add('hidden');
+    searchInput?.focus?.();
 }
 
 // 劫持搜索框的value属性以检测外部修改
@@ -1689,6 +1849,9 @@ function normalizeMovieSourceTitle(title) {
 }
 
 function movieSourceName(sourceCode) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.getSourceName === 'function') {
+        return window.SourceUtils.getSourceName(sourceCode, String(sourceCode || '').startsWith('custom_') ? '自定义资源' : '');
+    }
     if (API_SITES[sourceCode]) return API_SITES[sourceCode].name;
     if (sourceCode.startsWith('custom_')) {
         return getCustomApiInfo(sourceCode.slice(7))?.name || '自定义资源';
@@ -1927,7 +2090,11 @@ function createMovieSourceSession(id, title, sourceCode) {
         item.source_code === sourceCode && String(item.vod_id) === String(id));
     const fromSearchResults = Boolean(original);
     const year = movieSourceYear(original);
-    const sourceIds = [...new Set([sourceCode, ...getSearchableApiIds(selectedAPIs)])];
+    const entryIsAdult = isAdultSourceId(sourceCode);
+    const sourceIds = [...new Set([
+        sourceCode,
+        ...getSearchableApiIds(selectedAPIs).filter(key => isAdultSourceId(key) === entryIsAdult)
+    ])];
     const entries = sourceIds.map(key => {
         const match = fromSearchResults && currentSearchResults.find(item =>
             item.source_code === key && isSameMovieSource(item, normalizedTitle, year));
@@ -1962,7 +2129,10 @@ function createMovieSourceSession(id, title, sourceCode) {
 async function checkMovieSource(session, entry) {
     try {
         if (!entry.vodId) {
-            const results = await searchByAPIAndKeyWord(entry.sourceCode, session.title, null, session.controller.signal);
+            const results = await searchByAPIAndKeyWord(entry.sourceCode, session.title, {
+                maxPages: 1,
+                signal: session.controller.signal
+            });
             const match = results.find(item => isSameMovieSource(item, session.titleKey, session.year));
             if (session.controller.signal.aborted) return;
             if (!match) {
@@ -1976,7 +2146,10 @@ async function checkMovieSource(session, entry) {
         refreshMovieSourcePanel(session);
         const detail = await loadMovieSourceDetail(session, entry);
         const episodes = Array.isArray(detail.episodes) ? detail.episodes : [];
-        const playableUrl = episodes.find(url => /^https?:\/\/.+\.(m3u8|mp4|webm|mov|m4v|ts)(\?.*)?$/i.test(url));
+        const isPlayable = typeof window !== 'undefined' && typeof window.SourceUtils?.isPlayableMediaUrl === 'function'
+            ? url => window.SourceUtils.isPlayableMediaUrl(url)
+            : url => /^https?:\/\/.+\.(m3u8|mp4|webm|mov|m4v|ts)(\?.*)?$/i.test(url);
+        const playableUrl = episodes.find(isPlayable);
         if (!playableUrl) throw new Error('无可播放地址');
         const result = await window.SourceSpeed.probeEpisodeUrl(playableUrl, {
             signal: session.controller.signal
@@ -2048,8 +2221,21 @@ async function showDetails(id, vod_name, sourceCode) {
     const modalTitle = document.getElementById('modalTitle');
     const modalContent = document.getElementById('modalContent');
     modalTitle.textContent = `${vod_name || '未知视频'} (${entry.name})`;
-    modalContent.innerHTML = `${renderMovieSourcePanel(session)}
+    const existingPanel = document.getElementById('movieSourcePanel');
+    if (!isNew && existingPanel) {
+        refreshMovieSourcePanel(session);
+        let detailBody = document.getElementById('movieDetailBody');
+        if (!detailBody) {
+            detailBody = document.createElement('div');
+            detailBody.id = 'movieDetailBody';
+            detailBody.className = 'text-center py-8 text-gray-400';
+            modalContent.appendChild(detailBody);
+        }
+        detailBody.innerHTML = '正在获取影片详情...';
+    } else {
+        modalContent.innerHTML = `${renderMovieSourcePanel(session)}
         <div id="movieDetailBody" class="text-center py-8 text-gray-400">正在获取影片详情...</div>`;
+    }
     modal.classList.remove('hidden');
     currentVideoTitle = vod_name || '未知视频';
     if (isNew) startMovieSourceChecks(session);

@@ -1282,6 +1282,62 @@ async function resolveAllowlistedFile(candidate, validateRealPath) {
   return { realFile, stat };
 }
 
+function parseSingleByteRange(rawRangeHeader, totalSize) {
+  if (typeof rawRangeHeader !== 'string') return null;
+  const trimmed = rawRangeHeader.trim();
+  if (!trimmed) return null;
+  const unitMatch = /^bytes\s*=\s*(.+)$/i.exec(trimmed);
+  if (!unitMatch) return null;
+  const spec = unitMatch[1].trim();
+  // 仅支持单段 bytes Range；多段（含逗号）按 RFC 9110 回退 200 整包返回
+  if (!spec || spec.includes(',')) return null;
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (!match || (!match[1] && !match[2])) return null;
+
+  const size = Math.max(0, Number(totalSize) || 0);
+  if (size === 0) {
+    return { unsatisfiable: true };
+  }
+
+  let start;
+  let end;
+  if (match[1] === '') {
+    const suffix = Number(match[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+      return { unsatisfiable: true };
+    }
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(match[1]);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= size) {
+      return { unsatisfiable: true };
+    }
+    if (match[2] === '') {
+      end = size - 1;
+    } else {
+      end = Number(match[2]);
+      if (!Number.isSafeInteger(end) || end < start) {
+        return { unsatisfiable: true };
+      }
+      end = Math.min(end, size - 1);
+    }
+  }
+  return { unsatisfiable: false, start, end };
+}
+
+function matchesStaticIfRange(rawIfRange, etag, mtimeMs) {
+  if (typeof rawIfRange !== 'string') return true;
+  const trimmed = rawIfRange.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('"') || /^W\//i.test(trimmed)) {
+    return trimmed === etag;
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return false;
+  return Math.floor(mtimeMs / 1000) * 1000 === parsedMs;
+}
+
 async function serveStaticFile(req, res, realFile, cacheControl, preloadedStat = null) {
   if (res.writableEnded || res.destroyed) return;
   let stat = preloadedStat;
@@ -1373,15 +1429,41 @@ async function serveStaticFile(req, res, realFile, cacheControl, preloadedStat =
     return;
   }
 
-  res.setHeader('Content-Length', String(stat.size));
-  res.statusCode = 200;
+  res.setHeader('Accept-Ranges', 'bytes');
+
+  const rawRangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+  const parsedRange = rawRangeHeader && matchesStaticIfRange(req.headers['if-range'], etag, stat.mtimeMs)
+    ? parseSingleByteRange(rawRangeHeader, stat.size)
+    : null;
+
+  if (parsedRange?.unsatisfiable) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Range', `bytes */${stat.size}`);
+    res.setHeader('Content-Length', '0');
+    res.statusCode = 416;
+    res.end();
+    return;
+  }
+
+  let streamOptions;
+  if (parsedRange) {
+    const { start, end } = parsedRange;
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+    res.setHeader('Content-Length', String(end - start + 1));
+    res.statusCode = 206;
+    streamOptions = { start, end };
+  } else {
+    res.setHeader('Content-Length', String(stat.size));
+    res.statusCode = 200;
+  }
 
   if (req.method === 'HEAD') {
     res.end();
     return;
   }
 
-  const stream = fs.createReadStream(realFile);
+  const stream = streamOptions ? fs.createReadStream(realFile, streamOptions) : fs.createReadStream(realFile);
   res.on('close', () => {
     if (!stream.destroyed) stream.destroy();
   });

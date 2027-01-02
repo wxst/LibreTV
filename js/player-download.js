@@ -4,7 +4,8 @@
 (() => {
     const CONCURRENCY = 4;
     const RETRIES = 3;
-    const AHEAD = 24; // segments downloaded ahead of the writer at most, to bound memory
+    const AHEAD = 24; // segments downloaded ahead of the writer at most
+    const MAX_BUFFERED_BYTES = 48 * 1024 * 1024; // byte cap for decrypted lookahead buffer (~48 MB)
     const SEGMENT_TIMEOUT_MS = 15000;
     const REMUX_PROBE_SEGMENTS = 3;
     const MUX_SCRIPT = 'libs/mux-mp4.min.js';
@@ -455,7 +456,7 @@
     }
 
     // One download of one episode. Calls onProgress({ done, total, bytes, speed, eta }) while running.
-    function createJob({ url, fileName, filterAds = true, format = 'mp4', onProgress = () => {} }) {
+    function createJob({ url, fileName, filterAds = true, format = 'mp4', maxBufferedBytes = MAX_BUFFERED_BYTES, onProgress = () => {} }) {
         const controller = new AbortController();
         const signal = controller.signal;
         const keys = new Map();
@@ -485,6 +486,13 @@
             let name = `${safeFileName(fileName)}${extension}`;
             if (!isPlaylist && typeof window.showSaveFilePicker !== 'function') {
                 // Direct anchor download avoids buffering a whole MP4 into RAM.
+                let crossOrigin = false;
+                try {
+                    const origin = getBaseOrigin();
+                    crossOrigin = Boolean(origin && new URL(url, origin).origin !== origin);
+                } catch {
+                    crossOrigin = false;
+                }
                 const link = document.createElement('a');
                 link.href = url;
                 link.download = name;
@@ -493,7 +501,7 @@
                 document.body.appendChild(link);
                 link.click();
                 link.remove();
-                return { name, bytes: 0, streamed: false, direct: true };
+                return { name, bytes: 0, streamed: false, direct: true, crossOrigin };
             }
             // The save dialog must open while the click still counts as a user action.
             writer = await openWriter(name, format === 'ts' ? 'video/mp2t' : 'video/mp4', extension);
@@ -623,6 +631,7 @@
             let writtenMapId = '';
 
             const ready = new Map();
+            let bufferedBytes = 0;
             let nextFetch = 0;
             let nextWrite = 0;
             let doneSeconds = 0;
@@ -636,6 +645,7 @@
                         if (signal.aborted) break;
                         const data = ready.get(nextWrite);
                         ready.delete(nextWrite);
+                        bufferedBytes = Math.max(0, bufferedBytes - (data?.byteLength || 0));
                         const segment = segments[nextWrite];
                         if (remuxer) {
                             const restartAt = nextWrite === 0 || segment.discontinuity ? startTimes[nextWrite] : null;
@@ -674,7 +684,7 @@
             const fetcher = async () => {
                 while (nextFetch < segments.length) {
                     if (signal.aborted) throw signal.reason || new DOMException('已取消', 'AbortError');
-                    if (nextFetch - nextWrite > AHEAD) {
+                    if (nextFetch > nextWrite && (nextFetch - nextWrite > AHEAD || bufferedBytes >= maxBufferedBytes)) {
                         await new Promise(resolve => {
                             if (signal.aborted) { resolve(); return; }
                             waiting.push(resolve);
@@ -685,6 +695,7 @@
                     const segment = segments[index];
                     const data = await decrypt(await fetchBytes(segment.url, signal, segment.byterange), segment);
                     bytes += data.byteLength;
+                    bufferedBytes += data.byteLength;
                     ready.set(index, data);
                     await writeReady();
                 }
@@ -713,6 +724,7 @@
     // ---- 下载面板（页面右下角）----
     let panel = null;
     let job = null;
+    let cancelling = false;
     let cancelConfirmTimer = null;
     let awaitingCancelConfirm = false;
     let lastProgressView = null;
@@ -744,7 +756,12 @@
     function confirmCancelDownload() {
         clearCancelConfirmTimer();
         awaitingCancelConfirm = false;
-        job?.cancel();
+        if (!job || cancelling) {
+            if (panel) panel.hidden = true;
+            return;
+        }
+        cancelling = true;
+        job.cancel();
         if (panel) panel.hidden = true;
     }
 
@@ -817,10 +834,15 @@
     const warnBeforeLeaving = event => { event.preventDefault(); event.returnValue = ''; };
 
     function start({ url, fileName, filterAds = true, format = 'mp4' }) {
+        if (cancelling) {
+            window.showToast?.('上一项下载正在取消收尾，请稍候', 'info');
+            return;
+        }
         if (job) { ensurePanel().hidden = false; return; }
         if (!url) { window.showToast?.('没有可下载的视频地址', 'error'); return; }
         clearCancelConfirmTimer();
         awaitingCancelConfirm = false;
+        cancelling = false;
         const needsMemoryBuffer = isM3u8(url) && typeof window.showSaveFilePicker !== 'function';
         const memoryHint = needsMemoryBuffer ? ' · 内存缓冲模式，大文件可能占用较多内存' : '';
         if (needsMemoryBuffer) {
@@ -835,6 +857,7 @@
         job = createJob({
             url, fileName, filterAds, format,
             onProgress: ({ done, total, bytes, speed, eta, fraction }) => {
+                if (cancelling) return;
                 const text = [`${Math.floor(fraction * 100)}%`, total ? `${done}/${total} 段` : '', formatBytes(bytes), `${formatBytes(speed)}/秒`, eta > 1 ? `剩余约 ${formatDuration(eta)}` : ''].filter(Boolean).join(' · ') + memoryHint;
                 lastProgressView = { fraction, text };
                 setPanel({ fraction, text, actions: runningActions() });
@@ -842,9 +865,15 @@
         });
         window.addEventListener('beforeunload', warnBeforeLeaving);
         job.promise.then(result => {
+            if (cancelling) {
+                if (panel) panel.hidden = true;
+                return;
+            }
             const sizeText = result.bytes ? `（${formatBytes(result.bytes)}）` : '';
             const statusText = result.direct
-                ? '已交给浏览器直接下载，请在下载列表中查看'
+                ? (result.crossOrigin
+                    ? '已在新窗口打开，可右键或使用播放器菜单另存为'
+                    : '已交给浏览器直接下载，请在下载列表中查看')
                 : result.streamed
                     ? '已保存到你选择的位置'
                     : '已交给浏览器保存，请在下载列表中查看';
@@ -854,7 +883,7 @@
                 actions: [['关闭', () => { panel.hidden = true; }, true]]
             });
         }).catch(error => {
-            if (error?.name === 'AbortError') {
+            if (error?.name === 'AbortError' || cancelling) {
                 // Closing the save dialog also lands here: nothing to report.
                 if (panel) panel.hidden = true;
                 return;
@@ -866,6 +895,7 @@
         }).finally(() => {
             clearCancelConfirmTimer();
             awaitingCancelConfirm = false;
+            cancelling = false;
             lastProgressView = null;
             job = null;
             window.removeEventListener('beforeunload', warnBeforeLeaving);
@@ -874,7 +904,7 @@
 
     window.PlayerDownload = {
         start,
-        get running() { return Boolean(job); },
-        logic: { resolveUrl, loadScript, parsePlaylist, parseByteRange, pickVariant, ivFor, safeFileName, parseAttributes, formatBytes, formatDuration, createJob, createRemuxer }
+        get running() { return Boolean(job && !cancelling); },
+        logic: { resolveUrl, loadScript, parsePlaylist, parseByteRange, pickVariant, ivFor, safeFileName, parseAttributes, formatBytes, formatDuration, createJob, createRemuxer, MAX_BUFFERED_BYTES }
     };
 })();

@@ -8,6 +8,10 @@ target="${1:-}"
 if [ -z "$target" ]; then sed -n '2,4s/^# \{0,1\}//p' "$0"; exit 1; fi
 cd "$(dirname "$0")/.."
 
+if ! git diff --quiet || ! git diff --cached --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+  echo "警告：当前工作区存在未提交改动；git archive HEAD 仅打包已提交的 HEAD 内容。" >&2
+fi
+
 stage="$(ssh "$target" 'mktemp -d /tmp/libretv-api.XXXXXX')"
 if [[ ! "$stage" =~ ^/tmp/libretv-api\.[A-Za-z0-9_-]+$ ]]; then
   echo "服务器返回了意外的临时目录：$stage" >&2

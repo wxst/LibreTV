@@ -1,13 +1,15 @@
 (() => {
     // Shared visibility helper exported for other frontend modules without polluting global lexical scope.
-    const isElementVisible = el => {
-        if (!el || el.hidden) return false;
-        const inlineDisplay = el.style?.display;
-        if (inlineDisplay === 'none') return false;
-        if (inlineDisplay) return true;
-        return !el.classList?.contains?.('hidden');
-    };
-    if (typeof window !== 'undefined') {
+    const isElementVisible = typeof window !== 'undefined' && typeof window.isElementVisible === 'function'
+        ? window.isElementVisible
+        : el => {
+            if (!el || el.hidden) return false;
+            const inlineDisplay = el.style?.display;
+            if (inlineDisplay === 'none') return false;
+            if (inlineDisplay) return true;
+            return !el.classList?.contains?.('hidden');
+        };
+    if (typeof window !== 'undefined' && typeof window.isElementVisible !== 'function') {
         window.isElementVisible = isElementVisible;
     }
 
@@ -19,10 +21,15 @@
         if (closeBtn) closeBtn.click();
         else modal.remove();
     };
-    const isAuthBlocked = () => Boolean(
-        window.isPasswordRequired?.()
-        || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
-    );
+    const isAuthBlocked = () => {
+        if (typeof window.isAuthReadyForApp === 'function') {
+            return !window.isAuthReadyForApp();
+        }
+        return Boolean(
+            window.isPasswordRequired?.()
+            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
+        );
+    };
 
     const MODAL_CONFIGS = {
         modal: {

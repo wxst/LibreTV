@@ -73,6 +73,24 @@ button, .card-hover {
     hyphens: auto; /* 允许断词 */
 }
 
+.search-card-primary {
+    display: inline;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: inherit;
+    cursor: pointer;
+}
+
+.search-card-primary:focus-visible {
+    outline: 2px solid rgba(139, 92, 246, 0.8);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
 .card-hover::before {
     content: "";
     position: absolute;
@@ -151,16 +169,6 @@ body {
 }
 
 @media screen and (min-height: 800px) {
-    body {
-        display: flex;
-        flex-direction: column;
-        min-height: 100vh;
-    }
-    
-    .container {
-        flex: 1;
-    }
-    
     .footer {
         margin-top: auto;
     }
@@ -381,12 +389,6 @@ body {
 @media (max-width: 640px) {
     .touch-visible-action {
         opacity: 0.72;
-    }
-
-    .touch-visible-action:hover,
-    .touch-visible-action:focus,
-    .touch-visible-action:focus-visible {
-        opacity: 1;
     }
 }
 

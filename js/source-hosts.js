@@ -20,9 +20,6 @@
     const MULTI_PART_SUFFIXES = new Set(['com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'com.hk', 'com.tw', 'co.uk', 'co.jp', 'com.au']);
     const memory = new Set();
     let storeMemory = null;
-    let flushTimer = null;
-    let idleHandle = null;
-    let dirty = false;
 
     function registrableDomain(hostname) {
         const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
@@ -43,17 +40,8 @@
         return storeMemory;
     }
 
-    function flush() {
-        if (flushTimer !== null && typeof clearTimeout === 'function') {
-            clearTimeout(flushTimer);
-            flushTimer = null;
-        }
-        if (idleHandle !== null && typeof cancelIdleCallback === 'function') {
-            cancelIdleCallback(idleHandle);
-            idleHandle = null;
-        }
-        if (!dirty || !storeMemory) return;
-        dirty = false;
+    const persistHosts = () => {
+        if (!storeMemory) return;
         try {
             const now = Date.now();
             const entries = Object.entries(storeMemory).filter(([, at]) => now - at < MAX_AGE_MS)
@@ -61,32 +49,30 @@
             storeMemory = Object.fromEntries(entries);
             localStorage.setItem(STORAGE_KEY, JSON.stringify(storeMemory));
         } catch { /* storage full or blocked */ }
-    }
+    };
 
-    function scheduleFlush() {
-        dirty = true;
-        if (flushTimer !== null || idleHandle !== null) return;
-        if (typeof requestIdleCallback === 'function') {
-            idleHandle = requestIdleCallback(() => {
-                idleHandle = null;
-                flush();
-            }, { timeout: 1000 });
-        } else if (typeof setTimeout === 'function') {
-            flushTimer = setTimeout(() => {
-                flushTimer = null;
-                flush();
-            }, 300);
-        }
-    }
+    const flusher = typeof window !== 'undefined' && typeof window.SourceUtils?.createStorageFlusher === 'function'
+        ? window.SourceUtils.createStorageFlusher(persistHosts)
+        : (() => {
+            let dirty = false;
+            const flush = () => {
+                if (!dirty || !storeMemory) return;
+                dirty = false;
+                persistHosts();
+            };
+            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+                window.addEventListener('pagehide', flush);
+            }
+            if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'hidden') flush();
+                });
+            }
+            return { schedule() { dirty = true; }, flush };
+        })();
 
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-        window.addEventListener('pagehide', flush);
-    }
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden') flush();
-        });
-    }
+    const flush = () => flusher.flush();
+    const scheduleFlush = () => flusher.schedule();
 
     function remember(kind, domains) {
         const fresh = domains.filter(domain => domain && !memory.has(`${kind}:${domain}`));

@@ -52,9 +52,12 @@ jobs:
       - name: Check JavaScript and shell syntax
         run: |
           set -euo pipefail
-          for file in js/*.js server-api/*.mjs scripts/*.mjs server.mjs service-worker.js; do
+          for file in server-api/*.mjs scripts/*.mjs server.mjs service-worker.js; do
             node --check "$file"
           done
+          while IFS= read -r file; do
+            node --check "$file"
+          done < <(find js -type f -name '*.js' | sort)
           while IFS= read -r file; do
             node --check "$file"
           done < <(find functions -type f -name '*.js' | sort)

@@ -67,6 +67,17 @@ const isPlainObject = value => Boolean(value) && typeof value === 'object' && !A
 const isFiniteNumber = value => typeof value === 'number' && Number.isFinite(value);
 const isDateString = value => isText(value) && value.trim().length > 0 && !Number.isNaN(Date.parse(value));
 const isNonEmptyString = value => isText(value) && value.trim().length > 0 && value.length <= 128;
+const isHttpUrlWithHost = value => {
+    if (!isText(value)) return false;
+    const trimmed = value.trim();
+    if (!/^https?:\/\/.+/i.test(trimmed)) return false;
+    try {
+        const parsed = new URL(trimmed);
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    } catch {
+        return false;
+    }
+};
 const DANMAKU_MODE_VALUES = new Set(['off', 'light', 'normal', 'dense', 'full']);
 const VIDEO_ENHANCE_MODE_VALUES = new Set(['off', 'standard', 'sharp', 'restore']);
 
@@ -92,8 +103,8 @@ const CONFIG_RAW_SHAPES = {
 const CONFIG_SHAPES = {
     selectedAPIs: value => Array.isArray(value) && value.every(isText),
     customAPIs: value => Array.isArray(value) && value.every(api => isPlainObject(api) &&
-        isText(api.url) && /^https?:\/\//i.test(api.url) && (api.name === undefined || isText(api.name)) &&
-        (api.detail === undefined || api.detail === '' || (isText(api.detail) && /^https?:\/\//i.test(api.detail))) &&
+        isHttpUrlWithHost(api.url) && (api.name === undefined || isText(api.name)) &&
+        (api.detail === undefined || api.detail === '' || isHttpUrlWithHost(api.detail)) &&
         (api.isAdult === undefined || isBoolean(api.isAdult))),
     yellowFilterEnabled: isBoolean,
     adFilteringEnabled: isBoolean,
@@ -114,7 +125,7 @@ const CONFIG_SHAPES = {
         (value.tv === undefined || isPlainObject(value.tv)),
     libretvSkipMarks: value => isPlainObject(value) && Object.values(value).every(isSkipMarkEntry),
     sourceHealthReport: value => isPlainObject(value) &&
-        Array.isArray(value.sources) &&
+        Array.isArray(value.sources) && value.sources.every(isPlainObject) &&
         (value.checkedAt === undefined || isDateString(value.checkedAt)) &&
         (value.summary === undefined || isPlainObject(value.summary)) &&
         (value.failedSourceIds === undefined || (Array.isArray(value.failedSourceIds) && value.failedSourceIds.every(isText))) &&

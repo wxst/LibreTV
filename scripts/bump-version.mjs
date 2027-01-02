@@ -78,6 +78,8 @@ function printUsage(stream = process.stdout) {
       '  --root <dir>          Repository root directory (defaults to repo root)',
       '  -h, --help            Show this help message',
       '',
+      'Note: After changing Android APKs, also run "npm run android-update:check".',
+      '',
     ].join('\n')
   );
 }

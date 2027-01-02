@@ -285,14 +285,20 @@ async function removeSettingsPassword(currentPassword) {
     return { ok: true };
 }
 
+function forceHidePanel(panel) {
+    if (!panel) return;
+    panel.classList?.remove('show');
+    panel.setAttribute?.('aria-hidden', 'true');
+    panel.inert = true;
+    panel.setAttribute?.('inert', '');
+}
+
 function lockSettingsPassword() {
     settingsPasswordUnlocked = false;
     if (typeof window.closeSettingsPanel === 'function') {
         window.closeSettingsPanel();
     } else {
-        const panel = document.getElementById('settingsPanel');
-        panel?.classList?.remove('show');
-        panel?.setAttribute?.('aria-hidden', 'true');
+        forceHidePanel(document.getElementById('settingsPanel'));
         closeSettingsPasswordForm();
     }
     renderSettingsPasswordCard();
@@ -311,8 +317,7 @@ function syncSettingsPasswordFromStorage(event) {
             if (typeof window.closeSettingsPanel === 'function') {
                 window.closeSettingsPanel();
             } else {
-                panel.classList.remove('show');
-                panel.setAttribute?.('aria-hidden', 'true');
+                forceHidePanel(panel);
             }
         }
     } else if (passwordModalMode === 'settings') {
@@ -580,13 +585,15 @@ function isPasswordVerified() {
 
 function clearSensitiveViews(options) {
     const { keepPasswordModal = false } = options || {};
-    const hideDrawer = panel => {
-        if (!panel) return;
-        panel.classList?.remove('show');
-        panel.setAttribute?.('aria-hidden', 'true');
-        panel.inert = true;
-        panel.setAttribute?.('inert', '');
-    };
+    const hideDrawer = typeof forceHidePanel === 'function'
+        ? forceHidePanel
+        : panel => {
+            if (!panel) return;
+            panel.classList?.remove('show');
+            panel.setAttribute?.('aria-hidden', 'true');
+            panel.inert = true;
+            panel.setAttribute?.('inert', '');
+        };
     window.cancelActiveSearch?.();
     window.cancelPlayFromHistory?.();
     window.cancelMovieSourceSpeedChecks?.();

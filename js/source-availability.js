@@ -16,9 +16,6 @@
     const queue = [];
     let running = 0;
     let cacheMemory = null;
-    let flushTimer = null;
-    let idleHandle = null;
-    let dirty = false;
     const makeController = () => (typeof AbortController === 'function' ? new AbortController() : null);
     let queueController = makeController();
 
@@ -51,46 +48,34 @@
         return cacheMemory;
     }
 
-    function flush() {
-        if (flushTimer !== null && typeof clearTimeout === 'function') {
-            clearTimeout(flushTimer);
-            flushTimer = null;
-        }
-        if (idleHandle !== null && typeof cancelIdleCallback === 'function') {
-            cancelIdleCallback(idleHandle);
-            idleHandle = null;
-        }
-        if (!dirty || !cacheMemory) return;
-        dirty = false;
+    const flusher = window.SourceUtils.createStorageFlusher(() => {
+        if (!cacheMemory) return;
         window.SourceUtils.writeJson(CACHE_KEY, cacheMemory);
-    }
+    }, { onPageHide: () => clearQueue() });
 
-    function scheduleFlush() {
-        dirty = true;
-        if (flushTimer !== null || idleHandle !== null) return;
-        if (typeof requestIdleCallback === 'function') {
-            idleHandle = requestIdleCallback(() => {
-                idleHandle = null;
-                flush();
-            }, { timeout: 1000 });
-        } else if (typeof setTimeout === 'function') {
-            flushTimer = setTimeout(() => {
-                flushTimer = null;
-                flush();
-            }, 300);
+    const flush = () => flusher.flush();
+    const scheduleFlush = () => flusher.schedule();
+
+    function invalidateCustomSources(targetId = '') {
+        clearQueue();
+        const cache = readCache();
+        const matcher = targetId
+            ? sig => sig.split(',').includes(targetId)
+            : sig => /(?:^|,)custom_\d+(?:,|$)/.test(sig);
+        let changed = false;
+        for (const key of Object.keys(cache)) {
+            const sep = key.lastIndexOf('|');
+            const signature = sep >= 0 ? key.slice(sep + 1) : '';
+            if (matcher(signature)) {
+                delete cache[key];
+                changed = true;
+            }
         }
-    }
-
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-        window.addEventListener('pagehide', () => {
-            clearQueue();
+        if (changed) {
+            flusher.markDirty();
             flush();
-        });
-    }
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden') flush();
-        });
+        }
+        return changed;
     }
 
     function cached(key, now = Date.now()) {
@@ -340,5 +325,5 @@
         return readCache()[cacheKey(request)]?.cover || '';
     }
 
-    window.SourceAvailability = { check, coverOf, isPlayableMatch, cacheKey, flush, clearQueue };
+    window.SourceAvailability = { check, coverOf, isPlayableMatch, cacheKey, flush, clearQueue, invalidateCustomSources };
 })();

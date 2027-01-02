@@ -196,6 +196,37 @@
         };
     }
 
+    function focusElement(element) {
+        if (!element || typeof element.focus !== 'function') return;
+        try { element.focus({ preventScroll: true }); } catch {
+            try { element.focus(); } catch { /* ignore focus errors */ }
+        }
+    }
+
+    function isFocusTargetVisible(element) {
+        if (!element || element.isConnected === false) return false;
+        if (typeof window !== 'undefined' && typeof window.isElementVisible === 'function') {
+            let node = element;
+            while (node && node.nodeType !== 9) {
+                if (!window.isElementVisible(node)) return false;
+                node = node.parentElement;
+            }
+            return true;
+        }
+        if (element.hidden || element.closest?.('[hidden]')) return false;
+        if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+            try {
+                let node = element;
+                while (node && node.nodeType !== 9) {
+                    const style = window.getComputedStyle(node);
+                    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+                    node = node.parentElement;
+                }
+            } catch { /* ignore in minimal hosts */ }
+        }
+        return true;
+    }
+
     // Episode list overlay that lives inside the player so it also works in fullscreen.
     function createEpisodeDrawer({ host, getEpisodes, getNames, getIndex, isReversed, onSelect }) {
         const drawer = document.createElement('div');
@@ -205,6 +236,7 @@
         drawer.setAttribute('role', 'dialog');
         drawer.setAttribute('aria-label', '选集');
         host.appendChild(drawer);
+        let previousFocus = null;
 
         function render() {
             const episodes = getEpisodes() || [];
@@ -217,15 +249,30 @@
         }
 
         function open() {
+            const wasHidden = drawer.hidden;
+            if (wasHidden && typeof document !== 'undefined') {
+                const active = document.activeElement;
+                previousFocus = active && !drawer.contains?.(active) && typeof active.focus === 'function' ? active : null;
+            }
             render();
             drawer.hidden = false;
             host.classList.add('player-episode-drawer-open');
-            drawer.querySelector('.is-current')?.scrollIntoView({ block: 'center' });
+            const currentItem = drawer.querySelector('.is-current');
+            currentItem?.scrollIntoView?.({ block: 'center' });
+            if (wasHidden) {
+                focusElement(currentItem || drawer.querySelector('.player-episode-drawer-close'));
+            }
         }
 
-        function close() {
+        function close({ restoreFocus = true } = {}) {
+            const wasOpen = !drawer.hidden;
             drawer.hidden = true;
             host.classList.remove('player-episode-drawer-open');
+            const target = previousFocus;
+            previousFocus = null;
+            if (restoreFocus && wasOpen && isFocusTargetVisible(target)) {
+                focusElement(target);
+            }
         }
 
         const onClick = event => {
@@ -236,10 +283,23 @@
             }
             const item = event.target.closest('[data-episode-index]');
             if (!item) return;
-            close();
+            close({ restoreFocus: false });
             onSelect(Number(item.dataset.episodeIndex));
         };
+        const onKeyDown = event => {
+            if (drawer.hidden) return;
+            if (event.key === 'Escape') {
+                event.preventDefault?.();
+                event.stopPropagation();
+                close();
+                return;
+            }
+            if (!event.ctrlKey && !event.metaKey) {
+                event.stopPropagation();
+            }
+        };
         drawer.addEventListener('click', onClick);
+        drawer.addEventListener('keydown', onKeyDown);
 
         return {
             element: drawer,
@@ -249,7 +309,9 @@
             refresh() { if (!drawer.hidden) render(); },
             get isOpen() { return !drawer.hidden; },
             destroy() {
+                close({ restoreFocus: false });
                 drawer.removeEventListener('click', onClick);
+                drawer.removeEventListener('keydown', onKeyDown);
                 host.classList.remove('player-episode-drawer-open');
                 drawer.remove();
             }
@@ -556,16 +618,53 @@
                 <button type="button" aria-label="关闭快捷键帮助">✕</button></div>
             <dl>${SHORTCUT_HELP.map(([keys, label]) => `<dt>${escapeHtml(keys)}</dt><dd>${escapeHtml(label)}</dd>`).join('')}</dl>`;
         host.appendChild(panel);
+        let previousFocus = null;
+        const open = () => {
+            if (panel.hidden && typeof document !== 'undefined') {
+                const active = document.activeElement;
+                previousFocus = active && !panel.contains?.(active) && typeof active.focus === 'function' ? active : null;
+            }
+            panel.hidden = false;
+            focusElement(panel.querySelector?.('button'));
+        };
+        const close = ({ restoreFocus = true } = {}) => {
+            const wasOpen = !panel.hidden;
+            panel.hidden = true;
+            const target = previousFocus;
+            previousFocus = null;
+            if (restoreFocus && wasOpen && isFocusTargetVisible(target)) {
+                focusElement(target);
+            }
+        };
         const onClick = event => {
             event.stopPropagation();
-            if (event.target.closest('button')) panel.hidden = true;
+            if (event.target.closest('button')) close();
+        };
+        const onKeyDown = event => {
+            if (panel.hidden) return;
+            if (event.key === 'Escape' || event.key === '?') {
+                event.preventDefault?.();
+                event.stopPropagation();
+                close();
+                return;
+            }
+            if (!event.ctrlKey && !event.metaKey) {
+                event.stopPropagation();
+            }
         };
         panel.addEventListener('click', onClick);
+        panel.addEventListener('keydown', onKeyDown);
         return {
-            toggle() { panel.hidden = !panel.hidden; },
-            close() { panel.hidden = true; },
+            open,
+            toggle() { if (panel.hidden) open(); else close(); },
+            close,
             get isOpen() { return !panel.hidden; },
-            destroy() { panel.removeEventListener('click', onClick); panel.remove(); }
+            destroy() {
+                close({ restoreFocus: false });
+                panel.removeEventListener('click', onClick);
+                panel.removeEventListener('keydown', onKeyDown);
+                panel.remove();
+            }
         };
     }
 
@@ -600,7 +699,7 @@
         let network = 0;
         let media = 0;
         let lastMediaAt = -Infinity;
-        return {
+        const recovery = {
             next(type, now = Date.now()) {
                 if (type === 'networkError') {
                     if (network >= maxNetworkRetries) return { action: 'giveUp' };
@@ -618,14 +717,17 @@
             // A segment loaded: the network is fine again; media errors are forgiven once playback settles.
             progress(now = Date.now()) {
                 network = 0;
+                if (recovery._notFoundRetries) recovery._notFoundRetries = 0;
                 if (now - lastMediaAt > settleMs) media = 0;
             },
             reset() {
                 network = 0;
                 media = 0;
                 lastMediaAt = -Infinity;
+                if (recovery._notFoundRetries) recovery._notFoundRetries = 0;
             }
         };
+        return recovery;
     }
 
     // Non-blocking notice shown when playback breaks off mid-episode.

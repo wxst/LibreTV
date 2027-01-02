@@ -236,6 +236,11 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
         else art.fullscreen = false;
     });
     episodesButton.addEventListener('click', () => {
+        if (moreTimer) {
+            clearTimeout(moreTimer);
+            moreTimer = null;
+        }
+        if (art?.setting) art.setting.show = false;
         options.onEpisodes?.();
         showChrome();
     });

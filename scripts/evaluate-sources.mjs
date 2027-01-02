@@ -13,7 +13,15 @@ import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
 const args = process.argv.slice(2);
-const option = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : ''; };
+const option = name => {
+    const i = args.indexOf(name);
+    if (i < 0) return '';
+    const value = args[i + 1];
+    if (!value || value.startsWith('-')) {
+        throw new Error(`Missing value for ${name}`);
+    }
+    return value;
+};
 
 // Popular titles across kinds; a good source finds most of them.
 const QUERIES = [['庆余年第二季', 2024], ['流浪地球2', 2023], ['繁花', 2023], ['哪吒之魔童闹海', 2025], ['凡人修仙传', 2020], ['奔跑吧', 0]];

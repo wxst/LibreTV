@@ -212,19 +212,43 @@ async function fetchPosterUncached({ id, douban_id: doubanId, width }, { fetchTe
 
     const urls = Array.isArray(meta.urls) ? meta.urls.slice(0, 2) : [];
     const canFallbackToDouban = Boolean(meta.title && typeof fetchText === 'function');
-    for (let index = 0; index < urls.length; index++) {
-      const candidateUrl = urls[index];
-      if (activeSignal?.aborted) return null;
-      const hasMoreAttempts = index < urls.length - 1 || canFallbackToDouban;
-      const timeout = remaining(hasMoreAttempts ? SOURCE_POSTER_TIMEOUT_WITH_FALLBACK_MS : SOURCE_POSTER_TIMEOUT_SOLO_MS);
-      if (timeout <= 0) break;
-      const img = await fetchValidatedImage(candidateUrl, {
-        fetchBinary,
-        signal: activeSignal,
-        timeout,
-        isDouban: isDoubanHost(candidateUrl)
-      });
-      if (img) return { ...img, source: 'source' };
+    if (urls.length > 0 && !activeSignal?.aborted) {
+      const raceTimeout = remaining(
+        canFallbackToDouban ? SOURCE_POSTER_TIMEOUT_WITH_FALLBACK_MS : SOURCE_POSTER_TIMEOUT_SOLO_MS
+      );
+      if (raceTimeout > 0) {
+        if (urls.length === 1) {
+          const img = await fetchValidatedImage(urls[0], {
+            fetchBinary,
+            signal: activeSignal,
+            timeout: raceTimeout,
+            isDouban: isDoubanHost(urls[0])
+          });
+          if (img) return { ...img, source: 'source' };
+        } else {
+          // 2 个源站候选图床并发 Promise.any 竞速（最多 2.2s），胜出即中止另一路，为豆瓣兜底保留 ~3.8s 预算
+          const raceController = new AbortController();
+          const { signal: raceSignal, cleanup: cleanupRace } = combineSignal(activeSignal, raceController.signal);
+          try {
+            const img = await Promise.any(urls.map(async candidateUrl => {
+              const fetched = await fetchValidatedImage(candidateUrl, {
+                fetchBinary,
+                signal: raceSignal,
+                timeout: raceTimeout,
+                isDouban: isDoubanHost(candidateUrl)
+              });
+              if (!fetched) throw new Error('poster candidate unavailable');
+              return fetched;
+            }));
+            return { ...img, source: 'source' };
+          } catch {
+            // 源站候选均失败，继续走豆瓣严格匹配兜底
+          } finally {
+            raceController.abort();
+            cleanupRace();
+          }
+        }
+      }
     }
 
     // 资源站图取不到时按片名 + 年份严格匹配豆瓣海报兜底，宁缺毋滥

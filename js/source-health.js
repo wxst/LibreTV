@@ -44,14 +44,20 @@
     const applySelection = ids => utils().setSelectedSourceIds(ids);
     const isPlayableMediaUrl = url => utils().isPlayableMediaUrl(url);
 
-    function sourceName(id) {
+    function sourceName(id, customFallback = '') {
+        if (typeof utils()?.getSourceName === 'function') {
+            return utils().getSourceName(id, String(id || '').startsWith('custom_') ? customFallback : '');
+        }
         if (id.startsWith('custom_')) {
-            return window.getCustomApiInfo?.(id.slice(7))?.name || id;
+            return window.getCustomApiInfo?.(id.slice(7))?.name || customFallback || id;
         }
         return sites()[id]?.name || id;
     }
 
     function isAuthBlocked() {
+        if (typeof window.isAuthReadyForApp === 'function') {
+            return !window.isAuthReadyForApp();
+        }
         return Boolean(
             window.isPasswordRequired?.()
             || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
@@ -740,9 +746,7 @@
             }
             target.appendChild(row);
         };
-        const autopilotName = id => id.startsWith('custom_')
-            ? (window.getCustomApiInfo?.(id.slice(7))?.name || '自定义资源')
-            : (sites()[id]?.name || id);
+        const autopilotName = id => sourceName(id, '自定义资源');
         for (const [id, info] of Object.entries(state.disabled || {})) {
             if (now - info.at > NOTICE_MS || (!sites()[id] && !id.startsWith('custom_'))) continue;
             if (currentSelected().includes(id)) continue;
