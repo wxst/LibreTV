@@ -11,6 +11,8 @@ import org.junit.rules.TemporaryFolder;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -626,5 +628,48 @@ public class MainActivityBridgeTest {
         assertTrue(MainActivity.formatSslErrorDescription(SslError.SSL_UNTRUSTED).contains("自签名"));
         assertTrue(MainActivity.formatSslErrorDescription(SslError.SSL_EXPIRED).contains("已过期"));
         assertTrue(MainActivity.formatSslErrorDescription(SslError.SSL_IDMISMATCH).contains("不匹配"));
+    }
+
+    @Test
+    public void managedDialog_notifiesDismissSynchronouslyOnceEvenWhenDismissThrows() {
+        AtomicReference<MainActivity.ManagedDialog> slot = new AtomicReference<>();
+        AtomicInteger cancelCount = new AtomicInteger();
+
+        // 1. 程序主动 dismiss 时即使 dismisser 抛出 IllegalArgumentException（或窗口已分离），
+        // 也必须同步触发 onDismiss 一次，确保 JsResult.cancel() 绝不遗漏或延迟
+        AtomicInteger dismisserCalls = new AtomicInteger();
+        MainActivity.ManagedDialog throwingEntry = new MainActivity.ManagedDialog(null, cancelCount::incrementAndGet);
+        slot.set(throwingEntry);
+        MainActivity.dismissManagedSlot(slot, d -> {
+            dismisserCalls.incrementAndGet();
+            throw new IllegalArgumentException("View not attached to window manager");
+        });
+        assertNull(slot.get());
+        assertEquals(1, dismisserCalls.get());
+        assertEquals(1, cancelCount.get());
+        assertTrue(throwingEntry.isDismissNotified());
+
+        // 随后异步到达的 OnDismissListener 再次调用 notifyDismissedOnce 必须是严格空操作
+        throwingEntry.notifyDismissedOnce();
+        assertEquals(1, cancelCount.get());
+
+        // 2. 空槽位 dismiss 安全无副作用
+        MainActivity.dismissManagedSlot(slot, d -> {
+            throw new AssertionError("should not invoke dismisser for empty slot");
+        });
+        assertEquals(1, cancelCount.get());
+
+        // 3. 仅由 OnDismissListener 触发的普通关闭也严格只回调一次
+        AtomicInteger secondCancelCount = new AtomicInteger();
+        MainActivity.ManagedDialog normalEntry = new MainActivity.ManagedDialog(null, secondCancelCount::incrementAndGet);
+        slot.set(normalEntry);
+        assertFalse(normalEntry.isDismissNotified());
+        normalEntry.notifyDismissedOnce();
+        assertEquals(1, secondCancelCount.get());
+        assertTrue(normalEntry.isDismissNotified());
+        // 紧接着再调用 dismissManagedSlot 不得重复触发 onDismiss
+        MainActivity.dismissManagedSlot(slot, d -> {});
+        assertNull(slot.get());
+        assertEquals(1, secondCancelCount.get());
     }
 }

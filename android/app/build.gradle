@@ -32,9 +32,15 @@ def signingValue = { String key, String env -> signingProps.getProperty(key) ?: 
 def keystoreBase64 = System.getenv('LIBRETV_KEYSTORE_BASE64')
 def decodedKeystore = null
 if (!signingValue('storeFile', 'LIBRETV_KEYSTORE') && keystoreBase64) {
+    def keystoreBytes = keystoreBase64.replaceAll('\\s', '').decodeBase64()
     def tempKeystoreRegularFile = rootProject.layout.buildDirectory.file('signing/libretv-release.jks').get()
+    def cleanupService = gradle.sharedServices.registerIfAbsent('libretvTempKeystoreCleanup', TempKeystoreCleanupService) {
+        parameters.keystoreFile.set(tempKeystoreRegularFile)
+    }
+    cleanupService.get()
     decodedKeystore = tempKeystoreRegularFile.asFile
     decodedKeystore.parentFile.mkdirs()
+    decodedKeystore.deleteOnExit()
     def keystorePath = decodedKeystore.toPath()
     def ownerOnly = PosixFilePermissions.fromString('rw-------')
     Files.deleteIfExists(keystorePath)
@@ -43,16 +49,16 @@ if (!signingValue('storeFile', 'LIBRETV_KEYSTORE') && keystoreBase64) {
     } catch (UnsupportedOperationException ignored) {
         Files.createFile(keystorePath)
     }
-    Files.write(keystorePath, keystoreBase64.replaceAll('\\s', '').decodeBase64())
     try {
-        Files.setPosixFilePermissions(keystorePath, ownerOnly)
-    } catch (UnsupportedOperationException ignored) {
+        Files.write(keystorePath, keystoreBytes)
+        try {
+            Files.setPosixFilePermissions(keystorePath, ownerOnly)
+        } catch (UnsupportedOperationException ignored) {
+        }
+    } catch (Throwable t) {
+        Files.deleteIfExists(keystorePath)
+        throw t
     }
-    decodedKeystore.deleteOnExit()
-    def cleanupService = gradle.sharedServices.registerIfAbsent('libretvTempKeystoreCleanup', TempKeystoreCleanupService) {
-        parameters.keystoreFile.set(tempKeystoreRegularFile)
-    }
-    cleanupService.get()
 }
 
 android {

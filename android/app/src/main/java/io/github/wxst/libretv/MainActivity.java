@@ -136,9 +136,9 @@ public class MainActivity extends Activity {
 
     private FrameLayout root;
     private WebView webView;
-    private final AtomicReference<AlertDialog> errorDialogRef = new AtomicReference<>();
-    private final AtomicReference<AlertDialog> installPermissionDialogRef = new AtomicReference<>();
-    private final AtomicReference<AlertDialog> jsDialogRef = new AtomicReference<>();
+    private final AtomicReference<ManagedDialog> errorDialogRef = new AtomicReference<>();
+    private final AtomicReference<ManagedDialog> installPermissionDialogRef = new AtomicReference<>();
+    private final AtomicReference<ManagedDialog> jsDialogRef = new AtomicReference<>();
     private Object backInvokedCallback;
     private boolean pendingBack;
     private int backRequestSeq;
@@ -924,35 +924,85 @@ public class MainActivity extends Activity {
         return drawable;
     }
 
-    private void dismissDialog(AtomicReference<AlertDialog> slot) {
-        AlertDialog dialog = slot.getAndSet(null);
-        if (dialog != null) {
-            try {
-                if (dialog.isShowing()) dialog.dismiss();
-            } catch (IllegalArgumentException ignored) {
+    static final class ManagedDialog {
+        final AlertDialog dialog;
+        private final Runnable onDismiss;
+        private final AtomicBoolean dismissed = new AtomicBoolean(false);
+
+        ManagedDialog(AlertDialog dialog, Runnable onDismiss) {
+            this.dialog = dialog;
+            this.onDismiss = onDismiss;
+        }
+
+        void notifyDismissedOnce() {
+            if (dismissed.compareAndSet(false, true) && onDismiss != null) {
+                onDismiss.run();
             }
+        }
+
+        boolean isDismissNotified() {
+            return dismissed.get();
         }
     }
 
+    interface DialogDismisser {
+        void dismiss(AlertDialog dialog);
+    }
+
+    static void dismissManagedSlot(AtomicReference<ManagedDialog> slot, DialogDismisser dismisser) {
+        ManagedDialog entry = slot.getAndSet(null);
+        if (entry == null) return;
+        try {
+            if (dismisser != null) {
+                dismisser.dismiss(entry.dialog);
+            }
+        } catch (RuntimeException ignored) {
+        } finally {
+            entry.notifyDismissedOnce();
+        }
+    }
+
+    private void dismissDialog(AtomicReference<ManagedDialog> slot) {
+        dismissManagedSlot(slot, dialog -> {
+            if (dialog != null && dialog.isShowing()) dialog.dismiss();
+        });
+    }
+
     private AlertDialog showManagedDialog(
-            AtomicReference<AlertDialog> slot,
+            AtomicReference<ManagedDialog> slot,
             AlertDialog.Builder builder,
             Runnable onDismiss
     ) {
-        dismissDialog(slot);
-        AlertDialog dialog = builder.create();
-        slot.set(dialog);
-        dialog.setOnDismissListener(d -> {
-            slot.compareAndSet(dialog, null);
+        if (isFinishing() || isDestroyed()) {
+            dismissDialog(slot);
             if (onDismiss != null) onDismiss.run();
+            return null;
+        }
+        dismissDialog(slot);
+        final AlertDialog dialog;
+        try {
+            dialog = builder.create();
+        } catch (RuntimeException e) {
+            if (onDismiss != null) onDismiss.run();
+            return null;
+        }
+        ManagedDialog entry = new ManagedDialog(dialog, onDismiss);
+        slot.set(entry);
+        dialog.setOnDismissListener(d -> {
+            slot.compareAndSet(entry, null);
+            entry.notifyDismissedOnce();
         });
         try {
             dialog.show();
             styleDialogButtonsForTv(dialog);
             return dialog;
         } catch (RuntimeException e) {
-            slot.compareAndSet(dialog, null);
-            if (onDismiss != null) onDismiss.run();
+            slot.compareAndSet(entry, null);
+            try {
+                if (dialog.isShowing()) dialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            entry.notifyDismissedOnce();
             return null;
         }
     }
