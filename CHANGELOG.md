@@ -2,6 +2,18 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.10 - 2027-01-02
+
+### 修复与优化
+
+- **隐身模式跨运行时闭环与代理边界加固（`P1-01`/`P2-05`，`server-api/runtime-policy.mjs`、`server-api/hls-rewrite.mjs`、`server-api/proxy-headers.mjs`、`server-api/standalone.mjs`、`functions/*`）**：新增零 `node:*` 依赖的共享策略与辅助模块；`functions/_middleware.js` 全覆盖 `/VERSION.txt`、`/manifest.json`、`/service-worker.js`、`/about(.html)`、`/cast(.html)`、`/watch(.html)`、`/offline(.html)`、`/player(.html)`、`/diagnostics(.html)`、`/s=<q>` 与 `/download/*`（未登录 `404` + `no-store`，已登录剥离条件头返 `private, no-store`）；`api/auth` 补齐 `stealth: true`、未登录 `logout` 不发 `Set-Cookie` 与中性错误文案；`api/v1` 在 `onRequestOptions` 及 `OPTIONS` 前拦截 `stealthMode && apiKey.length < 16`；`functions/proxy` 无 `CORS_ORIGIN` 时将未登录非 `GET/HEAD` 收口 `404`，统一 144 B 前缀嗅探（伪 M3U8 首块 `502` 取消流）及 `limitStreamBytes` 精确 `2 MiB` 边界即时取消；`standalone.mjs` 透传 `STEALTH_MODE` 与中性文案。
+- **HLS 去广告误删、隐式 ByteRange 与多 `KEYFORMAT` 回切修复（`P1-02`/`P2-01`/`P2-02`，`js/hls-ad-filter.js`）**：豁免同目录共享前后缀递增编号分片（如 `seg0.ts..seg1019.ts`、`%03d` 溢出），保留对固定零填充短广告与跨站广告的识别；预扫描追踪隐式 `#EXT-X-BYTERANGE` 偏移，删片或非紧邻时补写 `@origOffset`，无法推导时保守返回原清单（`unchanged`）；移除死分支并抽取 `syncEmittedKeys()` 修复多 `KEYFORMAT` 切换回明文/单格式时漏发 `METHOD=NONE`。
+- **服务端反代源头、鉴权状态码与 API 容错/冷切集对齐（`P1-03`/`P1-04`/`P2-03`/`P2-04`，`server.mjs`、`server-api/node-api-adapter.mjs`、`server-api/douban.mjs`、`server-api/catalog.mjs`、`server-api/api.mjs`）**：`server.mjs` 在 `TRUST_PROXY=auto/1/private` 且上游 `Host` 为内部地址时采纳 `X-Forwarded-Host`，非内部公网 `Host` 与公网 IP 仍优先于伪造 `XFH`；`node-api-adapter.mjs` 将非 ASCII `Authorization`/`X-API-Key` 交由鉴权层返回 `401` 而非 `405`；`douban.mjs` 在 `/api/v1/browse?playable=1` 遇超时/中止/`upstream_unavailable` 时返回 `null` 并标记 `partial: true`；`catalog.mjs` `episodeNumber` 剔除分辨率词，`api.mjs` `/play` 支持 `fallback_episode` 在冷缓存换线时精确对齐分集。
+- **鉴权清屏层级、豆瓣隐藏态与源健康调度加固（`P1-05`/`P1-06`/`P1-07`/`P1-08`/`P2-10`，`js/password.js`、`js/douban.js`、`js/source-health.js`、`css/*`、`index.html`、`player.html`、`diagnostics.html`）**：抽取共享 `clearSensitiveViews` 兼容无 `#modal`/`#modalContent` 或 `window.closeModal` 的页面（如诊断页），并将 `#passwordModal` 层级统一为 `10010`（同步 `css/tailwind.css`）；`douban.js` 在 `#doubanArea` 隐藏态清理旧成人卡片与计数；`source-health.js` 阻断未登录探测、遇 `401` 立即中止队列且不覆写旧报告，`scheduleAutomatic` 经 `whenAuthReady` 每会话调度一次，成人源探测统一 `?ac=videolist&pg=1`，且 `benchmarkTargetIds` / `renderBenchmarkNotice`（补 Toast 文本守卫）遵守黄滤开关。
+- **快速起播中止拆分、诊断重跑与子路径 APK 下载修复（`P1-09`/`P2-08`/Web `P1-10`/`P2-31`，`js/quick-play.js`、`js/diagnostics.js`、`js/android-app.js`）**：`quick-play.js` 拆分 `discoverController` 与 `detailController` 及 `abortActiveSelection(markStopped)`，在途 `select()` 卡住时切 `manual()` 仍保留 `prepare()` 等待手选候选并新建详情请求，外部 `stop()` 唤醒挂起 Promise 立即退出，`onPlaying()` 仅中止自动发现，回退 `detailFor()` 校验 `outerSignal?.aborted`；`diagnostics.js` 在 4 项状态全部渲染完成后才记录 `lastDiagnosticsAuthKey`，确保 `passwordVerified`/强刷中断重跑完整刷新全部项目，且代理探测校验首 `512 B` 为非 HTML 有效 JSON/`list`；`android-app.js` 重写子路径下载卡链接、支持相对 `download/*.apk` 并补 `credentials: 'same-origin'`。
+- **部署/安装/更新脚本加固（`P1-15`/`P2-36`/`P2-37`/`P2-38`，`scripts/deploy-vps.sh`、`scripts/install-api.sh`、`scripts/libretv-update.sh`）**：`deploy-vps.sh` 补齐 6 个受支持环境变量键并仅告警未知键名（不回显值），首页自检放行安全渲染的 `window.__ENV__.PASSWORD_PROTECTED`/`AUTH_MODE` 与无关 64-hex，同时静默拦截未替换模板变量、明文/派生 `PASSWORD_HASH`；`install-api.sh` 记录 `prev_target` 并在重启/`is-active`/`/api/v1/filters` 失败时原子回切，延后旧版本清理并保护当前与回滚版本；`libretv-update.sh` 固定合并 `REMOTE_HEAD` 消除 TOCTOU，`health_check()` 安全解析 IPv6/通配 `HOST`。
+- **回归测试**：新增 `test/v11010-server-hls.test.mjs`、`test/v11010-web-player.test.mjs`、`test/v11010-ops-scripts.test.mjs`，并同步 `test/v1109-player-ux.test.mjs`、`test/v1109-web-ops.test.mjs`、`test/v197-player.test.mjs`、`test/v197-web.test.mjs`。
+
 ## 1.10.9 - 2027-01-02
 
 ### 修复与优化
