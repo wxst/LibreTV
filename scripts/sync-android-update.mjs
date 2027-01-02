@@ -33,8 +33,8 @@ const ANDROID_NS_URI = 'http://schemas.android.com/apk/res/android';
 const RES_ID_VERSION_CODE = 0x0101021b;
 const RES_ID_VERSION_NAME = 0x0101021c;
 const MAX_MANIFEST_XML_BYTES = 4 * 1024 * 1024;
-const MAX_APK_BYTES = 50 * 1024 * 1024;
-const MAX_NOTES_LENGTH = 2000;
+export const MAX_APK_BYTES = 50 * 1024 * 1024;
+export const MAX_NOTES_LENGTH = 500;
 
 function isValidCalendarDate(dateStr) {
   if (typeof dateStr !== 'string' || !DATE_RE.test(dateStr)) return false;
@@ -182,8 +182,8 @@ function findZipEocdAndCd(buf, sourceLabel) {
   return { eocdOffset, cdCount, cdSize, cdOffset, cdEnd };
 }
 
-export function inspectApkSigningBlock(buf, sourceLabel = 'APK') {
-  const { cdOffset } = findZipEocdAndCd(buf, sourceLabel);
+export function inspectApkSigningBlock(buf, sourceLabel = 'APK', zipInfo = null) {
+  const { cdOffset } = zipInfo ?? findZipEocdAndCd(buf, sourceLabel);
   if (cdOffset < 32) {
     throw new Error(`Missing APK Signing Block v2/v3 (${sourceLabel})`);
   }
@@ -232,8 +232,8 @@ export function inspectApkSigningBlock(buf, sourceLabel = 'APK') {
   return { hasV2, hasV3, schemeIds };
 }
 
-function extractZipEntry(buf, targetName, sourceLabel) {
-  const { cdCount, cdOffset, cdEnd } = findZipEocdAndCd(buf, sourceLabel);
+function extractZipEntry(buf, targetName, sourceLabel, zipInfo = null) {
+  const { cdCount, cdOffset, cdEnd } = zipInfo ?? findZipEocdAndCd(buf, sourceLabel);
 
   let pos = cdOffset;
   let matched = null;
@@ -503,10 +503,42 @@ export function parseAxmlManifest(xml, sourceLabel = 'AndroidManifest.xml') {
   return { packageName, versionCode, versionName };
 }
 
-export function readApkManifestMetadata(apkPath) {
+function readBoundedApkFile(apkPath, label = 'APK') {
+  const stat = fs.statSync(apkPath);
+  if (!stat.isFile()) {
+    throw new Error(`${label} is not a regular file: ${apkPath}`);
+  }
+  if (stat.size <= 0 || stat.size > MAX_APK_BYTES) {
+    throw new Error(`${label} size out of bounds (${stat.size} B, max ${MAX_APK_BYTES} B)`);
+  }
   const buf = fs.readFileSync(apkPath);
-  const xml = extractZipEntry(buf, 'AndroidManifest.xml', apkPath);
-  return parseAxmlManifest(xml, apkPath);
+  if (buf.length <= 0 || buf.length > MAX_APK_BYTES) {
+    throw new Error(`${label} size out of bounds (${buf.length} B, max ${MAX_APK_BYTES} B)`);
+  }
+  return buf;
+}
+
+function loadApk(apkPath, label = 'APK') {
+  const buf = readBoundedApkFile(apkPath, label);
+  const zipInfo = findZipEocdAndCd(buf, apkPath);
+  const xml = extractZipEntry(buf, 'AndroidManifest.xml', apkPath, zipInfo);
+  const manifest = parseAxmlManifest(xml, apkPath);
+  return { apkPath, label, buf, zipInfo, manifest };
+}
+
+export function inspectApk(apkPath, label = 'APK') {
+  const loaded = loadApk(apkPath, label);
+  const signing = inspectApkSigningBlock(loaded.buf, apkPath, loaded.zipInfo);
+  return {
+    manifest: loaded.manifest,
+    signing,
+    size: loaded.buf.length,
+    sha256: crypto.createHash('sha256').update(loaded.buf).digest('hex')
+  };
+}
+
+export function readApkManifestMetadata(apkPath) {
+  return loadApk(apkPath, apkPath).manifest;
 }
 
 function validateApkMetadata(apkMeta, expected, label) {
@@ -524,44 +556,6 @@ function validateApkMetadata(apkMeta, expected, label) {
 }
 
 export function buildManifest(root, { notes, date }) {
-  const meta = readGradleMetadata(root);
-  const phoneApkPath = path.join(root, PHONE_APK_REL);
-  const tvApkPath = path.join(root, TV_APK_REL);
-  const phoneApkMeta = readApkManifestMetadata(phoneApkPath);
-  const tvApkMeta = readApkManifestMetadata(tvApkPath);
-  const apkErrors = [
-    ...validateApkMetadata(phoneApkMeta, {
-      applicationId: meta.phoneAppId,
-      versionCode: meta.versionCode,
-      versionName: meta.phoneVersionName
-    }, 'phone'),
-    ...validateApkMetadata(tvApkMeta, {
-      applicationId: meta.tvAppId,
-      versionCode: meta.versionCode,
-      versionName: meta.tvVersionName
-    }, 'tv')
-  ];
-  if (apkErrors.length > 0) {
-    throw new Error(`APK embedded manifest mismatch (rebuild APKs to match ${GRADLE_REL}):\n- ${apkErrors.join('\n- ')}`);
-  }
-  const phoneBuf = fs.readFileSync(phoneApkPath);
-  const tvBuf = fs.readFileSync(tvApkPath);
-  if (phoneBuf.length <= 0 || phoneBuf.length > MAX_APK_BYTES) {
-    throw new Error(`phone APK size out of bounds (${phoneBuf.length} B, max ${MAX_APK_BYTES} B)`);
-  }
-  if (tvBuf.length <= 0 || tvBuf.length > MAX_APK_BYTES) {
-    throw new Error(`tv APK size out of bounds (${tvBuf.length} B, max ${MAX_APK_BYTES} B)`);
-  }
-  inspectApkSigningBlock(phoneBuf, phoneApkPath);
-  inspectApkSigningBlock(tvBuf, tvApkPath);
-  const phoneDigest = {
-    size: phoneBuf.length,
-    sha256: crypto.createHash('sha256').update(phoneBuf).digest('hex')
-  };
-  const tvDigest = {
-    size: tvBuf.length,
-    sha256: crypto.createHash('sha256').update(tvBuf).digest('hex')
-  };
   const updatedAt = date || formatUtcDate();
   if (!isValidCalendarDate(updatedAt)) {
     throw new Error(`Invalid --date "${updatedAt}" (expected real YYYY-MM-DD calendar date)`);
@@ -570,6 +564,36 @@ export function buildManifest(root, { notes, date }) {
   if (normalizedNotes.length > MAX_NOTES_LENGTH) {
     throw new Error(`Invalid notes length: ${normalizedNotes.length} (max ${MAX_NOTES_LENGTH})`);
   }
+  const meta = readGradleMetadata(root);
+  const phoneApkPath = path.join(root, PHONE_APK_REL);
+  const tvApkPath = path.join(root, TV_APK_REL);
+  const phoneApk = loadApk(phoneApkPath, 'phone APK');
+  const tvApk = loadApk(tvApkPath, 'tv APK');
+  const apkErrors = [
+    ...validateApkMetadata(phoneApk.manifest, {
+      applicationId: meta.phoneAppId,
+      versionCode: meta.versionCode,
+      versionName: meta.phoneVersionName
+    }, 'phone'),
+    ...validateApkMetadata(tvApk.manifest, {
+      applicationId: meta.tvAppId,
+      versionCode: meta.versionCode,
+      versionName: meta.tvVersionName
+    }, 'tv')
+  ];
+  if (apkErrors.length > 0) {
+    throw new Error(`APK embedded manifest mismatch (rebuild APKs to match ${GRADLE_REL}):\n- ${apkErrors.join('\n- ')}`);
+  }
+  inspectApkSigningBlock(phoneApk.buf, phoneApkPath, phoneApk.zipInfo);
+  inspectApkSigningBlock(tvApk.buf, tvApkPath, tvApk.zipInfo);
+  const phoneDigest = {
+    size: phoneApk.buf.length,
+    sha256: crypto.createHash('sha256').update(phoneApk.buf).digest('hex')
+  };
+  const tvDigest = {
+    size: tvApk.buf.length,
+    sha256: crypto.createHash('sha256').update(tvApk.buf).digest('hex')
+  };
   return {
     schema: 1,
     updatedAt,

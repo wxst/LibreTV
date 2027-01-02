@@ -7,6 +7,7 @@
     const AUTO_CHECK_KEY = 'libretvAppUpdateAutoCheckedV1';
     const DISMISSED_KEY = 'libretvAppUpdateDismissedV1';
     const DEFAULT_MANIFEST_URL = '/download/android-update.json';
+    const CHANGE_SITE_MESSAGE = '更换网站地址后会回到地址输入页面，确定吗？';
 
     let uiRefs = null;
     let currentState = null;
@@ -566,6 +567,193 @@
         }
     }
 
+    function openChangeSiteModal(triggerEl) {
+        if (typeof document.createElement !== 'function' || !document.body || typeof document.body.appendChild !== 'function') {
+            if (typeof window.confirm === 'function' && window.confirm(CHANGE_SITE_MESSAGE)) {
+                app.changeSite();
+            }
+            return;
+        }
+
+        const existing = document.getElementById('messageBoxModal');
+        if (existing) {
+            if (existing.parentNode?.removeChild) existing.parentNode.removeChild(existing);
+            else existing.remove?.();
+        }
+
+        const previousFocus = triggerEl || document.activeElement || null;
+        const modal = document.createElement('div');
+        modal.id = 'messageBoxModal';
+        modal.className = 'fixed inset-0 flex items-center justify-center z-[70]';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.setAttribute('aria-labelledby', 'androidChangeSiteTitle');
+        modal.setAttribute('aria-describedby', 'androidChangeSiteDesc');
+        modal.tabIndex = -1;
+        modal.setAttribute('tabindex', '-1');
+        if (modal.style) {
+            modal.style.position = 'fixed';
+            modal.style.top = '0';
+            modal.style.right = '0';
+            modal.style.bottom = '0';
+            modal.style.left = '0';
+            modal.style.display = 'flex';
+            modal.style.alignItems = 'center';
+            modal.style.justifyContent = 'center';
+            modal.style.zIndex = '70';
+            modal.style.padding = '16px';
+            modal.style.background = 'rgba(4, 4, 10, 0.72)';
+            modal.style.backdropFilter = 'blur(10px)';
+            modal.style.webkitBackdropFilter = 'blur(10px)';
+        }
+
+        const dialog = document.createElement('div');
+        dialog.className = 'modal-content relative w-full';
+        if (dialog.style) {
+            dialog.style.position = 'relative';
+            dialog.style.width = '100%';
+            dialog.style.maxWidth = '26rem';
+            dialog.style.padding = '1.5rem';
+            dialog.style.borderRadius = '22px';
+            dialog.style.background = 'linear-gradient(160deg, rgba(26, 24, 46, 0.94), rgba(12, 12, 22, 0.96))';
+            dialog.style.border = '1px solid var(--lt-line-strong, rgba(255, 255, 255, 0.16))';
+            dialog.style.boxShadow = '0 40px 100px -30px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(139, 92, 246, 0.12), 0 0 80px -30px rgba(139, 92, 246, 0.45)';
+            dialog.style.color = 'var(--lt-text, #eef0ff)';
+        }
+
+        const closeBtn = document.createElement('button');
+        closeBtn.id = 'closeBoxModal';
+        closeBtn.type = 'button';
+        closeBtn.className = 'modal-close';
+        closeBtn.setAttribute('aria-label', '关闭');
+        closeBtn.textContent = '×';
+        if (closeBtn.style) {
+            closeBtn.style.position = 'absolute';
+            closeBtn.style.top = '0.9rem';
+            closeBtn.style.right = '1rem';
+            closeBtn.style.background = 'transparent';
+            closeBtn.style.border = 'none';
+            closeBtn.style.cursor = 'pointer';
+            closeBtn.style.lineHeight = '1';
+            closeBtn.style.padding = '0.25rem';
+            closeBtn.style.borderRadius = '9999px';
+        }
+
+        const title = document.createElement('h3');
+        title.id = 'androidChangeSiteTitle';
+        title.className = 'text-lg font-bold text-white mb-2';
+        title.textContent = '更换网站地址';
+        if (title.style) {
+            title.style.margin = '0 0 0.5rem 0';
+            title.style.paddingRight = '2rem';
+            title.style.color = 'var(--lt-text, #eef0ff)';
+        }
+
+        const desc = document.createElement('p');
+        desc.id = 'androidChangeSiteDesc';
+        desc.className = 'text-sm text-gray-300 mb-5';
+        desc.textContent = CHANGE_SITE_MESSAGE;
+        if (desc.style) {
+            desc.style.margin = '0 0 1.25rem 0';
+            desc.style.lineHeight = '1.6';
+            desc.style.color = 'var(--lt-muted, #a1a5c0)';
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'flex justify-end gap-2';
+        if (actions.style) {
+            actions.style.display = 'flex';
+            actions.style.justifyContent = 'flex-end';
+            actions.style.flexWrap = 'wrap';
+            actions.style.gap = '0.75rem';
+        }
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.id = 'cancelBoxModal';
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'lt-btn lt-btn-sm';
+        cancelBtn.textContent = '取消';
+
+        const confirmBtn = document.createElement('button');
+        confirmBtn.id = 'confirmBoxModal';
+        confirmBtn.type = 'button';
+        confirmBtn.className = 'lt-btn lt-btn-sm lt-btn-danger';
+        confirmBtn.textContent = '确定更换';
+        if (confirmBtn.style) {
+            confirmBtn.style.color = '#fecaca';
+            confirmBtn.style.borderColor = 'rgba(248, 113, 113, 0.45)';
+            confirmBtn.style.background = 'rgba(248, 113, 113, 0.16)';
+        }
+
+        actions.appendChild(cancelBtn);
+        actions.appendChild(confirmBtn);
+        dialog.appendChild(closeBtn);
+        dialog.appendChild(title);
+        dialog.appendChild(desc);
+        dialog.appendChild(actions);
+        modal.appendChild(dialog);
+
+        const focusableButtons = [closeBtn, cancelBtn, confirmBtn];
+        let closed = false;
+
+        const restoreTriggerFocus = () => {
+            if (!previousFocus || previousFocus.isConnected === false) return;
+            if (isControlActionable(previousFocus, uiRefs?.card)) {
+                focusControl(previousFocus);
+            } else {
+                focusSafeCardFallback();
+            }
+        };
+
+        const closeModal = (restoreFocus = true) => {
+            if (closed) return;
+            closed = true;
+            if (modal.parentNode?.removeChild) modal.parentNode.removeChild(modal);
+            else modal.remove?.();
+            if (restoreFocus) restoreTriggerFocus();
+        };
+
+        closeBtn.addEventListener('click', () => closeModal(true));
+        cancelBtn.addEventListener('click', () => closeModal(true));
+        confirmBtn.addEventListener('click', () => {
+            closeModal(false);
+            try {
+                app.changeSite();
+            } catch {
+                restoreTriggerFocus();
+            }
+        });
+        modal.addEventListener('click', event => {
+            if (event?.target === modal) closeModal(true);
+        });
+        modal.addEventListener('keydown', event => {
+            if (!event || closed) return;
+            if (event.key === 'Escape') {
+                event.preventDefault?.();
+                event.stopImmediatePropagation?.();
+                event.stopPropagation?.();
+                closeModal(true);
+                return;
+            }
+            if (event.key === 'Tab') {
+                const idx = focusableButtons.indexOf(document.activeElement);
+                event.preventDefault?.();
+                event.stopImmediatePropagation?.();
+                event.stopPropagation?.();
+                if (event.shiftKey) {
+                    const prevIdx = idx <= 0 ? focusableButtons.length - 1 : idx - 1;
+                    focusControl(focusableButtons[prevIdx]);
+                } else {
+                    const nextIdx = idx < 0 || idx >= focusableButtons.length - 1 ? 0 : idx + 1;
+                    focusControl(focusableButtons[nextIdx]);
+                }
+            }
+        });
+
+        document.body.appendChild(modal);
+        focusControl(cancelBtn);
+    }
+
     function start() {
         if (app && typeof app.siteUrl === 'function') {
             const card = document.getElementById('androidAppSettingsCard');
@@ -577,9 +765,8 @@
                 if (siteEl) siteEl.textContent = app.siteUrl();
                 if (verEl) verEl.textContent = app.version();
             } catch { /* older app */ }
-            card.querySelector('.android-app-change-site')?.addEventListener('click', () => {
-                if (window.confirm('更换网站地址后会回到地址输入页面，确定吗？')) app.changeSite();
-            });
+            const changeSiteBtn = card.querySelector('.android-app-change-site');
+            changeSiteBtn?.addEventListener('click', () => openChangeSiteModal(changeSiteBtn));
 
             uiRefs = {
                 card,
