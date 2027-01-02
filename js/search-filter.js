@@ -23,6 +23,7 @@
         if (/动漫|动画|番剧/.test(type)) return '动漫';
         if (/综艺|晚会|真人秀/.test(type)) return '综艺';
         if (/纪录|记录/.test(type)) return '纪录片';
+        if (/剧场版/.test(type)) return '电影';
         // 「剧情片」是电影，不能因为带「剧」字算成剧集
         if (/剧(?!情)/.test(type)) return '剧集';
         if (/片|电影/.test(type)) return '电影';

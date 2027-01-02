@@ -76,6 +76,8 @@ function setImagePlaceholder(img, text = '无封面') {
     if (!img) return;
     img.onerror = null;
     img.src = createImagePlaceholder(text);
+    if (img.dataset) img.dataset.isPlaceholder = 'true';
+    img.setAttribute?.('data-is-placeholder', 'true');
     img.classList.add('object-contain');
 }
 
@@ -350,13 +352,88 @@ function linkSignals(...args) {
     };
 }
 
+function getSourceName(sourceId, fallback = '') {
+    const key = String(sourceId || '').trim();
+    if (!key) return fallback || '未知来源';
+    if (key.startsWith('custom_')) {
+        const readCustom = (typeof window !== 'undefined' && typeof window.getCustomApiInfo === 'function')
+            ? window.getCustomApiInfo
+            : getCustomApiInfo;
+        const info = readCustom(key.slice(7));
+        return info?.name || fallback || key;
+    }
+    const siteMap = (typeof window !== 'undefined' && window.API_SITES) ? window.API_SITES : API_SITES;
+    return siteMap?.[key]?.name || fallback || key;
+}
+
+function createStorageFlusher(onFlush, { delayMs = 300, idleTimeoutMs = 1000, onPageHide = null } = {}) {
+    let flushTimer = null;
+    let idleHandle = null;
+    let dirty = false;
+
+    const clearPending = () => {
+        if (flushTimer !== null && typeof clearTimeout === 'function') {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+        }
+        if (idleHandle !== null && typeof cancelIdleCallback === 'function') {
+            cancelIdleCallback(idleHandle);
+            idleHandle = null;
+        }
+    };
+
+    const flush = () => {
+        clearPending();
+        if (!dirty) return;
+        dirty = false;
+        onFlush();
+    };
+
+    const schedule = () => {
+        dirty = true;
+        if (flushTimer !== null || idleHandle !== null) return;
+        if (typeof requestIdleCallback === 'function') {
+            idleHandle = requestIdleCallback(() => {
+                idleHandle = null;
+                flush();
+            }, { timeout: idleTimeoutMs });
+        } else if (typeof setTimeout === 'function') {
+            flushTimer = setTimeout(() => {
+                flushTimer = null;
+                flush();
+            }, delayMs);
+        }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', () => {
+            onPageHide?.();
+            flush();
+        });
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') flush();
+        });
+    }
+
+    return {
+        schedule,
+        flush,
+        clearPending,
+        markDirty() { dirty = true; }
+    };
+}
+
 const SourceUtils = {
     PLAYABLE_URL_PATTERN: PLAYABLE_MEDIA_URL_PATTERN,
     PLAYABLE_IN_TEXT_PATTERN,
     readJson: readJsonStorage,
     writeJson: writeJsonStorage,
+    getSourceName,
     getSelectedSourceIds,
     setSelectedSourceIds,
+    createStorageFlusher,
     mapWithConcurrency,
     parseProxyUrl,
     linkSignals,

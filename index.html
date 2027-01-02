@@ -100,11 +100,11 @@
             <div class="lt-card">
                 <label class="lt-card-title">数据源设置</label>
                 <!-- 每日自动体检的结果：自动停用 / 推荐启用 -->
-                <div id="sourceAutopilotNotice" class="source-autopilot-notice" hidden></div>
+                <div id="sourceAutopilotNotice" class="source-autopilot-notice" aria-live="polite" hidden></div>
 
                 <!-- 一键优选：在本机网络下测速，自动选上最快的资源站 -->
                 <button type="button" id="sourceBenchmarkButton" class="lt-btn lt-btn-primary lt-btn-block mb-2">一键优选（测速并选上最快的源）</button>
-                <div id="sourceBenchmarkResult" class="source-benchmark-result" hidden></div>
+                <div id="sourceBenchmarkResult" class="source-benchmark-result" aria-live="polite" hidden></div>
 
                 <!-- 批量操作按钮 -->
                 <div class="flex flex-wrap gap-2 mb-3">
@@ -142,10 +142,10 @@
 
                     <!-- 添加自定义API表单 (默认隐藏) -->
                     <div id="addCustomApiForm" class="hidden mt-2 p-2 rounded-xl bg-black/20">
-                        <input type="text" id="customApiName" placeholder="API名称" class="lt-input mb-2" autocomplete="off">
-                        <input type="text" id="customApiUrl" placeholder="https://abc.com" class="lt-input mb-2" autocomplete="off">
+                        <input type="text" id="customApiName" placeholder="API名称" aria-label="自定义API名称" class="lt-input mb-2" autocomplete="off">
+                        <input type="text" id="customApiUrl" placeholder="https://abc.com" aria-label="自定义API地址" class="lt-input mb-2" autocomplete="off">
                         <!-- 新增 detail 地址输入框 -->
-                        <input type="text" id="customApiDetail" placeholder="detail地址（可选）" class="lt-input mb-2" autocomplete="off">
+                        <input type="text" id="customApiDetail" placeholder="detail地址（可选）" aria-label="自定义API详情地址（可选）" class="lt-input mb-2" autocomplete="off">
                         <!-- 添加成人内容切换 -->
                         <div class="flex items-center mb-2">
                             <input type="checkbox" id="customApiIsAdult" class="form-checkbox h-4 w-4">
@@ -232,9 +232,9 @@
                         <button type="button" id="settingsPasswordLockBtn" onclick="lockSettingsPassword()" class="lt-btn lt-btn-sm hidden">立即锁定</button>
                     </div>
                     <form id="settingsPasswordForm" class="hidden mt-2 p-2 rounded-xl bg-black/20" onsubmit="submitSettingsPasswordForm(event); return false;">
-                        <input type="password" id="settingsPasswordCurrent" placeholder="当前设置密码" class="lt-input mb-2 hidden" autocomplete="current-password">
-                        <input type="password" id="settingsPasswordNew" placeholder="新设置密码" class="lt-input mb-2" autocomplete="new-password">
-                        <input type="password" id="settingsPasswordConfirm" placeholder="再次输入新密码" class="lt-input mb-2" autocomplete="new-password">
+                        <input type="password" id="settingsPasswordCurrent" placeholder="当前设置密码" aria-label="当前设置密码" class="lt-input mb-2 hidden" autocomplete="current-password">
+                        <input type="password" id="settingsPasswordNew" placeholder="新设置密码" aria-label="新设置密码" class="lt-input mb-2" autocomplete="new-password">
+                        <input type="password" id="settingsPasswordConfirm" placeholder="再次输入新密码" aria-label="再次输入新设置密码" class="lt-input mb-2" autocomplete="new-password">
                         <p id="settingsPasswordFormError" class="text-xs text-red-500 mb-2 hidden"></p>
                         <div class="flex flex-wrap gap-2">
                             <button type="submit" id="settingsPasswordSaveBtn" class="lt-btn lt-btn-sm lt-btn-primary">保存设置密码</button>
@@ -366,8 +366,8 @@
                                 <h2 class="lt-section-title">豆瓣热门</h2>
                                 <!-- 电影/电视剧切换 -->
                                 <div class="lt-segment">
-                                    <button id="douban-movie-toggle" class="bg-pink-600 text-white">电影</button>
-                                    <button id="douban-tv-toggle" class="text-gray-300">电视剧</button>
+                                    <button id="douban-movie-toggle" type="button" class="bg-pink-600 text-white" aria-pressed="true">电影</button>
+                                    <button id="douban-tv-toggle" type="button" class="text-gray-300" aria-pressed="false">电视剧</button>
                                 </div>
                             </div>
                             <button id="douban-refresh" class="lt-btn lt-btn-sm">
@@ -473,7 +473,7 @@
                 <p class="text-gray-300 mb-4">请输入密码继续访问</p>
                 <form id="passwordForm" onsubmit="handlePasswordSubmit(); return false;">
                     <input type="text" name="username" id="username" autocomplete="username" style="display:none" tabindex="-1" aria-hidden="true">
-                    <input type="password" id="passwordInput" class="lt-input" style="padding:0.8rem 1rem" placeholder="密码..." autocomplete="new-password">
+                    <input type="password" id="passwordInput" aria-label="访问密码" class="lt-input" style="padding:0.8rem 1rem" placeholder="密码..." autocomplete="new-password">
                     <div class="mt-4 w-full flex space-x-3">
                         <button id="passwordSubmitBtn" type="submit" class="lt-btn lt-btn-primary flex-1">提交</button>
                         <button id="passwordCancelBtn" type="button" onclick="hidePasswordModal()" class="lt-btn flex-1">取消</button>
@@ -511,7 +511,7 @@
     </div>
 
     <!-- 错误提示框 -->
-    <div id="toast" class="fixed top-4 left-1/2 -translate-x-1/2 bg-red-500 text-white px-6 py-3 rounded-lg shadow-lg transform transition-all duration-300 opacity-0 -translate-y-full z-50">
+    <div id="toast" role="status" aria-live="polite" class="fixed top-4 left-1/2 -translate-x-1/2 bg-red-500 text-white px-6 py-3 rounded-lg shadow-lg transform transition-all duration-300 opacity-0 -translate-y-full z-50">
         <p id="toastMessage"></p>
     </div>
 
