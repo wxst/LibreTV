@@ -13,6 +13,7 @@ import {
 import { fetchBinary, fetchText } from './node-fetch.mjs';
 import { isSecureProxyRequest, parseTrustProxySetting } from './node-net-utils.mjs';
 import { applyBaselineSecurityHeaders } from './proxy-headers.mjs';
+import { isStealthMode, stealthErrorText } from './runtime-policy.mjs';
 import { SITES } from './shared.mjs';
 
 const adFilter = readFileSync(new URL('../js/hls-ad-filter.js', import.meta.url), 'utf8');
@@ -24,15 +25,21 @@ export function createServer({
   binaryFetcher = fetchBinary,
   maxConcurrent = MAX_CONCURRENT_REQUESTS,
   corsOrigin = process.env.CORS_ORIGIN ?? '',
-  trustProxy = process.env.TRUST_PROXY ?? 'auto'
+  trustProxy = process.env.TRUST_PROXY ?? 'auto',
+  stealthMode = process.env.STEALTH_MODE ?? ''
 }) {
+  const stealth = isStealthMode(stealthMode);
   const trustProxySetting = parseTrustProxySetting(trustProxy);
+  const methodNotAllowedMessage = stealthErrorText(stealth, 'API 只读，只接受 GET', 'Method Not Allowed');
   const handleApiV1 = createNodeApiV1Handler({
     apiKey,
     fetchText: fetcher,
     fetchBinary: binaryFetcher,
     maxConcurrent,
-    corsOrigin
+    corsOrigin,
+    stealthMode: stealth,
+    methodNotAllowedMessage,
+    busyMessage: stealthErrorText(stealth, '服务繁忙，请稍后重试', 'Service Unavailable')
   });
 
   const server = http.createServer(async (req, res) => {
@@ -85,7 +92,7 @@ export function createServer({
       if (!res.writableEnded && !res.destroyed) res.end();
     }
   });
-  attachConnectRejector(server, { allow: 'GET', message: 'API 只读，只接受 GET' });
+  attachConnectRejector(server, { allow: 'GET', message: methodNotAllowedMessage });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
@@ -158,7 +165,11 @@ if (isMain) {
       scheduleRefresh(delayMs);
     }
   };
-  const server = createServer({ apiKey: API_KEY, corsOrigin: process.env.CORS_ORIGIN ?? '' }).listen(port, HOST, () => {
+  const server = createServer({
+    apiKey: API_KEY,
+    corsOrigin: process.env.CORS_ORIGIN ?? '',
+    stealthMode: process.env.STEALTH_MODE ?? ''
+  }).listen(port, HOST, () => {
     const addr = server.address();
     const boundPort = addr && typeof addr === 'object' ? addr.port : port;
     console.log(`点播 API 运行在 http://${HOST}:${boundPort}/api/v1`);

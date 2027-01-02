@@ -28,6 +28,8 @@
     const PLAYLIST_STATE_TAG = /^#(?:EXTM3U|EXT-X-VERSION|EXT-X-TARGETDURATION|EXT-X-MEDIA-SEQUENCE|EXT-X-DISCONTINUITY-SEQUENCE|EXT-X-PLAYLIST-TYPE|EXT-X-KEY|EXT-X-MAP|EXT-X-INDEPENDENT-SEGMENTS|EXT-X-START|EXT-X-I-FRAMES-ONLY|EXT-X-ENDLIST|EXT-X-BITRATE|EXT-X-DATERANGE)\b/;
     const KEY_TAG = /^#EXT-X-KEY:/;
     const MAP_TAG = /^#EXT-X-MAP:/;
+    const BYTERANGE_TAG = /^#EXT-X-BYTERANGE:(.*)$/;
+    const BYTERANGE_VALUE = /^\s*(\d+)(?:@(\d+))?\s*$/;
     const MEDIA_SEQUENCE_TAG = /^#EXT-X-MEDIA-SEQUENCE:\s*(\d+)\s*$/;
     const DISCONTINUITY = /^#EXT-X-DISCONTINUITY\s*$/;
     const IV_MASK_128 = (1n << 128n) - 1n;
@@ -209,11 +211,55 @@
         const url = new URL(rawUri, rawBase || undefined);
         const slash = url.pathname.lastIndexOf('/');
         const name = url.pathname.slice(slash + 1);
+        const counterMatch = /^(.*\D)(\d+)(\.[a-z0-9]+)?$/i.exec(name);
         return {
+            resolvedUri: url.href,
             dir: url.origin + url.pathname.slice(0, slash + 1),
             nameLength: name.length,
-            numericName: /^\d+(?:\.[a-z0-9]+)?$/i.test(name)
+            numericName: /^\d+(?:\.[a-z0-9]+)?$/i.test(name),
+            counter: counterMatch
+                ? {
+                    template: `${counterMatch[1]}\0${(counterMatch[3] || '').toLowerCase()}`,
+                    digits: counterMatch[2].length,
+                    value: Number(counterMatch[2])
+                }
+                : null
         };
+    }
+
+    function isPrefixedCounterSeries(own, weight) {
+        const tpl = dominant(own.map(seg => [seg.where.counter ? seg.where.counter.template : null, weight(seg)]));
+        if (!tpl.key || tpl.share < MIN_DIR_SHARE) return false;
+        const series = own.filter(seg => seg.where.counter && seg.where.counter.template === tpl.key);
+        if (series.length < 2) return false;
+
+        const byDigits = new Map();
+        let nonDecreasingSteps = 0;
+        let increasingCrossings = 0;
+        let prev = null;
+        for (const seg of series) {
+            const { digits, value } = seg.where.counter;
+            if (!Number.isSafeInteger(value)) return false;
+            const bucket = byDigits.get(digits);
+            if (!bucket) {
+                byDigits.set(digits, { min: value, max: value });
+            } else {
+                if (value < bucket.min) bucket.min = value;
+                if (value > bucket.max) bucket.max = value;
+            }
+            if (prev !== null) {
+                if (value >= prev.value) nonDecreasingSteps++;
+                if (value > prev.value && digits > prev.digits) increasingCrossings++;
+            }
+            prev = seg.where.counter;
+        }
+        if (byDigits.size < 2 || increasingCrossings < 1) return false;
+        if (nonDecreasingSteps / (series.length - 1) < 0.8) return false;
+        const lens = [...byDigits.keys()].sort((a, b) => a - b);
+        for (let i = 0; i < lens.length - 1; i++) {
+            if (byDigits.get(lens[i]).max >= byDigits.get(lens[i + 1]).min) return false;
+        }
+        return true;
     }
 
     function dominant(entries) {
@@ -273,8 +319,10 @@
         if (dir.share < MIN_DIR_SHARE) return null;
         const own = segments.filter(seg => seg.where.dir === dir.key);
         const name = dominant(own.map(seg => [seg.where.nameLength, weight(seg)]));
-        // Counter names ("9.ts", "10.ts") change length as they grow, so length says nothing there.
-        const lengthIsSignature = name.share >= MIN_NAME_SHARE && !own.some(seg => seg.where.numericName);
+        // Counter names ("9.ts", "10.ts", "seg9.ts".."seg1019.ts") change length as they grow, so length says nothing there.
+        const lengthIsSignature = name.share >= MIN_NAME_SHARE &&
+            !own.some(seg => seg.where.numericName) &&
+            !isPrefixedCounterSeries(own, weight);
         const foreign = seg => seg.where.dir !== dir.key ||
             (lengthIsSignature && seg.where.nameLength !== name.key);
 
@@ -347,6 +395,52 @@
             const outputMediaSeq = firstKept.origSeq;
             const needInsertMediaSeq = !hasMediaSeqTag && outputMediaSeq !== origMediaSeq;
 
+            // Pre-scan RFC 8216 §4.3.2.2 #EXT-X-BYTERANGE offsets so implicit sub-ranges can be
+            // rewritten with explicit @<origOffset> whenever removed/non-contiguous segments precede them.
+            let prevOrigUri = null;
+            let prevOrigByteEnd = null;
+            for (const seg of segments) {
+                let tagIndex = -1;
+                let tagCount = 0;
+                for (let idx = 0; idx < seg.lines.length - 1; idx++) {
+                    if (BYTERANGE_TAG.test(seg.lines[idx])) {
+                        tagIndex = idx;
+                        tagCount++;
+                    }
+                }
+                if (tagCount > 1) return unchanged;
+                if (tagCount === 0) {
+                    seg.byteRange = null;
+                    prevOrigUri = seg.where.resolvedUri;
+                    prevOrigByteEnd = null;
+                    continue;
+                }
+                const rawVal = BYTERANGE_TAG.exec(seg.lines[tagIndex])[1];
+                const match = BYTERANGE_VALUE.exec(rawVal);
+                if (!match) {
+                    seg.byteRange = null;
+                    prevOrigUri = seg.where.resolvedUri;
+                    prevOrigByteEnd = null;
+                    if (!found.adBlocks.has(seg.block)) return unchanged;
+                    continue;
+                }
+                const length = BigInt(match[1]);
+                const implicit = match[2] === undefined;
+                let origOffset = null;
+                if (!implicit) {
+                    origOffset = BigInt(match[2]);
+                } else if (prevOrigUri === seg.where.resolvedUri && prevOrigByteEnd !== null) {
+                    origOffset = prevOrigByteEnd;
+                }
+                const endOffset = origOffset !== null ? origOffset + length : null;
+                if (implicit && origOffset === null && !found.adBlocks.has(seg.block)) {
+                    return unchanged;
+                }
+                seg.byteRange = { tagIndex, length, implicit, origOffset, endOffset };
+                prevOrigUri = seg.where.resolvedUri;
+                prevOrigByteEnd = endOffset;
+            }
+
             const output = [];
             const mainKeys = new Map();
             const emittedKeys = new Map();
@@ -365,6 +459,9 @@
             let removedSegments = 0;
             let keptSegments = 0;
             let insertedMediaSeq = false;
+            let lastEmittedUri = null;
+            let lastEmittedByteEnd = null;
+            let droppedSinceLastEmitted = false;
 
             const emitNoneKey = (noneLine = '#EXT-X-KEY:METHOD=NONE') => {
                 if (emittedEncrypted || (emittedKeys.size && !(emittedKeys.size === 1 && emittedKeys.get('identity') === noneLine))) {
@@ -372,6 +469,34 @@
                     emittedKeys.clear();
                     emittedKeys.set('identity', noneLine);
                     emittedEncrypted = false;
+                }
+            };
+
+            const syncEmittedKeys = (desiredEntries, { forceReemit = false, noneLine = '', onlyClearIfEncrypted = false } = {}) => {
+                if (!desiredEntries.length) {
+                    if (!onlyClearIfEncrypted || emittedEncrypted) {
+                        emitNoneKey(noneLine || '#EXT-X-KEY:METHOD=NONE');
+                    }
+                    return;
+                }
+                const desiredFmts = new Set(desiredEntries.map(([fmt]) => fmt));
+                let hasStaleActiveFmt = false;
+                if (emittedEncrypted) {
+                    for (const fmt of emittedKeys.keys()) {
+                        if (!desiredFmts.has(fmt)) {
+                            hasStaleActiveFmt = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasStaleActiveFmt) emitNoneKey();
+                if (!emittedEncrypted) emittedKeys.clear();
+                for (const [fmt, line] of desiredEntries) {
+                    if (emittedKeys.get(fmt) !== line || forceReemit) {
+                        output.push(line);
+                        emittedKeys.set(fmt, line);
+                        emittedEncrypted = true;
+                    }
                 }
             };
 
@@ -385,29 +510,7 @@
                 }
                 const mapKeySig = desiredMapKeys.map(([fmt, line]) => `${fmt}=${line}`).sort().join('\n');
                 if (emittedMap !== map.line || emittedMapKeySig !== mapKeySig) {
-                    if (!desiredMapKeys.length) {
-                        if (emittedEncrypted) emitNoneKey();
-                    } else {
-                        const desiredFmts = new Set(desiredMapKeys.map(([fmt]) => fmt));
-                        let hasStaleActiveFmt = false;
-                        if (emittedEncrypted) {
-                            for (const fmt of emittedKeys.keys()) {
-                                if (!desiredFmts.has(fmt)) {
-                                    hasStaleActiveFmt = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (hasStaleActiveFmt) emitNoneKey();
-                        if (!emittedEncrypted) emittedKeys.clear();
-                        for (const [fmt, line] of desiredMapKeys) {
-                            if (emittedKeys.get(fmt) !== line) {
-                                output.push(line);
-                                emittedKeys.set(fmt, line);
-                                emittedEncrypted = true;
-                            }
-                        }
-                    }
+                    syncEmittedKeys(desiredMapKeys, { onlyClearIfEncrypted: true });
                     output.push(map.line);
                     emittedMap = map.line;
                     emittedMapKeySig = mapKeySig;
@@ -417,22 +520,19 @@
             const emitKeysForSegment = (origSeq, newSeq) => {
                 if (!mainKeys.size) return;
                 if (mainKeys.size === 1 && mainKeys.get('identity')?.method === 'NONE') {
-                    emitNoneKey(mainKeys.get('identity').line);
+                    syncEmittedKeys([], { noneLine: mainKeys.get('identity').line });
                     adDroppedKey = false;
                     return;
                 }
+                const desiredEntries = [];
                 for (const [fmt, key] of mainKeys) {
                     if (!key.method || key.method === 'NONE') continue;
                     const desired = (key.needsExplicitIv && newSeq !== origSeq)
                         ? withExplicitIv(key.line, origSeq)
                         : key.line;
-                    if (emittedKeys.get(fmt) !== desired || adDroppedKey) {
-                        if (!emittedEncrypted) emittedKeys.clear();
-                        output.push(desired);
-                        emittedKeys.set(fmt, desired);
-                        emittedEncrypted = true;
-                    }
+                    desiredEntries.push([fmt, desired]);
                 }
+                syncEmittedKeys(desiredEntries, { forceReemit: adDroppedKey });
                 adDroppedKey = false;
             };
 
@@ -482,18 +582,15 @@
                         }
                         pendingState.length = 0;
                     }
-                    // Drop ad-segment tags and ad-private state tags; keep only rare custom non-segment tags.
+                    // Drop ad-segment tags; keep only rare custom non-segment tags (PLAYLIST_STATE_TAG is already excluded by parse()).
                     for (const line of item.lines.slice(0, -1)) {
-                        if (KEY_TAG.test(line)) {
-                            const parsedKey = parseKeyTag(line);
-                            if (hasActiveEncryption(mainKeys)) adDroppedKey = true;
-                            adClearedKey = parsedKey.method === 'NONE';
-                        } else if (!SEGMENT_TAG.test(line) && !MAP_TAG.test(line) && !MEDIA_SEQUENCE_TAG.test(line)) {
+                        if (!SEGMENT_TAG.test(line)) {
                             output.push(line);
                         }
                     }
                     seenAnySegment = true;
                     removedSegments++;
+                    droppedSinceLastEmitted = true;
                 } else {
                     const newSeq = outputMediaSeq + BigInt(keptSegments);
                     if (pendingDiscontinuity && emittedSegment) output.push('#EXT-X-DISCONTINUITY');
@@ -546,7 +643,27 @@
                     adClearedKey = false;
 
                     emitKeysForSegment(item.origSeq, newSeq);
-                    output.push(...item.lines);
+                    let linesToEmit = item.lines;
+                    if (item.byteRange) {
+                        if (
+                            item.byteRange.implicit &&
+                            (
+                                droppedSinceLastEmitted ||
+                                lastEmittedUri !== item.where.resolvedUri ||
+                                lastEmittedByteEnd !== item.byteRange.origOffset
+                            )
+                        ) {
+                            linesToEmit = item.lines.slice();
+                            linesToEmit[item.byteRange.tagIndex] = `#EXT-X-BYTERANGE:${item.byteRange.length}@${item.byteRange.origOffset}`;
+                        }
+                        lastEmittedUri = item.where.resolvedUri;
+                        lastEmittedByteEnd = item.byteRange.endOffset;
+                    } else {
+                        lastEmittedUri = item.where.resolvedUri;
+                        lastEmittedByteEnd = null;
+                    }
+                    droppedSinceLastEmitted = false;
+                    output.push(...linesToEmit);
                     seenAnySegment = true;
                     emittedSegment = true;
                     keptSegments++;

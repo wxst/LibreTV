@@ -5,44 +5,19 @@ import {
   applyBaselineSecurityHeaders,
   isNullBodyStatus
 } from '../server-api/proxy-headers.mjs';
+import {
+  ALLOWED_HTML_PATH_SET,
+  ALLOWED_STATIC_PATH_SET,
+  ALLOWED_STATIC_PREFIXES,
+  ENV_INJECTED_HTML_PATH_SET,
+  STATIC_HTML_PATH_SET,
+  isSearchRoute,
+  isStealthMode,
+  isStealthProtectedPath,
+  verifyWebRequestSession
+} from '../server-api/runtime-policy.mjs';
 
 const STATIC_HTML_CACHE_CONTROL = 'public, max-age=300';
-
-// 含 window.__ENV__.PASSWORD = "{{PASSWORD}}" 注入的入口 HTML（需剥离条件请求头并强 no-store）
-const ENV_INJECTED_HTML_PATHS = new Set([
-  '/',
-  '/index.html',
-  '/player.html',
-  '/player',
-  '/diagnostics.html',
-  '/diagnostics'
-]);
-
-// 不含 {{PASSWORD}} 注入的纯静态 HTML（允许 304 协商复用与短缓存，同时保留全套安全头）
-const STATIC_HTML_PATHS = new Set([
-  '/about.html',
-  '/about',
-  '/watch.html',
-  '/watch',
-  '/cast.html',
-  '/cast',
-  '/offline.html',
-  '/offline'
-]);
-
-const ALLOWED_HTML_PATHS = new Set([
-  ...ENV_INJECTED_HTML_PATHS,
-  ...STATIC_HTML_PATHS
-]);
-
-const ALLOWED_STATIC_PATHS = new Set([
-  '/manifest.json',
-  '/robots.txt',
-  '/service-worker.js',
-  '/VERSION.txt'
-]);
-
-const ALLOWED_PREFIXES = ['/js/', '/css/', '/libs/', '/image/', '/download/'];
 
 function applyMiddlewareSecurityHeaders(headers, request, parsedUrl = null, options = {}) {
   return applyBaselineSecurityHeaders(headers, {
@@ -77,17 +52,8 @@ function hasUnsafePathSequence(pathname, decodedPath) {
   return segments.some(seg => seg === '.' || seg.startsWith('.'));
 }
 
-function isSearchRoute(pathname, decodedPath) {
-  return (
-    pathname.startsWith('/s=') &&
-    pathname.length > 3 &&
-    !pathname.slice(3).includes('/') &&
-    !decodedPath.slice(3).includes('/')
-  );
-}
-
 function isEnvInjectedHtmlPath(pathname, decodedPath) {
-  return ENV_INJECTED_HTML_PATHS.has(pathname) || isSearchRoute(pathname, decodedPath);
+  return ENV_INJECTED_HTML_PATH_SET.has(pathname) || isSearchRoute(pathname, decodedPath);
 }
 
 function isAllowedApiPath(pathname, decodedPath) {
@@ -107,7 +73,7 @@ function isAllowedRuntimePath(pathname, decodedPath) {
   if (hasUnsafePathSequence(pathname, decodedPath)) {
     return false;
   }
-  if (ALLOWED_HTML_PATHS.has(pathname) || ALLOWED_STATIC_PATHS.has(pathname)) {
+  if (ALLOWED_HTML_PATH_SET.has(pathname) || ALLOWED_STATIC_PATH_SET.has(pathname)) {
     return true;
   }
   if (isSearchRoute(pathname, decodedPath)) {
@@ -116,15 +82,18 @@ function isAllowedRuntimePath(pathname, decodedPath) {
   if (decodedPath.endsWith('/')) {
     return false;
   }
-  return ALLOWED_PREFIXES.some(prefix => pathname.startsWith(prefix) && pathname.length > prefix.length);
+  return ALLOWED_STATIC_PREFIXES.some(prefix => pathname.startsWith(prefix) && pathname.length > prefix.length);
 }
 
 export async function onRequest(context) {
   const { request, env = {}, next } = context;
+  const stealthMode = isStealthMode(env);
 
   let parsedUrl = null;
   let pathname = null;
   let decodedPath = null;
+  let stealthProtected = false;
+  let verifiedSession = null;
   if (request) {
     try {
       parsedUrl = new URL(request.url);
@@ -159,13 +128,21 @@ export async function onRequest(context) {
     if (!isAllowedRuntimePath(pathname, decodedPath)) {
       return notFoundResponse(request, parsedUrl);
     }
+
+    stealthProtected = stealthMode && isStealthProtectedPath(pathname, decodedPath);
+    if (stealthProtected) {
+      verifiedSession = await verifyWebRequestSession(request, env);
+      if (!verifiedSession.authenticated) {
+        return notFoundResponse(request, parsedUrl);
+      }
+    }
   }
 
   const needsEnvInjection = pathname === null || isEnvInjectedHtmlPath(pathname, decodedPath);
-  const isPureStaticHtml = pathname !== null && STATIC_HTML_PATHS.has(pathname);
+  const isPureStaticHtml = pathname !== null && STATIC_HTML_PATH_SET.has(pathname);
 
   let nextRequest = request;
-  if (request && pathname !== null && needsEnvInjection) {
+  if (request && pathname !== null && (needsEnvInjection || stealthProtected)) {
     const reqHeaders = new Headers(request.headers);
     reqHeaders.delete('if-none-match');
     reqHeaders.delete('if-modified-since');
@@ -184,10 +161,12 @@ export async function onRequest(context) {
 
   if (needsEnvInjection && mediaType === 'text/html' && !emptyStatus) {
     const html = await response.text();
-    const canonicalHash = await resolvePasswordHash({
-      password: env.PASSWORD || '',
-      passwordHash: env.PASSWORD_HASH || ''
-    });
+    const canonicalHash = verifiedSession
+      ? verifiedSession.canonicalHash
+      : await resolvePasswordHash({
+          password: env.PASSWORD || '',
+          passwordHash: env.PASSWORD_HASH || ''
+        });
     // SESSION_SECRET 仅在服务端会话签名/校验阶段使用，不注入 HTML。
     const rendered = renderEnvInjection(html, {
       passwordConfigured: Boolean(canonicalHash)
@@ -198,9 +177,12 @@ export async function onRequest(context) {
     headers.delete('etag');
     headers.delete('last-modified');
     applyMiddlewareSecurityHeaders(headers, request, parsedUrl, {
-      includeNoStore: true,
+      includeNoStore: !stealthProtected,
       contentSecurityPolicy: HTML_CSP
     });
+    if (stealthProtected) {
+      headers.set('Cache-Control', 'private, no-store');
+    }
     return new Response(request?.method === 'HEAD' ? null : rendered, {
       headers,
       status: response.status,
@@ -209,15 +191,17 @@ export async function onRequest(context) {
   }
 
   const headers = new Headers(response.headers);
-  let includeNoStore = response.status >= 400;
+  const isErrorStatus = response.status >= 400;
+  let includeNoStore = isErrorStatus;
   let contentSecurityPolicy = '';
-  if (isPureStaticHtml) {
-    if (response.status === 200 || response.status === 304) {
-      headers.set('Cache-Control', STATIC_HTML_CACHE_CONTROL);
-    }
-    if (mediaType === 'text/html' || response.status === 304) {
-      contentSecurityPolicy = HTML_CSP;
-    }
+  if (stealthProtected && !isErrorStatus) {
+    headers.set('Cache-Control', 'private, no-store');
+    includeNoStore = false;
+  } else if (isPureStaticHtml && (response.status === 200 || response.status === 304)) {
+    headers.set('Cache-Control', STATIC_HTML_CACHE_CONTROL);
+  }
+  if (isPureStaticHtml && (mediaType === 'text/html' || response.status === 304)) {
+    contentSecurityPolicy = HTML_CSP;
   }
   applyMiddlewareSecurityHeaders(headers, request, parsedUrl, { includeNoStore, contentSecurityPolicy });
   if (emptyStatus || request?.method === 'HEAD') {

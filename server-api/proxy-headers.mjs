@@ -1,4 +1,5 @@
 // 零依赖跨运行时代理响应头净化模块：不使用 node:* 内置模块，兼容 Node 20+ 与 Cloudflare Workers。
+import { stripUrlCredentialsAndHash } from './ssrf.mjs';
 
 // 代理返回的内容出现在本站域名下：必须剥离上游可能污染本站源状态、覆写安全头或破坏分块传输的响应头。
 export const DROPPED_PROXY_HEADER_LIST = Object.freeze([
@@ -187,6 +188,69 @@ export function resolveKvCacheTtl(upstreamCacheControl, { maxTtl = 86400, minTtl
     return 0;
   }
   return cap;
+}
+
+export function hasNonIdentityEncoding(contentEncoding) {
+  const raw = Array.isArray(contentEncoding)
+    ? contentEncoding.join(',')
+    : String(contentEncoding || '');
+  return raw
+    .split(',')
+    .map(part => part.trim().toLowerCase())
+    .some(part => part && part !== 'identity');
+}
+
+export function stripTransformedValidators(headers) {
+  if (!headers || typeof headers !== 'object') return headers;
+  const names = ['ETag', 'Content-MD5', 'Accept-Ranges'];
+  if (typeof headers.delete === 'function') {
+    for (const name of names) headers.delete(name);
+    return headers;
+  }
+  if (typeof headers.removeHeader === 'function') {
+    for (const name of names) headers.removeHeader(name);
+    return headers;
+  }
+  for (const key of Object.keys(headers)) {
+    const lower = key.toLowerCase();
+    if (lower === 'etag' || lower === 'content-md5' || lower === 'accept-ranges') {
+      delete headers[key];
+    }
+  }
+  return headers;
+}
+
+/**
+ * 统一解析 `/proxy/<encodedUrl>` 路径：
+ * - 缺少前缀、空载荷或包含未编码 `/` 返回 `{ ok: false, reason: 'not_found' }`；
+ * - 百分号解码失败返回 `{ ok: false, reason: 'invalid_encoding' }`；
+ * - 非 http(s) URL 或解析失败返回 `{ ok: false, reason: 'invalid_url' }`；
+ * - 成功返回 `{ ok: true, targetUrl, rawUrl }`（`targetUrl` 已剥离凭据与 hash）。
+ */
+export function parseProxyTargetPath(pathname) {
+  const raw = String(pathname || '');
+  if (!raw.startsWith('/proxy/')) {
+    return { ok: false, reason: 'not_found', targetUrl: null, rawUrl: null };
+  }
+  const encodedUrl = raw.slice('/proxy/'.length);
+  if (!encodedUrl || encodedUrl.includes('/')) {
+    return { ok: false, reason: 'not_found', targetUrl: null, rawUrl: null };
+  }
+  let decodedUrl;
+  try {
+    decodedUrl = decodeURIComponent(encodedUrl);
+  } catch {
+    return { ok: false, reason: 'invalid_encoding', targetUrl: null, rawUrl: null };
+  }
+  if (!/^https?:\/\//i.test(decodedUrl)) {
+    return { ok: false, reason: 'invalid_url', targetUrl: null, rawUrl: decodedUrl };
+  }
+  try {
+    const targetUrl = stripUrlCredentialsAndHash(decodedUrl).href;
+    return { ok: true, reason: null, targetUrl, rawUrl: decodedUrl };
+  } catch {
+    return { ok: false, reason: 'invalid_url', targetUrl: null, rawUrl: decodedUrl };
+  }
 }
 
 export function getTargetReferer(targetUrl) {
