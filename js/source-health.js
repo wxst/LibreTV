@@ -68,6 +68,13 @@
         return 'http://localhost';
     }
 
+    function isAdultSource(id) {
+        if (String(id || '').startsWith('custom_')) {
+            return Boolean(window.getCustomApiInfo?.(String(id).slice(7))?.isAdult);
+        }
+        return Boolean(sites()[id]?.adult);
+    }
+
     function isYellowFilterOn() {
         if (typeof window.isYellowFilterEnabled === 'function') {
             return window.isYellowFilterEnabled();
@@ -104,6 +111,13 @@
 
     async function fetchWithTimeout(url, options = {}, timeoutMs = 12000, consume = null) {
         const controller = new AbortController();
+        const outerSignal = options?.signal || null;
+        const onOuterAbort = () => controller.abort();
+        if (outerSignal?.aborted) {
+            controller.abort();
+        } else {
+            outerSignal?.addEventListener?.('abort', onOuterAbort, { once: true });
+        }
         const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
         try {
             const response = await fetch(url, {
@@ -116,6 +130,7 @@
             return response;
         } finally {
             clearTimeout(timeoutId);
+            outerSignal?.removeEventListener?.('abort', onOuterAbort);
         }
     }
 
@@ -168,7 +183,9 @@
                 if (response.status === 401) {
                     window.handleAuthExpired?.();
                     await response.body?.cancel?.().catch(() => {});
-                    throw new Error('登录已过期，请重新验证');
+                    const authError = new Error('登录已过期，请重新验证');
+                    authError.status = 401;
+                    throw authError;
                 }
                 if (!response.ok) {
                     await response.body?.cancel?.().catch(() => {});
@@ -223,7 +240,7 @@
         return '';
     }
 
-    async function probePlayableUrl(url) {
+    async function probePlayableUrl(url, signal = null) {
         if (!isPlayableMediaUrl(url)) {
             return { ok: false, message: '未返回可播放链接' };
         }
@@ -242,13 +259,14 @@
                 headers: {
                     Range: 'bytes=0-2048',
                     Accept: isM3u8Target ? 'application/vnd.apple.mpegurl,text/plain,*/*' : '*/*'
-                }
+                },
+                ...(signal ? { signal } : {})
             }, 12000, async response => {
                 let bodyRead = false;
                 try {
                     if (response.status === 401) {
                         window.handleAuthExpired?.();
-                        return { ok: false, message: '登录已过期，请重新验证' };
+                        return { ok: false, status: 401, authExpired: true, message: '登录已过期，请重新验证' };
                     }
                     if (!response.ok) {
                         return { ok: false, message: `m3u8 检测失败: ${response.status}` };
@@ -298,7 +316,7 @@
         return result;
     }
 
-    async function probeSourceHealth(sourceId) {
+    async function probeSourceHealth(sourceId, signal = null) {
         const startedAt = performance.now();
         const result = {
             id: sourceId,
@@ -316,7 +334,39 @@
         };
 
         try {
-            const searchResults = await searchByAPIAndKeyWord(sourceId, PROBE_QUERY, { maxPages: 1 });
+            let searchResults;
+            if (isAdultSource(sourceId)) {
+                const context = typeof window.getApiSearchContext === 'function'
+                    ? window.getApiSearchContext(sourceId)
+                    : (typeof getApiSearchContext === 'function' ? getApiSearchContext(sourceId) : null);
+                const fetchJson = typeof window.fetchVodApiJson === 'function'
+                    ? window.fetchVodApiJson
+                    : (typeof fetchVodApiJson === 'function' ? fetchVodApiJson : null);
+                if (context && fetchJson) {
+                    const headers = window.API_CONFIG?.search?.headers
+                        || (typeof API_CONFIG !== 'undefined' ? API_CONFIG.search?.headers : undefined);
+                    const latestData = await fetchJson(`${context.apiBaseUrl}?ac=videolist&pg=1`, headers, signal);
+                    if (latestData === null && isAuthBlocked()) {
+                        result.authExpired = true;
+                        result.message = '登录已过期，请重新验证';
+                        return finalizeSourceHealthResult(result, startedAt);
+                    }
+                    searchResults = Array.isArray(latestData?.list) ? latestData.list : [];
+                } else {
+                    const fetchLatest = typeof window.fetchLatestByAPI === 'function'
+                        ? window.fetchLatestByAPI
+                        : (typeof fetchLatestByAPI === 'function' ? fetchLatestByAPI : null);
+                    searchResults = fetchLatest ? await fetchLatest(sourceId, 1) : [];
+                }
+            } else {
+                searchResults = await searchByAPIAndKeyWord(sourceId, PROBE_QUERY, { maxPages: 1, ...(signal ? { signal } : {}) });
+            }
+            if (isAuthBlocked()) {
+                window.handleAuthExpired?.();
+                result.authExpired = true;
+                result.message = '登录已过期，请重新验证';
+                return finalizeSourceHealthResult(result, startedAt);
+            }
             result.searchOk = Array.isArray(searchResults) && searchResults.length > 0;
             if (!result.searchOk) {
                 result.message = '搜索无结果或源不可达';
@@ -330,7 +380,7 @@
                 result.message = '资源站配置无效或已删除';
                 return finalizeSourceHealthResult(result, startedAt);
             }
-            const detail = await fetchApiJson(`/api/detail?id=${encodeURIComponent(sample.vod_id)}${detailParams}&_t=${Date.now()}`);
+            const detail = await fetchApiJson(`/api/detail?id=${encodeURIComponent(sample.vod_id)}${detailParams}&_t=${Date.now()}`, signal);
             const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
             result.detailOk = detail?.code === 200 && episodes.length > 0;
             if (!result.detailOk) {
@@ -339,11 +389,17 @@
             }
 
             result.sampleUrl = episodes.find(isPlayableMediaUrl) || episodes[0] || '';
-            const playable = await probePlayableUrl(result.sampleUrl);
+            const playable = await probePlayableUrl(result.sampleUrl, signal);
+            if (playable.authExpired || isAuthBlocked()) {
+                result.authExpired = true;
+            }
             result.playableOk = playable.ok;
             result.message = playable.message;
             return finalizeSourceHealthResult(result, startedAt);
         } catch (error) {
+            if (error?.status === 401 || isAuthBlocked()) {
+                result.authExpired = true;
+            }
             result.message = error?.name === 'AbortError' ? '检测超时' : (error?.message || '检测失败');
             return finalizeSourceHealthResult(result, startedAt);
         }
@@ -359,6 +415,10 @@
     }
 
     async function runSourceHealthCheck(sourceIds = getHealthSourceIds()) {
+        if (isAuthBlocked()) {
+            window.showPasswordModal?.();
+            return null;
+        }
         const checkedAt = new Date().toISOString();
         const sourceList = Array.from(sourceIds || []);
         const button = document.getElementById('sourceHealthButton');
@@ -369,14 +429,45 @@
 
         try {
             return await withSharedProbeLock('diagnostics', async () => {
-                const sources = await utils().mapWithConcurrency(sourceList, SOURCE_HEALTH_CONCURRENCY, probeSourceHealth, (_result, _index, completedSources) => {
+                if (isAuthBlocked()) {
+                    window.showPasswordModal?.();
+                    return null;
+                }
+                let authExpired = false;
+                const runController = typeof AbortController === 'function' ? new AbortController() : null;
+                const triggerAuthAbort = () => {
+                    authExpired = true;
+                    runController?.abort();
+                };
+                const rawSources = await utils().mapWithConcurrency(sourceList, SOURCE_HEALTH_CONCURRENCY, async sourceId => {
+                    if (authExpired || isAuthBlocked()) {
+                        triggerAuthAbort();
+                        return null;
+                    }
+                    const result = await probeSourceHealth(sourceId, runController?.signal || null);
+                    if (result?.authExpired || isAuthBlocked()) {
+                        triggerAuthAbort();
+                        return null;
+                    }
+                    return result;
+                }, (_result, _index, completedSources) => {
+                    if (authExpired || isAuthBlocked()) {
+                        triggerAuthAbort();
+                        return;
+                    }
+                    const validSources = completedSources.filter(Boolean);
                     renderSourceHealthSummary({
                         version: window.SITE_CONFIG?.version || '',
                         checkedAt,
-                        sources: completedSources,
-                        summary: summarizeSourceHealth(completedSources)
+                        sources: validSources,
+                        summary: summarizeSourceHealth(validSources)
                     });
                 });
+                if (authExpired || isAuthBlocked()) {
+                    window.showPasswordModal?.();
+                    return null;
+                }
+                const sources = rawSources.filter(Boolean);
                 const failedSourceIds = sources
                     .filter(source => source?.status === 'failed')
                     .map(source => source.id);
@@ -582,8 +673,11 @@
         const started = performance.now();
         let data = null;
         try {
+            const path = isAdultSource(id)
+                ? '?ac=videolist&pg=1'
+                : (API_CONFIG.search.path + encodeURIComponent(PROBE_QUERY));
             data = await window.fetchVodApiJson(
-                context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(PROBE_QUERY),
+                context.apiBaseUrl + path,
                 API_CONFIG.search.headers,
                 signal
             );
@@ -900,7 +994,7 @@
         let searchMs = 0;
         let lastForbidden = false;
         try {
-            const queries = sites()[id]?.adult ? [null] : BENCHMARK_PROBE_QUERIES;
+            const queries = isAdultSource(id) ? [null] : BENCHMARK_PROBE_QUERIES;
             for (const query of queries) {
                 const path = query === null ? '?ac=videolist&pg=1' : API_CONFIG.search.path + encodeURIComponent(query);
                 const linked = linkBenchmarkSignal(signal, BENCHMARK_PROBE_TIMEOUT_MS);
@@ -943,8 +1037,10 @@
     }
 
     function benchmarkTargetIds() {
-        const adultAllowed = !isYellowFilterOn();
-        return Object.keys(sites()).filter(id => !sites()[id].adult || adultAllowed);
+        const siteMap = sites();
+        const selected = currentSelected();
+        const hadAdult = !isYellowFilterOn() && selected.some(id => siteMap[id]?.adult);
+        return Object.keys(siteMap).filter(id => !siteMap[id].adult || hadAdult);
     }
 
     let benchmarkRunning = null;
@@ -1082,10 +1178,18 @@
     function summaryText(outcome, mode) {
         if (!outcome) return '';
         if (outcome.outage) return mode === 'weekly' ? '' : '当前网络异常，未覆盖原有测速记录。';
-        if (!outcome.changed) return mode === 'weekly' ? '' : '测速完成，当前选择已经是最快的组合。';
-        const added = outcome.added.map(sourceName).join('、');
-        const removed = outcome.removed.map(sourceName).join('、');
-        if (mode === 'weekly') return `每周测速：${outcome.swaps.map(s => `「${sourceName(s.from)}」${s.reason}，已换成「${sourceName(s.to)}」`).join('；')}。`;
+        const siteMap = sites();
+        const yellowFiltered = isYellowFilterOn();
+        const visibleId = id => !yellowFiltered || !siteMap[id]?.adult;
+        if (mode === 'weekly') {
+            const swaps = (outcome.swaps || []).filter(s => visibleId(s.from) && visibleId(s.to));
+            if (!swaps.length) return '';
+            return `每周测速：${swaps.map(s => `「${sourceName(s.from)}」${s.reason}，已换成「${sourceName(s.to)}」`).join('；')}。`;
+        }
+        if (!outcome.changed) return '测速完成，当前选择已经是最快的组合。';
+        const added = (outcome.added || []).filter(visibleId).map(sourceName).join('、');
+        const removed = (outcome.removed || []).filter(visibleId).map(sourceName).join('、');
+        if (!added && !removed) return '测速完成，当前选择已经是最快的组合。';
         const lead = mode === 'first-run' ? '已按你的网络选好最快的资源站' : '已选上最快的资源站';
         return `${lead}${added ? `：新增 ${added}` : ''}${removed ? `；取消 ${removed}` : ''}。`;
     }
@@ -1095,8 +1199,10 @@
         if (!box) return;
         const store = readJson(BENCHMARK_STORE_KEY, {});
         const text = summaryText(outcome, mode);
+        const siteMap = sites();
+        const yellowFiltered = isYellowFilterOn();
         const rows = Object.entries(store?.results || {})
-            .filter(([id]) => sites()[id])
+            .filter(([id]) => siteMap[id] && (!yellowFiltered || !siteMap[id].adult))
             .sort(([a, ra], [b, rb]) => speedScore(rb) - speedScore(ra) || sourceName(a).localeCompare(sourceName(b)))
             .map(([id, result]) => {
                 const picked = currentSelected().includes(id);
@@ -1112,7 +1218,7 @@
             event.stopPropagation();
             if (undo()) window.showToast?.('已恢复到调整前的资源站选择', 'info');
         });
-        if (outcome?.changed && mode !== 'manual') window.showToast?.(text, 'success');
+        if (outcome?.changed && mode !== 'manual' && text) window.showToast?.(text, 'success');
     }
 
     async function runBenchmarkFromButton(button) {
@@ -1146,30 +1252,43 @@
 
     // ---- 4. Single Startup Scheduler ----
 
+    let automaticScheduled = false;
+
     function scheduleAutomatic() {
-        if (!document.getElementById('apiCheckboxes')) return;
-        setTimeout(() => {
-            if (navigator.onLine === false || isAuthBlocked()) return;
-            const store = readJson(BENCHMARK_STORE_KEY, null);
-            const benchmarkTask = !store?.at
-                ? optimize({ mode: 'first-run' }).catch(error => {
-                    console.warn('自动优选失败:', error);
-                    return null;
-                })
-                : Date.now() - store.at > WEEK_MS
-                    ? optimize({ mode: 'weekly' }).catch(error => {
-                        console.warn('每周测速失败:', error);
+        if (automaticScheduled || !document.getElementById('apiCheckboxes')) return;
+        automaticScheduled = true;
+        let timerQueued = false;
+        const queueRun = () => {
+            if (timerQueued) return;
+            timerQueued = true;
+            setTimeout(() => {
+                if (navigator.onLine === false || isAuthBlocked()) return;
+                const store = readJson(BENCHMARK_STORE_KEY, null);
+                const benchmarkTask = !store?.at
+                    ? optimize({ mode: 'first-run' }).catch(error => {
+                        console.warn('自动优选失败:', error);
                         return null;
                     })
-                    : Promise.resolve(null);
-            void benchmarkTask.then(outcome => {
-                if (navigator.onLine === false || isAuthBlocked()) return;
-                if (outcome && !outcome.aborted && !outcome.outage && syncHistoryFromBenchmark(outcome.results)) {
-                    return;
-                }
-                void runAutopilot().catch(error => console.warn('资源站自动体检失败:', error));
-            });
-        }, FIRST_RUN_DELAY_MS);
+                    : Date.now() - store.at > WEEK_MS
+                        ? optimize({ mode: 'weekly' }).catch(error => {
+                            console.warn('每周测速失败:', error);
+                            return null;
+                        })
+                        : Promise.resolve(null);
+                void benchmarkTask.then(outcome => {
+                    if (navigator.onLine === false || isAuthBlocked()) return;
+                    if (outcome && !outcome.aborted && !outcome.outage && syncHistoryFromBenchmark(outcome.results)) {
+                        return;
+                    }
+                    void runAutopilot().catch(error => console.warn('资源站自动体检失败:', error));
+                });
+            }, FIRST_RUN_DELAY_MS);
+        };
+        if (typeof window.whenAuthReady === 'function') {
+            window.whenAuthReady(queueRun);
+        } else {
+            queueRun();
+        }
     }
 
     function start() {

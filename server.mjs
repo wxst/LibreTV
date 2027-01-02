@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { stripUrlCredentialsAndHash } from './server-api/ssrf.mjs';
+import { isPrivateAddress } from './server-api/ssrf.mjs';
 import {
   applyProxyCorsHeaders,
   buildProxyCorsHeaders,
@@ -30,7 +30,9 @@ import {
   buildProxyCacheControl,
   getTargetReferer,
   isActiveContentMediaType,
-  isUpstreamAuthStatus
+  isUpstreamAuthStatus,
+  parseProxyTargetPath,
+  stripTransformedValidators
 } from './server-api/proxy-headers.mjs';
 import {
   attachConnectRejector,
@@ -52,13 +54,13 @@ import {
   isM3u8ContentType,
   isM3u8Payload,
   rewriteM3u8Playlist,
+  samplePrefixBytes,
   toProxyUrl
 } from './server-api/hls-rewrite.mjs';
 import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   resolvePasswordHash,
-  parseCookies,
   createSessionToken,
   verifySessionToken,
   verifyPasswordInput,
@@ -66,6 +68,16 @@ import {
   buildClearCookieHeader,
   renderEnvInjection
 } from './server-api/auth.mjs';
+import {
+  ALLOWED_ROOT_FILE_SET,
+  ALLOWED_STATIC_DIR_SET,
+  STEALTH_ROOT_FILE_SET,
+  isSearchRoute,
+  parseBooleanEnv,
+  shouldEmitLogoutClearCookie,
+  stealthErrorText,
+  verifySessionFromCookieHeader
+} from './server-api/runtime-policy.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -121,10 +133,6 @@ function parseNonNegativeInt(raw, fallback) {
 function parsePositiveInt(raw, fallback) {
   const value = Number.parseInt(String(raw ?? ''), 10);
   return Number.isInteger(value) && value > 0 ? value : fallback;
-}
-
-function parseBooleanEnv(raw) {
-  return ['1', 'true', 'yes', 'on'].includes(String(raw ?? '').trim().toLowerCase());
 }
 
 function parseCookieSecureSetting(raw) {
@@ -199,15 +207,7 @@ const STATIC_COMPRESS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const STATIC_COMPRESS_CACHE_MAX_ENTRIES = 64;
 const COMPRESSIBLE_STATIC_EXTS = new Set(['.js', '.mjs', '.css', '.html', '.json', '.map', '.svg', '.xml', '.txt']);
 const SENSITIVE_QUERY_PARAM_RE = /^(?:x[-_]?)?(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|secret|password|passwd|sig|signature)$/i;
-const STEALTH_ROOT_FILES = new Set([
-  'VERSION.txt',
-  'about.html',
-  'manifest.json',
-  'cast.html',
-  'watch.html',
-  'offline.html',
-  'service-worker.js'
-]);
+const STEALTH_ROOT_FILES = STEALTH_ROOT_FILE_SET;
 
 const brotliCompressAsync = promisify(zlib.brotliCompress);
 const gzipAsync = promisify(zlib.gzip);
@@ -317,7 +317,7 @@ const canonicalHash = await resolvePasswordHash({
 });
 
 function errorText(defaultMessage, neutralMessage) {
-  return config.stealthMode ? neutralMessage : defaultMessage;
+  return stealthErrorText(config.stealthMode, defaultMessage, neutralMessage);
 }
 
 function sanitizeUrlForLog(rawUrl) {
@@ -405,6 +405,16 @@ function isInternalUpstreamHost(rawHost) {
     if (config.trustProxy.mode === 'list' && net.isIP(hostname) && isTrustedProxyAddress(hostname)) {
       return true;
     }
+    if (config.trustProxy.mode === 'always' && net.isIP(hostname) && isPrivateAddress(hostname)) {
+      return true;
+    }
+    if (
+      (config.trustProxy.mode === 'always' || config.trustProxy.mode === 'list') &&
+      !net.isIP(hostname) &&
+      !/[.:]/.test(hostname)
+    ) {
+      return true;
+    }
     return false;
   } catch {
     return true;
@@ -413,9 +423,8 @@ function isInternalUpstreamHost(rawHost) {
 
 function getExpectedRequestOrigin(req) {
   const rawHost = String(req.headers.host || '').trim();
-  const explicitTrustProxy = config.trustProxy.mode === 'list' || config.trustProxy.mode === 'always';
   let host = rawHost;
-  if (explicitTrustProxy && isTrustedProxy(req) && isInternalUpstreamHost(rawHost)) {
+  if (isTrustedProxy(req) && isInternalUpstreamHost(rawHost)) {
     const xfh = String(req.headers['x-forwarded-host'] || '').trim();
     if (xfh) {
       const parts = xfh.split(',').map(part => part.trim()).filter(Boolean);
@@ -440,11 +449,13 @@ function shouldSetSecureCookie(req) {
 }
 
 async function hasValidSession(req) {
-  if (!canonicalHash) return false;
-  const cookies = parseCookies(req.headers.cookie || '');
-  const token = cookies[SESSION_COOKIE_NAME];
-  if (!token) return false;
-  return verifySessionToken(token, canonicalHash, Date.now(), config.sessionSecret);
+  const { authenticated } = await verifySessionFromCookieHeader(req.headers.cookie || '', {
+    canonicalHash,
+    sessionSecret: config.sessionSecret,
+    cookieName: SESSION_COOKIE_NAME,
+    verifyToken: verifySessionToken
+  });
+  return authenticated;
 }
 
 function applySecurityHeaders(req, res) {
@@ -666,9 +677,7 @@ function proxyResponseHeaders(upstreamHeaders, {
 
   // 响应体经过解压、M3U8 改写或 ?probe=1 截断后，原强验证器与字节范围声明已失效（RFC 9110 §8.8.3）
   if (isCompressed || isM3u8 || probe) {
-    delete headers.etag;
-    delete headers['content-md5'];
-    delete headers['accept-ranges'];
+    stripTransformedValidators(headers);
   }
 
   const declaredLength = parseDeclaredContentLength(upstreamHeaders?.['content-length']);
@@ -695,21 +704,6 @@ function proxyResponseHeaders(upstreamHeaders, {
   });
   headers['content-security-policy'] = PROXY_CONTENT_SECURITY_POLICY;
   return applyProxyCorsHeaders(headers, proxyCorsHeaders);
-}
-
-function readSniffSample(chunks, limit = M3U8_SNIFF_LIMIT) {
-  if (chunks.length === 1) return chunks[0];
-  const sample = Buffer.allocUnsafe(limit);
-  let offset = 0;
-  for (const chunk of chunks) {
-    const copyLen = Math.min(chunk.length, limit - offset);
-    if (copyLen > 0) {
-      chunk.copy(sample, offset, 0, copyLen);
-      offset += copyLen;
-    }
-    if (offset >= limit) break;
-  }
-  return offset === limit ? sample : sample.subarray(0, offset);
 }
 
 function shouldRetryProxyError(error, statusCode, signal) {
@@ -1102,7 +1096,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     if (mode === 'sniff') {
       bufferedChunks.push(chunk);
       bufferedBytes += chunk.length;
-      const verdict = inspectM3u8Prefix(readSniffSample(bufferedChunks));
+      const verdict = inspectM3u8Prefix(samplePrefixBytes(bufferedChunks, M3U8_SNIFF_LIMIT));
       if (verdict === 'yes') {
         mode = 'buffer_m3u8';
         if (bufferedBytes > m3u8MaxBytes || (!isCompressed && declaredLength !== null && declaredLength > m3u8MaxBytes)) {
@@ -1228,18 +1222,9 @@ function fetchBinary(url, options = {}) {
 }
 
 // 严格静态资源白名单：仅允许显式公开的目录与根文件，拒绝路径穿越、点文件、尾随斜杠及服务端源码/配置。
-const ALLOWED_STATIC_DIRS = new Set(['css', 'js', 'libs', 'image', 'download']);
+const ALLOWED_STATIC_DIRS = ALLOWED_STATIC_DIR_SET;
 const LONG_CACHE_DIRS = new Set(['libs', 'image']);
-const ALLOWED_ROOT_FILES = new Set([
-  'about.html',
-  'cast.html',
-  'watch.html',
-  'offline.html',
-  'manifest.json',
-  'service-worker.js',
-  'robots.txt',
-  'VERSION.txt'
-]);
+const ALLOWED_ROOT_FILES = ALLOWED_ROOT_FILE_SET;
 
 const MIME_TYPES = {
   '.apk': 'application/vnd.android.package-archive',
@@ -1616,19 +1601,16 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       return;
     }
 
-    const encodedUrl = rawPathname.slice('/proxy/'.length);
-    if (!encodedUrl || encodedUrl.includes('/')) {
-      sendNotFound(req, res, proxyNoStoreHeaders);
+    const parsedTarget = parseProxyTargetPath(rawPathname);
+    if (!parsedTarget.ok) {
+      if (parsedTarget.reason === 'not_found') {
+        sendNotFound(req, res, proxyNoStoreHeaders);
+      } else {
+        sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), proxyNoStoreHeaders);
+      }
       return;
     }
-
-    let targetUrl;
-    try {
-      targetUrl = decodeURIComponent(encodedUrl);
-    } catch {
-      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), proxyNoStoreHeaders);
-      return;
-    }
+    const targetUrl = parsedTarget.rawUrl;
 
     const probe = searchParams.get('probe') === '1';
     const rawRange = String(req.headers.range || '');
@@ -1648,7 +1630,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       return;
     }
 
-    const sanitizedTargetUrl = stripUrlCredentialsAndHash(targetUrl).href;
+    const sanitizedTargetUrl = parsedTarget.targetUrl;
     log(`代理请求: ${sanitizeUrlForLog(sanitizedTargetUrl)}`);
 
     const maxRetries = config.maxRetries;
@@ -1771,7 +1753,7 @@ async function handleRequest(req, res) {
     rawPathname === '/index.html' ||
     rawPathname === '/player.html' ||
     rawPathname === '/diagnostics.html' ||
-    (rawPathname.startsWith('/s=') && rawPathname.length > 3 && !rawPathname.slice(3).includes('/'))
+    isSearchRoute(rawPathname)
   )) {
     const isPlayer = rawPathname === '/player.html';
     const isDiagnostics = rawPathname === '/diagnostics.html';
@@ -1942,9 +1924,8 @@ async function handleRequest(req, res) {
       sendJson(req, res, 403, { ok: false, error: errorText('拒绝跨站退出登录请求', 'Forbidden') }, { 'Cache-Control': 'no-store' });
       return;
     }
-    const cookies = parseCookies(req.headers.cookie || '');
     const headers = { 'Cache-Control': 'no-store' };
-    if (!config.stealthMode || Boolean(cookies[SESSION_COOKIE_NAME])) {
+    if (shouldEmitLogoutClearCookie({ stealthMode: config.stealthMode, cookieHeader: req.headers.cookie || '' })) {
       headers['Set-Cookie'] = buildClearCookieHeader({ secure: shouldSetSecureCookie(req) });
     }
     sendJson(req, res, 200, { ok: true }, headers);

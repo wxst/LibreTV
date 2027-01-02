@@ -119,8 +119,22 @@
             outerSignal?.removeEventListener?.('abort', onOuterAbort);
         }
     }
+    function createAbortError() {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        return err;
+    }
+
+    function resetDetailController(session) {
+        if (!session) return null;
+        session.detailController?.abort?.();
+        const controller = new AbortController();
+        session.detailController = controller;
+        return controller;
+    }
+
     async function discover(session) {
-        const signal = session.abortController?.signal;
+        const signal = session.discoverController?.signal;
         const selected = read('selectedAPIs', DEFAULT_SELECTED_APIS);
         const protectedContent = typeof window.isYellowFilterEnabled === 'function'
             ? window.isYellowFilterEnabled()
@@ -158,9 +172,9 @@
             const version = versions ? '' : window.LibreExperience?.versionLabel(item) || '';
             button.textContent = `${info.title} · ${info.year || '年份未知'} · ${info.kind === 'tv' ? '剧集' : info.kind === 'movie' ? '电影' : '类型待确认'}${versions ? '' : ' · ' + name(item.source_code)}${version ? ' · ' + version : ''}`;
             button.onclick = () => {
-                if (session.choiceResolve) {
+                if (session.choiceResolve || (session.preparing && !session.stopped)) {
                     session.forced = item;
-                    session.choiceResolve(item);
+                    session.choiceResolve?.(item);
                 } else {
                     open({ title: info.title || session.request.title, year: info.year, kind: info.kind, source: item.source_code, id: item.vod_id });
                 }
@@ -179,6 +193,7 @@
         if (typeof window.fetchVodDetail === 'function') {
             detail = await window.fetchVodDetail(item.source_code, item.vod_id, { signal: outerSignal, timeoutMs: 8000 });
         } else {
+            if (outerSignal?.aborted) throw createAbortError();
             const params = getDetailApiParamsForSource(item.source_code);
             if (!params) throw new Error('API配置无效');
             const controller = new AbortController();
@@ -213,7 +228,8 @@
     }
     async function select(item, session, resume = session.history) {
         const token = requestToken;
-        const detail = await detailFor(item, session.abortController?.signal);
+        const detailController = resetDetailController(session);
+        const detail = await detailFor(item, detailController?.signal);
         if (token !== requestToken) throw new Error('已改为手动选择');
         let index = resume?.singleMovie && detail.episodes.length === 1 ? 0 : episodeIndex(detail, item, resume);
         if (index < 0 && session.preparing) {
@@ -267,7 +283,7 @@
         if (params.get('quick') !== '1') return true;
         if (state?.preparing) return false;
         const request = Object.fromEntries(['title', 'year', 'kind', 'id', 'source'].map(key => [key, params.get(key) || '']));
-        const session = { request, items: [], history: findHistory(read('viewingHistory', []), request), preparing: true, manual: false, played: false, retries: 0, tried: new Set(), abortController: new AbortController() };
+        const session = { request, items: [], history: findHistory(read('viewingHistory', []), request), preparing: true, manual: false, stopped: false, played: false, retries: 0, tried: new Set(), discoverController: new AbortController(), detailController: null };
         state = session;
         setStatus('正在寻找播放资源…');
         const videoTitleEl = document.getElementById('videoTitle');
@@ -296,17 +312,23 @@
                     session.manual = true;
                     setStatus('找到不同版本，请确认要观看的作品');
                     item = await waitForChoice(session, true);
+                    if (session.stopped) { session.preparing = false; return false; }
                     confirmed = true;
                 } else item = window.LibreExperience?.chooseCandidate(session.items, request, read('viewingHistory', [])) || session.items[0];
             }
         }
         if (session.manual && !confirmed) item = null;
         for (;;) {
-            if (session.manual && !item) item = await waitForChoice(session);
+            if (session.stopped) { session.preparing = false; return false; }
+            if (session.manual && !item) {
+                item = await waitForChoice(session);
+                if (session.stopped) { session.preparing = false; return false; }
+            }
             if (!item) {
                 session.manual = true;
                 setStatus(session.items.length ? '暂未找到可自动播放的资源，请手动选择' : '未找到可用片源，可返回首页换个片名搜索');
                 item = await waitForChoice(session);
+                if (session.stopped) { session.preparing = false; return false; }
             }
             session.tried.add(`${item.source_code}:${item.vod_id}`);
             try {
@@ -326,21 +348,37 @@
             } catch (error) {
                 if (error?.status === 401) {
                     session.manual = true;
+                    session.stopped = true;
                     session.preparing = false;
-                    session.abortController?.abort();
+                    session.discoverController?.abort();
+                    session.detailController?.abort();
                     setStatus('登录已过期，请重新验证');
                     return false;
                 }
-                if (error?.name === 'AbortError' || session.abortController?.signal?.aborted) {
-                    if (!session.manual) {
-                        session.manual = true;
-                        setStatus('已取消自动选择，请选择资源或返回首页');
+                if (session.stopped) {
+                    session.preparing = false;
+                    return false;
+                }
+                if (error?.name === 'AbortError' || session.detailController?.signal?.aborted || error?.message === '已改为手动选择') {
+                    if (session.manual && !session.stopped) {
+                        item = null;
+                        continue;
                     }
+                    session.manual = true;
+                    setStatus('已取消自动选择，请选择资源或返回首页');
                     session.preparing = false;
                     return false;
                 }
                 await session.discovery;
-                if (session.abortController?.signal?.aborted) {
+                if (session.stopped) {
+                    session.preparing = false;
+                    return false;
+                }
+                if (session.detailController?.signal?.aborted) {
+                    if (session.manual) {
+                        item = null;
+                        continue;
+                    }
                     session.preparing = false;
                     return false;
                 }
@@ -352,16 +390,34 @@
             }
         }
     }
-    function stop() {
+    function abortActiveSelection(markStopped) {
         clearTimeout(startupTimer);
         requestToken++;
         if (state) {
             state.manual = true;
-            state.abortController?.abort();
+            state.discoverController?.abort();
+            state.detailController?.abort();
+            if (markStopped) {
+                state.stopped = true;
+                if (state.choiceResolve) {
+                    const resolve = state.choiceResolve;
+                    state.choiceResolve = null;
+                    resolve(null);
+                }
+                if (state.episodeResolve) {
+                    const resolve = state.episodeResolve;
+                    state.episodeResolve = null;
+                    state.choosingEpisode = false;
+                    resolve(-1);
+                }
+            }
         }
     }
+    function stop() {
+        abortActiveSelection(true);
+    }
     function manual() {
-        stop();
+        abortActiveSelection(false);
         if (state?.episodeResolve) { state.episodeResolve(-1); state.choosingEpisode = false; }
         if (state?.preparing) { setStatus('请选择资源'); renderChoices(state); }
         else window.showSwitchResourceModal?.();
@@ -438,7 +494,7 @@
             hasPlayed = true;
             if (state) {
                 state.played = true;
-                state.abortController?.abort();
+                state.discoverController?.abort();
             }
             clearTimeout(startupTimer);
             setStatus('播放中');

@@ -434,7 +434,7 @@ test('V02: non-WebKit playEpisode avoids art.switch, uses monotonic token, prese
   assert.equal(rateApplies, 1);
 });
 
-test('V03: #modal and .player-interrupted-notice carry data-video-interactive, #passwordModal is z-[80], and shared selector excludes clicks/touchmoves', async () => {
+test('V03: #modal and .player-interrupted-notice carry data-video-interactive, #passwordModal is z-[10010], and shared selector excludes clicks/touchmoves', async () => {
   const [html, css, enhSrc, playerSrc, mobileSrc] = await Promise.all([
     read('player.html'),
     read('css/player.css'),
@@ -444,8 +444,8 @@ test('V03: #modal and .player-interrupted-notice carry data-video-interactive, #
   ]);
 
   assert.match(html, /<div id="modal"[^>]*data-video-interactive="true"/);
-  assert.match(html, /<div id="passwordModal"[^>]*z-\[80\]/);
-  assert.match(css, /#passwordModal\s*\{\s*z-index:\s*80;\s*\}/);
+  assert.match(html, /<div id="passwordModal"[^>]*z-\[10010\]/);
+  assert.match(css, /#passwordModal\s*\{\s*z-index:\s*10010;\s*\}/);
 
   // Build real fake DOM hierarchy for surface capture + mobile fullscreen touch layer
   const playerEl = createFakeElement('div', { classes: ['art-video-player', 'mobile-fullscreen-interaction'] });

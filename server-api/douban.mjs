@@ -516,8 +516,12 @@ async function isTitlePlayable(item, fetchText, outerSignal, deadlineMs) {
       yearSlack: 1,
       graceMs: 0
     });
-    if (!groups.length) return false;
-    return groups.some(group => {
+    if (outerSignal?.aborted) return null;
+    if (!groups.length) {
+      if (signal?.aborted || Date.now() >= deadlineMs) return null;
+      return false;
+    }
+    const matched = groups.some(group => {
       const nameOk = group.some(entry => {
         const entryNorm = catalog.normalizeTitle(entry.vod_name);
         return (
@@ -533,8 +537,18 @@ async function isTitlePlayable(item, fetchText, outerSignal, deadlineMs) {
         return !entryYear || Math.abs(entryYear - itemYear) <= 1;
       });
     });
-  } catch {
-    if (Date.now() >= deadlineMs || outerSignal?.aborted) return null;
+    if (matched) return true;
+    if (signal?.aborted || outerSignal?.aborted || Date.now() >= deadlineMs) return null;
+    return false;
+  } catch (error) {
+    if (
+      signal?.aborted ||
+      outerSignal?.aborted ||
+      Date.now() >= deadlineMs ||
+      error?.code === 'upstream_unavailable'
+    ) {
+      return null;
+    }
     return false;
   } finally {
     cleanup();

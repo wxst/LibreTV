@@ -82,6 +82,40 @@ function resolveProxyProbeTarget() {
     return null;
 }
 
+let activeProxyController = null;
+
+async function readProxyResponseHead(response, maxBytes = 512) {
+    if (response?.body?.getReader) {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+            while (total < maxBytes) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (!value?.length) continue;
+                const slice = value.subarray(0, maxBytes - total);
+                chunks.push(slice);
+                total += slice.length;
+            }
+        } finally {
+            await reader.cancel().catch(() => {});
+        }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+            merged.set(chunk, offset);
+            offset += chunk.length;
+        }
+        return { text: new TextDecoder().decode(merged), truncated: total >= maxBytes };
+    }
+    if (typeof response?.text === 'function') {
+        const raw = String(await response.text());
+        return { text: raw.slice(0, maxBytes), truncated: raw.length > maxBytes };
+    }
+    return { text: '', truncated: false };
+}
+
 async function getProxyDiagnostic(authReady = true) {
     if (!authReady) {
         return { state: 'warn', detail: '请先完成密码配置与会话验证后再检测代理' };
@@ -91,6 +125,7 @@ async function getProxyDiagnostic(authReady = true) {
         return { state: 'warn', detail: '未找到可用于探测的活动数据源，可通过 ?probeUrl= 指定或点击“检测源”' };
     }
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    if (controller) activeProxyController = controller;
     const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
     try {
         const target = '/proxy/' + encodeURIComponent(probe.url);
@@ -102,8 +137,33 @@ async function getProxyDiagnostic(authReady = true) {
             ...(controller ? { signal: controller.signal } : {})
         });
         if (response.ok) {
+            const contentType = response.headers?.get?.('Content-Type') || '';
+            const { text, truncated } = await readProxyResponseHead(response, 512);
+            const head = text.replace(/^\uFEFF?\s*/, '');
+            if (/text\/html/i.test(contentType) || /^(?:<!doctype\s+html|<html\b|<head\b|<body\b)/i.test(head)) {
+                return { state: 'warn', detail: `代理探测 ${probe.label} 返回了 HTML 页面（可能是错误页或校验页）` };
+            }
+            if (!head) {
+                return { state: 'warn', detail: `代理探测 ${probe.label} 返回空响应` };
+            }
+            if (truncated) {
+                if (!head.startsWith('{') || !/"list"\s*:/.test(head)) {
+                    return { state: 'warn', detail: `代理探测 ${probe.label} 未返回有效的 JSON 列表` };
+                }
+            } else {
+                let parsed;
+                try {
+                    parsed = JSON.parse(head);
+                } catch {
+                    return { state: 'warn', detail: `代理探测 ${probe.label} 返回非 JSON 内容` };
+                }
+                if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.list)) {
+                    return { state: 'warn', detail: `代理探测 ${probe.label} 未返回有效的 list 数据` };
+                }
+            }
             return { state: 'ok', detail: `代理可访问（${probe.label}），HTTP ${response.status}` };
         }
+        await response.body?.cancel?.().catch(() => {});
         if (response.status === 401) {
             return { state: 'warn', detail: '代理返回 HTTP 401（请先登录验证会话）' };
         }
@@ -113,6 +173,7 @@ async function getProxyDiagnostic(authReady = true) {
         return { state: 'fail', detail: message };
     } finally {
         if (timeoutId !== null) clearTimeout(timeoutId);
+        if (controller && activeProxyController === controller) activeProxyController = null;
     }
 }
 
@@ -146,35 +207,66 @@ function getSourceDiagnostic() {
 
 let activeDiagnosticsPromise = null;
 let lastDiagnosticsAuthKey = null;
+let pendingDiagnostics = false;
+let pendingForce = false;
+let pendingFromEvent = null;
+let refreshSeq = 0;
 
-async function renderDiagnostics(options = {}) {
+async function runDiagnosticsPass(options, seq) {
     const force = Boolean(options?.force);
+    if (typeof window.waitForPasswordReady === 'function') {
+        await window.waitForPasswordReady();
+    }
+
+    const password = await getPasswordDiagnostic();
+    if (seq !== refreshSeq) return;
+    const authKey = `${password.state}:${password.detail}`;
+    if (!force && options?.fromEvent === 'passwordVerified' && lastDiagnosticsAuthKey === authKey) {
+        return;
+    }
+    setDiagnosticStatus('password-status', '密码保护', password.state, password.detail);
+
+    const proxy = await getProxyDiagnostic(password.state === 'ok');
+    if (seq !== refreshSeq) return;
+    setDiagnosticStatus('proxy-status', '代理状态', proxy.state, proxy.detail);
+
+    const pwa = await getPwaDiagnostic();
+    if (seq !== refreshSeq) return;
+    setDiagnosticStatus('pwa-status', 'PWA 状态', pwa.state, pwa.detail);
+
+    const source = getSourceDiagnostic();
+    setDiagnosticStatus('source-status', '源健康', source.state, source.detail);
+    lastDiagnosticsAuthKey = authKey;
+    window.renderSourceHealthSummary?.();
+}
+
+function renderDiagnostics(options = {}) {
+    const force = Boolean(options?.force);
+    const fromEvent = options?.fromEvent || null;
     if (activeDiagnosticsPromise) {
+        pendingDiagnostics = true;
+        pendingForce = pendingForce || force;
+        if (force) {
+            pendingFromEvent = fromEvent;
+        } else if (fromEvent === 'passwordVerified' || !pendingFromEvent) {
+            pendingFromEvent = fromEvent;
+        }
+        refreshSeq++;
+        activeProxyController?.abort();
         return activeDiagnosticsPromise;
     }
 
     activeDiagnosticsPromise = (async () => {
-        if (typeof window.waitForPasswordReady === 'function') {
-            await window.waitForPasswordReady();
+        let nextOptions = { force, fromEvent };
+        for (;;) {
+            pendingDiagnostics = false;
+            pendingForce = false;
+            pendingFromEvent = null;
+            const seq = ++refreshSeq;
+            await runDiagnosticsPass(nextOptions, seq);
+            if (!pendingDiagnostics) break;
+            nextOptions = { force: pendingForce, fromEvent: pendingFromEvent };
         }
-
-        const password = await getPasswordDiagnostic();
-        const authKey = `${password.state}:${password.detail}`;
-        if (!force && options?.fromEvent === 'passwordVerified' && lastDiagnosticsAuthKey === authKey) {
-            return;
-        }
-        lastDiagnosticsAuthKey = authKey;
-        setDiagnosticStatus('password-status', '密码保护', password.state, password.detail);
-
-        const proxy = await getProxyDiagnostic(password.state === 'ok');
-        setDiagnosticStatus('proxy-status', '代理状态', proxy.state, proxy.detail);
-
-        const pwa = await getPwaDiagnostic();
-        setDiagnosticStatus('pwa-status', 'PWA 状态', pwa.state, pwa.detail);
-
-        const source = getSourceDiagnostic();
-        setDiagnosticStatus('source-status', '源健康', source.state, source.detail);
-        window.renderSourceHealthSummary?.();
     })().finally(() => {
         activeDiagnosticsPromise = null;
     });

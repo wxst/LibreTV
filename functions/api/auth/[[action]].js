@@ -1,14 +1,11 @@
 import {
-  SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   buildClearCookieHeader,
   buildSetCookieHeader,
-  parseCookies,
   resolvePasswordHash,
   sha256Hex,
   createSessionToken,
-  verifyPasswordInput,
-  verifySessionToken
+  verifyPasswordInput
 } from '../../../server-api/auth.mjs';
 import {
   isAllowedLogoutOrigin,
@@ -20,6 +17,12 @@ import {
   createRateLimiter,
   pruneWindow
 } from '../../../server-api/rate-limit.mjs';
+import {
+  isStealthMode,
+  shouldEmitLogoutClearCookie,
+  stealthErrorText,
+  verifyWebRequestSession
+} from '../../../server-api/runtime-policy.mjs';
 
 const MAX_LOGIN_BODY_BYTES = 4096;
 const LOGIN_LIMIT_MAX_FAILS = 15;
@@ -116,24 +119,18 @@ export async function onRequest(context) {
   const action = getAction(params, url.pathname);
   const secure = isHttpsWebRequest(request, url);
   const sessionSecret = typeof env.SESSION_SECRET === 'string' ? env.SESSION_SECRET.trim() : '';
+  const stealthMode = isStealthMode(env);
+  const errorText = (defaultMessage, neutralMessage) => stealthErrorText(stealthMode, defaultMessage, neutralMessage);
 
   if (action === 'status') {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return jsonResponse({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' }, { secure });
     }
-    const canonicalHash = await resolvePasswordHash({
-      password: env.PASSWORD || '',
-      passwordHash: env.PASSWORD_HASH || ''
-    });
-    const cookies = parseCookies(request.headers.get('Cookie') || '');
-    const token = cookies[SESSION_COOKIE_NAME] || '';
-    const authenticated = Boolean(
-      canonicalHash && token && await verifySessionToken(token, canonicalHash, Date.now(), sessionSecret)
-    );
-    return jsonResponse({
-      configured: Boolean(canonicalHash),
-      authenticated
-    }, 200, {}, { head: request.method === 'HEAD', secure });
+    const { configured, authenticated } = await verifyWebRequestSession(request, env);
+    const payload = stealthMode && authenticated
+      ? { configured, authenticated, stealth: true }
+      : { configured, authenticated };
+    return jsonResponse(payload, 200, {}, { head: request.method === 'HEAD', secure });
   }
 
   if (action === 'login') {
@@ -145,12 +142,12 @@ export async function onRequest(context) {
       passwordHash: env.PASSWORD_HASH || ''
     });
     if (!canonicalHash) {
-      return jsonResponse({ ok: false, error: '未配置访问密码' }, 503, {}, { secure });
+      return jsonResponse({ ok: false, error: errorText('未配置访问密码', 'Service Unavailable') }, 503, {}, { secure });
     }
 
     const mediaType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
     if (mediaType !== 'application/json') {
-      return jsonResponse({ ok: false, error: 'Content-Type 必须为 application/json' }, 415, {}, { secure });
+      return jsonResponse({ ok: false, error: errorText('Content-Type 必须为 application/json', 'Unsupported Media Type') }, 415, {}, { secure });
     }
 
     const clientIp = getClientIp(request);
@@ -159,7 +156,7 @@ export async function onRequest(context) {
     const now = Date.now();
     const limitState = await checkLoginLimit(clientIp, kv, kvKey, now);
     if (limitState.blocked) {
-      return jsonResponse({ ok: false, error: '尝试次数过多，请稍后再试' }, 429, {
+      return jsonResponse({ ok: false, error: errorText('尝试次数过多，请稍后再试', 'Too Many Requests') }, 429, {
         'Retry-After': String(limitState.retryAfter)
       }, { secure });
     }
@@ -167,28 +164,28 @@ export async function onRequest(context) {
     let body;
     try {
       const rawText = await readBodyTextWithLimit(request, MAX_LOGIN_BODY_BYTES, {
-        message: '请求体过大',
+        message: errorText('请求体过大', 'Payload Too Large'),
         status: 413
       });
       const trimmedText = rawText.trim();
       if (!trimmedText) {
-        return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
+        return jsonResponse({ ok: false, error: errorText('无效的 JSON 请求', 'Bad Request') }, 400, {}, { secure });
       }
       body = JSON.parse(trimmedText);
       if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-        return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
+        return jsonResponse({ ok: false, error: errorText('无效的 JSON 请求', 'Bad Request') }, 400, {}, { secure });
       }
     } catch (error) {
       if (error?.status === 413) {
-        return jsonResponse({ ok: false, error: '请求体过大' }, 413, {}, { secure });
+        return jsonResponse({ ok: false, error: errorText('请求体过大', 'Payload Too Large') }, 413, {}, { secure });
       }
-      return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
+      return jsonResponse({ ok: false, error: errorText('无效的 JSON 请求', 'Bad Request') }, 400, {}, { secure });
     }
 
     // 校验密码前再次检查滑窗限制，缩小并发竞态窗口。
     const recheck = await checkLoginLimit(clientIp, kv, kvKey, Date.now());
     if (recheck.blocked) {
-      return jsonResponse({ ok: false, error: '尝试次数过多，请稍后再试' }, 429, {
+      return jsonResponse({ ok: false, error: errorText('尝试次数过多，请稍后再试', 'Too Many Requests') }, 429, {
         'Retry-After': String(recheck.retryAfter)
       }, { secure });
     }
@@ -198,7 +195,7 @@ export async function onRequest(context) {
     const valid = await verifyPasswordInput({ password, hash }, canonicalHash);
     if (!valid) {
       recordLoginFailure(clientIp, kv, kvKey, recheck.timestamps, Date.now(), schedule);
-      return jsonResponse({ ok: false, error: '密码错误' }, 401, {}, { secure });
+      return jsonResponse({ ok: false, error: errorText('密码错误', 'Unauthorized') }, 401, {}, { secure });
     }
 
     clearLoginFailures(clientIp, kv, kvKey, schedule);
@@ -219,11 +216,13 @@ export async function onRequest(context) {
       secFetchSite: request.headers.get('Sec-Fetch-Site') || '',
       expectedOrigin
     })) {
-      return jsonResponse({ ok: false, error: '拒绝跨站退出登录请求' }, 403, {}, { secure });
+      return jsonResponse({ ok: false, error: errorText('拒绝跨站退出登录请求', 'Forbidden') }, 403, {}, { secure });
     }
-    return jsonResponse({ ok: true }, 200, {
-      'Set-Cookie': buildClearCookieHeader({ secure })
-    }, { secure });
+    const extraHeaders = {};
+    if (shouldEmitLogoutClearCookie({ stealthMode, cookieHeader: request.headers.get('Cookie') || '' })) {
+      extraHeaders['Set-Cookie'] = buildClearCookieHeader({ secure });
+    }
+    return jsonResponse({ ok: true }, 200, extraHeaders, { secure });
   }
 
   return jsonResponse({ ok: false, error: 'Not Found' }, 404, {}, { secure });
