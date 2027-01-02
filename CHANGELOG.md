@@ -2,6 +2,16 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.7 - 2027-01-02
+
+### 修复与优化
+
+- **HLS 去广告 fMP4 `#EXT-X-MAP`/`#EXT-X-KEY` 与外部 CDN `/proxy/` 修复（`js/hls-ad-filter.js`）**：将 `#EXT-X-MAP` 移出 `SEGMENT_TAG` 并新增 `PLAYLIST_STATE_TAG`，禁止 `pending` 吞并状态标签；统一以 `pendingState` 与 `headerFallback` 有序追踪 `#EXT-X-KEY`/`#EXT-X-MAP`，新增 `hasMapApplicableEncryption`、`emitMapEntry` 与 `emitNoneKey`，修复 4 类 fMP4 故障（中插广告续接明文 `init.mp4` 补发 `METHOD=NONE`、显式 IV 加密 `init.mp4` 保留原序、片头 `#EXT-X-MAP` 位于 `#EXT-X-KEY`/`#EXT-X-MEDIA-SEQUENCE` 之前不丢标签且无重复序号、片头三方广告 key 在首个保留分片 `#EXT-X-PROGRAM-DATE-TIME` + `METHOD=NONE` 场景下不泄漏）。同时收紧 `unwrapProxy` 仅解码 `https?://` 目标，在无 `location`（Node/Worker）环境下保留外部 CDN 自身 `/proxy/` 路径。
+- **豆瓣上游错误透传与同整数档小数评分固定窗口分页（`server-api/douban.mjs`）**：`resolveDoubanSubjectByTitleYear` 新增默认 `failOpen = false`，仅 404 返回 `null`，上游 5xx/超时/200 限流错误体继续抛出使 `/api/v1/similar?title=` 与 `/api/v1/info?title=` 准确返回 `502 upstream_unavailable`；同整数档小数评分区间（`singleFractionalScoreBand && !playable`）改为固定扫描 4 页 / 96 条窗口按评分降序切片并复用 10 分钟 `doubanJsonCache`，避免翻页重复、高分遗漏与额外请求。
+- **目录早期命中与海报兜底缓存加固（`server-api/catalog.mjs`、`server-api/poster.mjs`）**：`catalog.mjs` 共享 `toExcludedSet`，`matchesEarlyHit` 对齐过滤 `options.excluded` 并对齐 `graceMs: 0` 下无年份条目的判定，避免已排除源触发 `GRACE` 或假命中误触发全部 `FALLBACK_SOURCES`。`poster.mjs` 新增受限短 TTL `fallbackDoubanCache`（10 分钟 / 500 条 / 64 KiB）及 `loadDoubanFallbackForSize`，使跨 `width` 非并发请求直接复用豆瓣缩放图免重等死源（显式传 `{ failOpen: true }` 维持 404 收敛）；`fetchSingleImage` 透传 `ssrfBlocked`，`fetchValidatedImage` 跳过 SSRF 403 去 Referer 重试。
+- **OpenAPI 响应码、CF 错误响应缓存与 Node 前置校验（`server-api/docs.mjs`、`functions/_middleware.js`、`server.mjs`）**：`docs.mjs` 按路由显式声明 `NOT_FOUND_ROUTES` / `UPSTREAM_ROUTES`（`/api/v1/poster` 移除 `502`，`/api/v1/search`、`/api/v1/browse`、`/api/v1/charts` 移除 `404`）；`functions/_middleware.js` 将 `includeNoStore = response.status >= 400` 移出 `if (isPureStaticHtml)`，使非 HTML 路径 4xx/5xx 强制 `Cache-Control: no-store` 且不影响 200/304 缓存；`server.mjs` `streamUpstreamResponse` 在构建 zlib 解码管道前通过 `buildDecoderChain(null, encodingHeader)` 完成 `502`/`413` 前置校验并保留 `502 > 413` 优先级、`?probe=1`、`HEAD` 与 Keep-Alive 行为。
+- **内部请求与流读取去重及回归测试（`server-api/http-utils.mjs`、`server-api/node-fetch.mjs`）**：抽取 `readMessageStreamWithLimit` 与 `fetchBufferedUpstream` 收敛重复骨架，保留原有导出签名、`too_large`/`ssrfBlocked`/`status` 错误字段、取消与 Keep-Alive 语义；新增 `test/v1107-api-douban.test.mjs` 与 `test/v1107-hls-net-cf.test.mjs` 回归测试。
+
 ## 1.10.6 - 2027-01-01
 
 ### 新功能
