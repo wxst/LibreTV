@@ -10,8 +10,11 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const root = path.resolve(import.meta.dirname, '..');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const root = path.resolve(__dirname, '..');
 const args = process.argv.slice(2);
 const option = name => {
     const i = args.indexOf(name);
@@ -120,7 +123,7 @@ async function evaluate(id, source) {
     return result;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
 if (isMain) {
     const sources = { ...builtInSources(), ...candidateSources(option('--candidates')) };
     const entries = Object.entries(sources);

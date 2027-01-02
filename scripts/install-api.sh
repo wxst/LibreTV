@@ -68,7 +68,6 @@ prev_target=""
 if [ -L "$APP/app" ]; then
   prev_target="$(readlink -f "$APP/app" 2>/dev/null || true)"
 fi
-switch_app_link "$release_dir"
 
 # 没传的设置沿用原来的；API_KEY 只在第一次生成；保留其他自定义配置行、注释与空行
 old() {
@@ -157,6 +156,8 @@ UNIT
 chmod 644 "$SERVICE"
 systemctl daemon-reload
 systemctl enable -q libretv-api
+
+switch_app_link "$release_dir"
 
 check_host="$host"
 if [ "$check_host" = "0.0.0.0" ] || [ "$check_host" = "::" ]; then
