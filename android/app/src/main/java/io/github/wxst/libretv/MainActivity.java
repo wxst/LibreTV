@@ -4,6 +4,8 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -19,6 +21,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -33,6 +36,7 @@ import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -45,6 +49,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -61,6 +66,7 @@ import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -78,17 +84,21 @@ import java.util.concurrent.atomic.AtomicReference;
 public class MainActivity extends Activity {
     private static final String PREFS = "libretv";
     private static final String KEY_SITE = "site_url";
-    private static final String KEY_PENDING_INSTALL_SITE = "pending_install_site_url";
-    private static final String KEY_PENDING_INSTALL_VERSION_CODE = "pending_install_version_code";
-    private static final String KEY_PENDING_INSTALL_VERSION_NAME = "pending_install_version_name";
-    private static final String KEY_PENDING_INSTALL_SIZE = "pending_install_size";
-    private static final String KEY_PENDING_INSTALL_SHA256 = "pending_install_sha256";
-    private static final String KEY_PENDING_INSTALL_PATH = "pending_install_path";
-    private static final String KEY_PENDING_INSTALL_NOTES = "pending_install_notes";
-    private static final String KEY_PENDING_INSTALL_UPDATED_AT = "pending_install_updated_at";
-    private static final String KEY_PENDING_INSTALL_SAVED_AT = "pending_install_saved_at_ms";
-    private static final String KEY_PENDING_INSTALL_MODE = "pending_install_mode";
+    private static final String KEY_PENDING_INSTALL = "pending_install_v2";
+    private static final String[] LEGACY_PENDING_INSTALL_KEYS = new String[]{
+            "pending_install_site_url",
+            "pending_install_version_code",
+            "pending_install_version_name",
+            "pending_install_size",
+            "pending_install_sha256",
+            "pending_install_path",
+            "pending_install_notes",
+            "pending_install_updated_at",
+            "pending_install_saved_at_ms",
+            "pending_install_mode"
+    };
     static final long PENDING_INSTALL_TTL_MS = 15L * 60L * 1000L;
+    static final long RENDER_CRASH_LOOP_WINDOW_MS = 10_000L;
     static final String PENDING_INSTALL_MODE_PERMISSION = "permission";
     static final String PENDING_INSTALL_MODE_BACKGROUND = "background";
     private static final int FILE_CHOOSER_REQUEST = 41;
@@ -109,9 +119,11 @@ public class MainActivity extends Activity {
     private static final String MSG_SAVE_FAILED_PREFIX = "保存失败：";
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService discoverExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-discover"));
-    private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-control"));
-    private final ExecutorService stopExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-stop"));
+    private final Object dlnaInitLock = new Object();
+    private boolean dlnaDestroyed;
+    private ExecutorService discoverExecutor;
+    private ExecutorService controlExecutor;
+    private ExecutorService stopExecutor;
     private final ExecutorService saveExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-save-file"));
     private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-app-update"));
     private final Object discoverLock = new Object();
@@ -119,15 +131,20 @@ public class MainActivity extends Activity {
     private Future<?> activeDiscover;
     private final AtomicLong controlOrder = new AtomicLong();
     private final ConcurrentHashMap<String, Long> latestDeviceOrder = new ConcurrentHashMap<>();
-    private final DlnaClient dlna = new DlnaClient();
+    private final ConcurrentHashMap<String, Object> dlnaDeviceLocks = new ConcurrentHashMap<>();
+    private DlnaClient dlna;
 
     private FrameLayout root;
     private WebView webView;
     private AlertDialog errorDialog;
     private AlertDialog installPermissionDialog;
+    private Object backInvokedCallback;
     private boolean pendingBack;
     private int backRequestSeq;
     private Runnable pendingBackTimeout;
+    private boolean sitePageLoaded;
+    private boolean pendingRenderRecover;
+    private long lastRenderCrashAtMs;
     private View fullscreenView;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private ValueCallback<Uri[]> fileCallback;
@@ -194,9 +211,6 @@ public class MainActivity extends Activity {
         private AtomicBoolean activeUpdateCancelled;
         private AtomicReference<HttpURLConnection> activeUpdateConn;
         private AppUpdater.UpdateInfo latestAvailableUpdate;
-        private String verifiedUpdateSha256;
-        private long verifiedUpdateSize;
-        private long verifiedUpdateVersionCode;
 
         boolean isBusy() {
             synchronized (updateLock) {
@@ -323,15 +337,12 @@ public class MainActivity extends Activity {
                 if (updateClosed || isStale(task)) {
                     return false;
                 }
-                if (!siteMatches) {
+                if (!siteMatches || info == null) {
                     updateBusy = false;
                     activeUpdateCancelled = null;
                     activeUpdateConn = null;
                     return false;
                 }
-                verifiedUpdateSha256 = info.sha256;
-                verifiedUpdateSize = info.size;
-                verifiedUpdateVersionCode = info.versionCode;
                 return true;
             }
         }
@@ -356,6 +367,7 @@ public class MainActivity extends Activity {
                 updateBusy = false;
                 activeUpdateCancelled = null;
                 activeUpdateConn = null;
+                latestAvailableUpdate = null;
                 return !updateClosed;
             }
         }
@@ -387,9 +399,6 @@ public class MainActivity extends Activity {
         void clearCachedMetadata() {
             synchronized (updateLock) {
                 latestAvailableUpdate = null;
-                verifiedUpdateSha256 = null;
-                verifiedUpdateSize = 0L;
-                verifiedUpdateVersionCode = 0L;
             }
         }
 
@@ -415,9 +424,6 @@ public class MainActivity extends Activity {
                 activeUpdateCancelled = null;
                 activeUpdateConn = null;
                 latestAvailableUpdate = null;
-                verifiedUpdateSha256 = null;
-                verifiedUpdateSize = 0L;
-                verifiedUpdateVersionCode = 0L;
                 return new CancelSnapshot(prevCancelled, prevConn, null);
             }
         }
@@ -475,6 +481,116 @@ public class MainActivity extends Activity {
                     updatedAt
             );
         }
+
+        String toJson() {
+            StringBuilder sb = new StringBuilder(256);
+            sb.append('{');
+            appendJsonField(sb, "siteUrl", siteUrl, true);
+            sb.append(",\"versionCode\":").append(versionCode);
+            appendJsonField(sb, "versionName", versionName, false);
+            sb.append(",\"size\":").append(size);
+            appendJsonField(sb, "sha256", sha256, false);
+            appendJsonField(sb, "path", path, false);
+            appendJsonField(sb, "notes", notes, false);
+            appendJsonField(sb, "updatedAt", updatedAt, false);
+            sb.append(",\"savedAtMs\":").append(savedAtMs);
+            appendJsonField(sb, "mode", mode, false);
+            sb.append('}');
+            return sb.toString();
+        }
+
+        static PendingInstallState fromJson(String raw) {
+            if (raw == null || raw.trim().isEmpty()) return null;
+            try {
+                Map<String, Object> map = AppUpdater.parseJsonObject(raw);
+                String mode = AppUpdater.optString(map, "mode");
+                if (mode.isEmpty()) return null;
+                return new PendingInstallState(
+                        AppUpdater.optString(map, "siteUrl"),
+                        AppUpdater.optLong(map, "versionCode", -1L),
+                        AppUpdater.optString(map, "versionName"),
+                        AppUpdater.optLong(map, "size", -1L),
+                        AppUpdater.optString(map, "sha256"),
+                        AppUpdater.optString(map, "path"),
+                        AppUpdater.optString(map, "notes"),
+                        AppUpdater.optString(map, "updatedAt"),
+                        AppUpdater.optLong(map, "savedAtMs", 0L),
+                        mode
+                );
+            } catch (IOException e) {
+                return null;
+            }
+        }
+
+        private static void appendJsonField(StringBuilder sb, String key, String value, boolean first) {
+            if (!first) sb.append(',');
+            appendJsonString(sb, key);
+            sb.append(':');
+            appendJsonString(sb, value == null ? "" : value);
+        }
+
+        private static void appendJsonString(StringBuilder sb, String value) {
+            sb.append('"');
+            for (int i = 0; i < value.length(); i++) {
+                char ch = value.charAt(i);
+                switch (ch) {
+                    case '"': sb.append("\\\""); break;
+                    case '\\': sb.append("\\\\"); break;
+                    case '\b': sb.append("\\b"); break;
+                    case '\f': sb.append("\\f"); break;
+                    case '\n': sb.append("\\n"); break;
+                    case '\r': sb.append("\\r"); break;
+                    case '\t': sb.append("\\t"); break;
+                    case '\u2028': sb.append("\\u2028"); break;
+                    case '\u2029': sb.append("\\u2029"); break;
+                    default:
+                        if (ch < 0x20) {
+                            sb.append(String.format(Locale.ROOT, "\\u%04x", (int) ch));
+                        } else {
+                            sb.append(ch);
+                        }
+                        break;
+                }
+            }
+            sb.append('"');
+        }
+    }
+
+    static String classifyPendingInstall(
+            PendingInstallState pending,
+            String currentSiteUrl,
+            long currentVersionCode,
+            long nowMs
+    ) {
+        if (pending == null) return "invalid";
+        if (currentSiteUrl == null || currentSiteUrl.isEmpty() || !currentSiteUrl.equals(pending.siteUrl)) {
+            return "invalid";
+        }
+        if (!PENDING_INSTALL_MODE_PERMISSION.equals(pending.mode)
+                && !PENDING_INSTALL_MODE_BACKGROUND.equals(pending.mode)) {
+            return "invalid";
+        }
+        if (!AppUpdater.isNewerVersionCode(pending.versionCode, currentVersionCode)) {
+            return "invalid";
+        }
+        if (pending.versionName == null || pending.versionName.trim().isEmpty()) {
+            return "invalid";
+        }
+        if (pending.size <= 0L || pending.size > AppUpdater.MAX_APK_BYTES) {
+            return "invalid";
+        }
+        if (pending.sha256 == null || !AppUpdater.SHA256_HEX.matcher(pending.sha256).matches()) {
+            return "invalid";
+        }
+        if (AppUpdater.resolveApkUrl(pending.siteUrl, pending.path) == null) {
+            return "invalid";
+        }
+        if (pending.savedAtMs <= 0L) return "invalid";
+        long ageMs = nowMs - pending.savedAtMs;
+        if (ageMs > PENDING_INSTALL_TTL_MS || ageMs < -60_000L) {
+            return "expired";
+        }
+        return "valid";
     }
 
     static boolean isValidPendingInstall(
@@ -483,32 +599,7 @@ public class MainActivity extends Activity {
             long currentVersionCode,
             long nowMs
     ) {
-        if (pending == null) return false;
-        if (currentSiteUrl == null || currentSiteUrl.isEmpty() || !currentSiteUrl.equals(pending.siteUrl)) {
-            return false;
-        }
-        if (!PENDING_INSTALL_MODE_PERMISSION.equals(pending.mode)
-                && !PENDING_INSTALL_MODE_BACKGROUND.equals(pending.mode)) {
-            return false;
-        }
-        if (pending.savedAtMs <= 0L) return false;
-        long ageMs = nowMs - pending.savedAtMs;
-        if (ageMs > PENDING_INSTALL_TTL_MS || ageMs < -60_000L) {
-            return false;
-        }
-        if (!AppUpdater.isNewerVersionCode(pending.versionCode, currentVersionCode)) {
-            return false;
-        }
-        if (pending.versionName == null || pending.versionName.trim().isEmpty()) {
-            return false;
-        }
-        if (pending.size <= 0L || pending.size > AppUpdater.MAX_APK_BYTES) {
-            return false;
-        }
-        if (pending.sha256 == null || !pending.sha256.matches("^[0-9a-fA-F]{64}$")) {
-            return false;
-        }
-        return AppUpdater.resolveApkUrl(pending.siteUrl, pending.path) != null;
+        return "valid".equals(classifyPendingInstall(pending, currentSiteUrl, currentVersionCode, nowMs));
     }
 
     static boolean shouldKeepScreenOn(boolean isTv, boolean requestedOn) {
@@ -522,11 +613,11 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(Color.parseColor("#07070d"));
         setContentView(root);
         // 安卓 15 起应用默认铺满全屏（edge-to-edge），状态栏、导航栏、刘海和键盘会盖住网页：
-        // 用这些区域的大小给页面留出边距；全屏看视频时不留，让画面占满屏幕。
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
-            applySystemBarPadding(view, insets);
-            return insets;
-        });
+        // 用这些区域的大小给页面留出边距并消费 insets，避免 WebView 重复叠加 safe-area；全屏看视频时不留。
+        root.setOnApplyWindowInsetsListener(this::applySystemBarPadding);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerOnBackInvokedCallback();
+        }
         if (BuildConfig.IS_TV) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
             // 电视一直横屏、不息屏
@@ -555,9 +646,10 @@ public class MainActivity extends Activity {
         cancelActiveUpdate(false);
         clearPendingBack();
         clearPendingSave();
-        resetUpdateStateAndCache();
         exitFullscreen();
         currentUrl = null;
+        sitePageLoaded = false;
+        pendingRenderRecover = false;
         if (webView != null) {
             root.removeView(webView);
             webView.destroy();
@@ -615,14 +707,37 @@ public class MainActivity extends Activity {
         buttonParams.topMargin = dp(16);
         box.addView(open, buttonParams);
 
+        boolean hasExistingSite = siteUrl != null && !siteUrl.isEmpty();
+        if (hasExistingSite) {
+            Button cancel = new Button(this);
+            cancel.setId(View.generateViewId());
+            cancel.setText(R.string.action_cancel);
+            cancel.setAllCaps(false);
+            cancel.setFocusable(true);
+            if (BuildConfig.IS_TV) {
+                cancel.setTextColor(Color.WHITE);
+                cancel.setBackground(createTvButtonBackground());
+            }
+            open.setNextFocusDownId(cancel.getId());
+            cancel.setNextFocusUpId(open.getId());
+            LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+            cancelParams.topMargin = dp(10);
+            box.addView(cancel, cancelParams);
+            cancel.setOnClickListener(v -> openSite());
+        }
+
         Runnable submit = () -> {
             String normalized = normalizeSiteUrl(input.getText().toString());
             if (normalized == null) {
                 errorView.setText(R.string.setup_invalid_url);
                 return;
             }
+            String previousSite = siteUrl;
             siteUrl = normalized;
             prefs().edit().putString(KEY_SITE, siteUrl).apply();
+            if (!normalized.equals(previousSite)) {
+                resetUpdateStateAndCache();
+            }
             openSite();
         };
         open.setOnClickListener(v -> submit.run());
@@ -635,7 +750,11 @@ public class MainActivity extends Activity {
             submit.run();
             return true;
         });
-        root.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (BuildConfig.IS_TV) {
             input.requestFocus();
             box.post(() -> {
@@ -643,6 +762,33 @@ public class MainActivity extends Activity {
                     input.requestFocus();
                 }
             });
+        }
+    }
+
+    private void styleDialogButtonsForTv(AlertDialog dialog) {
+        if (!BuildConfig.IS_TV || dialog == null) return;
+        int[] ids = new int[]{
+                AlertDialog.BUTTON_POSITIVE,
+                AlertDialog.BUTTON_NEGATIVE,
+                AlertDialog.BUTTON_NEUTRAL
+        };
+        Button firstVisible = null;
+        for (int id : ids) {
+            Button btn = dialog.getButton(id);
+            if (btn == null || btn.getVisibility() != View.VISIBLE) continue;
+            btn.setAllCaps(false);
+            btn.setTextColor(Color.WHITE);
+            btn.setBackground(createTvButtonBackground());
+            btn.setPadding(dp(18), dp(10), dp(18), dp(10));
+            ViewGroup.LayoutParams lp = btn.getLayoutParams();
+            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                ((ViewGroup.MarginLayoutParams) lp).setMargins(dp(6), dp(4), dp(6), dp(4));
+                btn.setLayoutParams(lp);
+            }
+            if (firstVisible == null) firstVisible = btn;
+        }
+        if (firstVisible != null) {
+            firstVisible.requestFocus();
         }
     }
 
@@ -874,12 +1020,50 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void saveFileFallbackToDownloads(String fileName, String content) {
+    @SuppressLint("InlinedApi")
+    private boolean trySaveToMediaStoreDownloads(Context appContext, String safeName, String safeMime, String content) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
+        ContentResolver resolver = appContext.getContentResolver();
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+        values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
+        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        values.put(MediaStore.Downloads.IS_PENDING, 1);
+        Uri uri = null;
+        try {
+            uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) return false;
+            try (OutputStream out = resolver.openOutputStream(uri, "w")) {
+                if (out == null) throw new IOException("无法打开下载目录文件");
+                out.write(content.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            resolver.update(uri, done, null, null);
+            showToast(MSG_SAVE_FALLBACK_PREFIX + "下载/" + safeName);
+            return true;
+        } catch (Exception ignored) {
+            if (uri != null) {
+                try {
+                    resolver.delete(uri, null, null);
+                } catch (Exception ignoredDelete) {
+                }
+            }
+            return false;
+        }
+    }
+
+    private void saveFileFallbackToDownloads(String fileName, String mimeType, String content) {
         final Context appContext = getApplicationContext();
         final String safeName = sanitizeSaveFileName(fileName);
+        final String safeMime = normalizeSaveMimeType(mimeType);
         try {
             saveExecutor.execute(() -> {
                 try {
+                    if (trySaveToMediaStoreDownloads(appContext, safeName, safeMime, content)) {
+                        return;
+                    }
                     File dir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
                     if (dir == null) throw new IOException("存储目录不可用");
                     if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
@@ -965,7 +1149,12 @@ public class MainActivity extends Activity {
             while (path.length() > 1 && path.endsWith("//")) {
                 path = path.substring(0, path.length() - 1);
             }
-            if (!path.endsWith("/")) path = path + "/";
+            String lowerPath = path.toLowerCase(Locale.ROOT);
+            if (lowerPath.endsWith("/index.html")) {
+                path = path.substring(0, path.length() - "index.html".length());
+            } else if (!lowerPath.endsWith(".html") && !path.endsWith("/")) {
+                path = path + "/";
+            }
         }
         return scheme + "://" + host + port + path;
     }
@@ -1031,6 +1220,13 @@ public class MainActivity extends Activity {
     private void openSite() {
         dismissErrorDialog();
         clearPendingBack();
+        sitePageLoaded = false;
+        pendingRenderRecover = false;
+        if (webView != null) {
+            root.removeView(webView);
+            webView.destroy();
+            webView = null;
+        }
         root.removeAllViews();
         webView = new WebView(this);
         webView.setBackgroundColor(Color.parseColor("#07070d"));
@@ -1038,6 +1234,8 @@ public class MainActivity extends Activity {
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
         // 浏览器要先点一下才肯出声；App 里直接有声自动播放
         settings.setMediaPlaybackRequiresUserGesture(false);
         // 网站是 https，资源站的视频常是 http
@@ -1098,8 +1296,29 @@ public class MainActivity extends Activity {
         return payload;
     }
 
+    static String escapeJsJsonLiteral(String json) {
+        if (json == null || json.isEmpty()) return "null";
+        return json.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+    }
+
+    static String formatUpdateErrorMessage(Throwable error, boolean duringDownload) {
+        if (error instanceof AppUpdater.HttpStatusException) {
+            int code = ((AppUpdater.HttpStatusException) error).statusCode;
+            if (code == 404) {
+                return duringDownload
+                        ? "更新包返回 404，如站点开启隐私模式可能需重新登录后再试"
+                        : "当前站点未提供 App 更新清单（如站点开启隐私模式可能需重新登录）";
+            }
+            if (code == 401 || code == 403) {
+                return "登录状态已失效（HTTP " + code + "），请重新登录后再试";
+            }
+        }
+        return formatExceptionMessage(error);
+    }
+
     private void callUpdatePage(JSONObject payload) {
-        String script = "window.LibreTVAppUpdate && window.LibreTVAppUpdate.onState(" + payload + ")";
+        String json = escapeJsJsonLiteral(payload == null ? null : payload.toString());
+        String script = "window.LibreTVAppUpdate && window.LibreTVAppUpdate.onState(" + json + ")";
         main.post(() -> {
             if (!isWebViewActive() || !isBridgeOriginAllowedOnMain()) return;
             webView.evaluateJavascript(script, null);
@@ -1108,51 +1327,54 @@ public class MainActivity extends Activity {
 
     private void savePendingInstall(AppUpdater.UpdateInfo info, String targetSiteUrl, String mode) {
         if (info == null || targetSiteUrl == null || targetSiteUrl.isEmpty() || mode == null) return;
-        prefs().edit()
-                .putString(KEY_PENDING_INSTALL_SITE, targetSiteUrl)
-                .putLong(KEY_PENDING_INSTALL_VERSION_CODE, info.versionCode)
-                .putString(KEY_PENDING_INSTALL_VERSION_NAME, info.versionName)
-                .putLong(KEY_PENDING_INSTALL_SIZE, info.size)
-                .putString(KEY_PENDING_INSTALL_SHA256, info.sha256)
-                .putString(KEY_PENDING_INSTALL_PATH, info.path)
-                .putString(KEY_PENDING_INSTALL_NOTES, info.notes)
-                .putString(KEY_PENDING_INSTALL_UPDATED_AT, info.updatedAt)
-                .putLong(KEY_PENDING_INSTALL_SAVED_AT, System.currentTimeMillis())
-                .putString(KEY_PENDING_INSTALL_MODE, mode)
-                .apply();
+        PendingInstallState state = new PendingInstallState(
+                targetSiteUrl,
+                info.versionCode,
+                info.versionName,
+                info.size,
+                info.sha256,
+                info.path,
+                info.notes,
+                info.updatedAt,
+                System.currentTimeMillis(),
+                mode
+        );
+        SharedPreferences.Editor editor = prefs().edit().putString(KEY_PENDING_INSTALL, state.toJson());
+        for (String legacyKey : LEGACY_PENDING_INSTALL_KEYS) {
+            editor.remove(legacyKey);
+        }
+        editor.apply();
     }
 
     private PendingInstallState loadPendingInstall() {
         SharedPreferences p = prefs();
-        String mode = p.getString(KEY_PENDING_INSTALL_MODE, "");
+        String encoded = p.getString(KEY_PENDING_INSTALL, "");
+        if (encoded != null && !encoded.isEmpty()) {
+            return PendingInstallState.fromJson(encoded);
+        }
+        // 兼容升级前遗留的 10 键格式
+        String mode = p.getString("pending_install_mode", "");
         if (mode == null || mode.isEmpty()) return null;
         return new PendingInstallState(
-                p.getString(KEY_PENDING_INSTALL_SITE, ""),
-                p.getLong(KEY_PENDING_INSTALL_VERSION_CODE, -1L),
-                p.getString(KEY_PENDING_INSTALL_VERSION_NAME, ""),
-                p.getLong(KEY_PENDING_INSTALL_SIZE, -1L),
-                p.getString(KEY_PENDING_INSTALL_SHA256, ""),
-                p.getString(KEY_PENDING_INSTALL_PATH, ""),
-                p.getString(KEY_PENDING_INSTALL_NOTES, ""),
-                p.getString(KEY_PENDING_INSTALL_UPDATED_AT, ""),
-                p.getLong(KEY_PENDING_INSTALL_SAVED_AT, 0L),
+                p.getString("pending_install_site_url", ""),
+                p.getLong("pending_install_version_code", -1L),
+                p.getString("pending_install_version_name", ""),
+                p.getLong("pending_install_size", -1L),
+                p.getString("pending_install_sha256", ""),
+                p.getString("pending_install_path", ""),
+                p.getString("pending_install_notes", ""),
+                p.getString("pending_install_updated_at", ""),
+                p.getLong("pending_install_saved_at_ms", 0L),
                 mode
         );
     }
 
     private void clearPendingInstall() {
-        prefs().edit()
-                .remove(KEY_PENDING_INSTALL_SITE)
-                .remove(KEY_PENDING_INSTALL_VERSION_CODE)
-                .remove(KEY_PENDING_INSTALL_VERSION_NAME)
-                .remove(KEY_PENDING_INSTALL_SIZE)
-                .remove(KEY_PENDING_INSTALL_SHA256)
-                .remove(KEY_PENDING_INSTALL_PATH)
-                .remove(KEY_PENDING_INSTALL_NOTES)
-                .remove(KEY_PENDING_INSTALL_UPDATED_AT)
-                .remove(KEY_PENDING_INSTALL_SAVED_AT)
-                .remove(KEY_PENDING_INSTALL_MODE)
-                .apply();
+        SharedPreferences.Editor editor = prefs().edit().remove(KEY_PENDING_INSTALL);
+        for (String legacyKey : LEGACY_PENDING_INSTALL_KEYS) {
+            editor.remove(legacyKey);
+        }
+        editor.apply();
     }
 
     private void resetUpdateStateAndCache() {
@@ -1218,14 +1440,19 @@ public class MainActivity extends Activity {
                             Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                     Uri.parse("package:" + getPackageName()));
                             startActivityForResult(intent, INSTALL_PERMISSION_REQUEST);
-                        } catch (ActivityNotFoundException e) {
-                            clearPendingInstall();
-                            launchApkInstaller(info, targetSiteUrl);
-                        } catch (Exception e) {
-                            clearPendingInstall();
-                            String msg = formatExceptionMessage(e);
-                            callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
-                            showToast("无法打开授权设置：" + msg);
+                        } catch (Exception primaryError) {
+                            try {
+                                Intent fallbackIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                                startActivityForResult(fallbackIntent, INSTALL_PERMISSION_REQUEST);
+                            } catch (ActivityNotFoundException e) {
+                                clearPendingInstall();
+                                launchApkInstaller(info, targetSiteUrl);
+                            } catch (Exception e) {
+                                clearPendingInstall();
+                                String msg = formatExceptionMessage(e);
+                                callUpdatePage(updatePayload("error", info, -1, -1, -1, msg, true));
+                                showToast("无法打开授权设置：" + msg);
+                            }
                         }
                     })
                     .setNegativeButton("取消", (d, w) -> {
@@ -1243,6 +1470,7 @@ public class MainActivity extends Activity {
                 if (installPermissionDialog == d) installPermissionDialog = null;
             });
             dialog.show();
+            styleDialogButtonsForTv(dialog);
             return;
         }
         clearPendingInstall();
@@ -1277,14 +1505,97 @@ public class MainActivity extends Activity {
         }
     }
 
+    private interface BusyUpdateOperation {
+        AppUpdater.UpdateInfo run(
+                UpdateTask task,
+                AtomicReference<AppUpdater.UpdateInfo> currentTargetRef,
+                AtomicBoolean downloadingRef
+        ) throws Exception;
+    }
+
+    private interface MainUpdateReadyHandler {
+        void onReady(AppUpdater.UpdateInfo verifiedInfo);
+    }
+
+    private void runBusyUpdateTask(
+            AppUpdater.UpdateInfo overrideAvailable,
+            String cacheLookupSiteUrl,
+            String targetSiteUrl,
+            boolean clearPendingOnError,
+            String errorToastPrefix,
+            BusyUpdateOperation operation,
+            MainUpdateReadyHandler readyHandler
+    ) {
+        final UpdateTask task = updateCoordinator.tryBeginBusy(overrideAvailable, cacheLookupSiteUrl);
+        if (task == null) return;
+        if (task.prevCancelled != null) task.prevCancelled.set(true);
+        disconnectQuietly(task.prevConn);
+
+        final AtomicReference<AppUpdater.UpdateInfo> targetRef = new AtomicReference<>(
+                overrideAvailable != null ? overrideAvailable : task.cachedAvailable
+        );
+        final AtomicBoolean downloadingRef = new AtomicBoolean(false);
+        try {
+            updateExecutor.execute(() -> {
+                try {
+                    if (updateCoordinator.isStale(task)) return;
+                    final AppUpdater.UpdateInfo verifiedInfo = operation.run(task, targetRef, downloadingRef);
+                    if (verifiedInfo == null) return;
+                    targetRef.set(verifiedInfo);
+                    boolean siteMatches = targetSiteUrl != null && targetSiteUrl.equals(siteUrl);
+                    if (!updateCoordinator.markVerifiedKeepingBusy(task, verifiedInfo, siteMatches)) {
+                        if (clearPendingOnError && !siteMatches) {
+                            clearPendingInstall();
+                        }
+                        return;
+                    }
+                    Runnable launchTask = () -> {
+                        if (!updateCoordinator.finishBusyOnMain(task)) {
+                            return;
+                        }
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        readyHandler.onReady(verifiedInfo);
+                    };
+                    if (!main.post(launchTask)) {
+                        updateCoordinator.releaseBusyIfCurrent(task);
+                    }
+                } catch (AppUpdater.UpdateCancelledException e) {
+                    if (updateCoordinator.finishBusyOnCancelException(task)) {
+                        callUpdatePage(updatePayload("cancelled", targetRef.get(), -1, -1, -1, "", true));
+                    }
+                } catch (Exception e) {
+                    if (!updateCoordinator.finishBusyOnError(task)) return;
+                    if (clearPendingOnError) clearPendingInstall();
+                    AppUpdater.UpdateInfo failedInfo = targetRef.get();
+                    String msg = formatUpdateErrorMessage(e, downloadingRef.get());
+                    long totalBytes = failedInfo != null ? failedInfo.size : -1L;
+                    callUpdatePage(updatePayload("error", failedInfo, -1, -1, totalBytes, msg, true));
+                    showToast((errorToastPrefix == null ? "" : errorToastPrefix) + msg);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            updateCoordinator.releaseBusyIfCurrent(task);
+        }
+    }
+
     private void resumePendingInstallIfNeeded() {
         if (!activityResumed || isFinishing() || isDestroyed()) return;
         final PendingInstallState pending = loadPendingInstall();
         if (pending == null) return;
         final String currentSite = siteUrl;
         final long currentVersionCode = appVersionCode();
-        if (!isValidPendingInstall(pending, currentSite, currentVersionCode, System.currentTimeMillis())) {
+        final String status = classifyPendingInstall(pending, currentSite, currentVersionCode, System.currentTimeMillis());
+        if (!"valid".equals(status)) {
             clearPendingInstall();
+            if ("expired".equals(status)) {
+                AppUpdater.UpdateInfo expiredInfo = pending.toUpdateInfo(appFlavor(), getPackageName());
+                if (expiredInfo != null) {
+                    updateCoordinator.restoreAvailableIfOpen(expiredInfo);
+                    callUpdatePage(updatePayload("available", expiredInfo, -1, -1, expiredInfo.size, "", true));
+                }
+            }
             return;
         }
         final AppUpdater.UpdateInfo info = pending.toUpdateInfo(appFlavor(), getPackageName());
@@ -1302,72 +1613,36 @@ public class MainActivity extends Activity {
             showToast(msg);
             return;
         }
-        final UpdateTask task = updateCoordinator.tryBeginBusy(info, null);
-        if (task == null) return;
-        if (task.prevCancelled != null) task.prevCancelled.set(true);
-        disconnectQuietly(task.prevConn);
 
         final Context appContext = getApplicationContext();
-        try {
-            updateExecutor.execute(() -> {
-                try {
-                    if (updateCoordinator.isStale(task)) return;
+        runBusyUpdateTask(
+                info,
+                null,
+                pending.siteUrl,
+                true,
+                "",
+                (task, targetRef, downloadingRef) -> {
                     callUpdatePage(updatePayload("verifying", info, 100, info.size, info.size, "", true));
                     File apkFile = ApkUpdateProvider.getUpdateFile(appContext);
                     if (!AppUpdater.verifyFileMatchesSha256(apkFile, pending.size, pending.sha256)) {
-                        if (!updateCoordinator.finishBusyOnError(task)) return;
+                        throw new IOException("更新包校验已失效，请重新下载");
+                    }
+                    AppUpdater.verifyArchiveMatchesInstalled(appContext, apkFile, currentVersionCode);
+                    return info;
+                },
+                verifiedInfo -> {
+                    if (!pending.siteUrl.equals(siteUrl)) {
                         clearPendingInstall();
-                        String msg = "更新包校验已失效，请重新下载";
-                        callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
-                        showToast(msg);
                         return;
                     }
-                    try {
-                        AppUpdater.verifyArchiveMatchesInstalled(appContext, apkFile, currentVersionCode);
-                    } catch (IOException e) {
-                        if (!updateCoordinator.finishBusyOnError(task)) return;
-                        clearPendingInstall();
-                        String msg = formatExceptionMessage(e);
-                        callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
-                        showToast(msg);
+                    if (!activityResumed) {
+                        savePendingInstall(verifiedInfo, pending.siteUrl, PENDING_INSTALL_MODE_BACKGROUND);
                         return;
                     }
-                    if (!updateCoordinator.markVerifiedKeepingBusy(task, info, pending.siteUrl.equals(siteUrl))) {
-                        return;
-                    }
-                    Runnable launchTask = () -> {
-                        if (!updateCoordinator.finishBusyOnMain(task)) {
-                            return;
-                        }
-                        if (isFinishing() || isDestroyed()) {
-                            return;
-                        }
-                        if (!pending.siteUrl.equals(siteUrl)) {
-                            clearPendingInstall();
-                            return;
-                        }
-                        if (!activityResumed) {
-                            savePendingInstall(info, pending.siteUrl, PENDING_INSTALL_MODE_BACKGROUND);
-                            return;
-                        }
-                        clearPendingInstall();
-                        requestInstallOrLaunch(info, pending.siteUrl);
-                    };
-                    if (!main.post(launchTask)) {
-                        updateCoordinator.releaseBusyIfCurrent(task);
-                    }
-                } catch (Exception e) {
-                    if (updateCoordinator.finishBusyOnError(task)) {
-                        clearPendingInstall();
-                        String msg = formatExceptionMessage(e);
-                        callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
-                        showToast(msg);
-                    }
+                    clearPendingInstall();
+                    requestInstallOrLaunch(verifiedInfo, pending.siteUrl);
                 }
-            });
-        } catch (RejectedExecutionException ignored) {
-            updateCoordinator.releaseBusyIfCurrent(task);
-        }
+        );
     }
 
     static int effectivePort(URI uri) {
@@ -1417,6 +1692,91 @@ public class MainActivity extends Activity {
         return webView != null && isSameSite(siteUrl, webView.getUrl());
     }
 
+    private static boolean hasControlChars(String value) {
+        if (value == null) return true;
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch <= 0x1f || ch == 0x7f || Character.isISOControl(ch)) return true;
+        }
+        return false;
+    }
+
+    private static String stripWwwPrefix(String host) {
+        if (host == null) return "";
+        String lower = host.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("www.") && lower.indexOf('.', 4) > 0) {
+            return lower.substring(4);
+        }
+        return lower;
+    }
+
+    static boolean isRelatedSiteUpgrade(String baseUrl, String targetUrl) {
+        if (baseUrl == null || targetUrl == null) return false;
+        try {
+            URI base = new URI(baseUrl);
+            URI target = new URI(targetUrl);
+            String baseScheme = base.getScheme();
+            String targetScheme = target.getScheme();
+            String baseHost = base.getHost();
+            String targetHost = target.getHost();
+            if (!isHttpScheme(baseScheme) || !isHttpScheme(targetScheme)
+                    || baseHost == null || targetHost == null) {
+                return false;
+            }
+            if ("https".equalsIgnoreCase(baseScheme) && "http".equalsIgnoreCase(targetScheme)) {
+                return false;
+            }
+            if (!stripWwwPrefix(baseHost).equals(stripWwwPrefix(targetHost))) return false;
+            return !isSameSite(baseUrl, targetUrl);
+        } catch (URISyntaxException e) {
+            return false;
+        }
+    }
+
+    static String classifyExternalNavigation(
+            String currentSiteUrl,
+            String targetUrl,
+            boolean isForMainFrame,
+            boolean isRedirect
+    ) {
+        if (targetUrl == null) return "block";
+        String trimmed = targetUrl.trim();
+        if (trimmed.isEmpty() || hasControlChars(trimmed)) return "block";
+        URI uri;
+        try {
+            uri = new URI(trimmed);
+        } catch (URISyntaxException e) {
+            return "block";
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null || scheme.isEmpty()) return "block";
+        if (isHttpScheme(scheme) && isSameSite(currentSiteUrl, trimmed)) {
+            return "allow_in_webview";
+        }
+        if (!isForMainFrame) {
+            return "block";
+        }
+        if (isHttpScheme(scheme)) {
+            String host = uri.getHost();
+            int port = uri.getPort();
+            if (host == null || host.isEmpty() || (port != -1 && (port < 1 || port > 65535))) {
+                return "block";
+            }
+            if (isRedirect || isRelatedSiteUpgrade(currentSiteUrl, trimmed)) {
+                return "prompt_site_redirect";
+            }
+            return "open_external";
+        }
+        if ("mailto".equalsIgnoreCase(scheme) && !isRedirect) {
+            return "open_external";
+        }
+        return "block";
+    }
+
+    static boolean shouldAutoRecoverRenderProcess(long lastCrashAtMs, long nowMs) {
+        return lastCrashAtMs <= 0L || nowMs - lastCrashAtMs >= RENDER_CRASH_LOOP_WINDOW_MS;
+    }
+
     private final class SiteClient extends WebViewClient {
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
@@ -1429,7 +1789,12 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPageFinished(WebView view, String url) {
-            if (view == webView) currentUrl = url;
+            if (view == webView) {
+                currentUrl = url;
+                if (isSameSite(siteUrl, url)) {
+                    sitePageLoaded = true;
+                }
+            }
         }
 
         @Override
@@ -1439,13 +1804,43 @@ public class MainActivity extends Activity {
 
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            if (request == null || request.getUrl() == null) return true;
             Uri uri = request.getUrl();
             String scheme = uri.getScheme() == null ? "" : uri.getScheme();
             if (isHttpScheme(scheme) && isSameSite(uri)) return false;
+            String target = uri.toString();
+            String action = classifyExternalNavigation(
+                    siteUrl,
+                    target,
+                    request.isForMainFrame(),
+                    request.isRedirect()
+            );
+            if ("prompt_site_redirect".equals(action)) {
+                if (view == webView && !isFinishing() && !isDestroyed()) {
+                    showSiteRedirectDialog(view, target);
+                }
+                return true;
+            }
+            if (!"open_external".equals(action)) {
+                return true;
+            }
             // 豆瓣、GitHub 等外站链接交给系统浏览器
             try {
-                startActivity(new Intent(Intent.ACTION_VIEW, uri));
-            } catch (Exception ignored) {
+                Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                intent.addCategory(Intent.CATEGORY_BROWSABLE);
+                startActivity(intent);
+            } catch (ActivityNotFoundException e) {
+                if (view == webView && !sitePageLoaded && !view.canGoBack()) {
+                    showSiteErrorDialog(view, target, "未找到可打开外部链接的应用");
+                } else {
+                    showToast("未找到可打开该链接的应用");
+                }
+            } catch (Exception e) {
+                if (view == webView && !sitePageLoaded && !view.canGoBack()) {
+                    showSiteErrorDialog(view, target, "无法打开外部链接");
+                } else {
+                    showToast("无法打开该链接");
+                }
             }
             return true;
         }
@@ -1471,6 +1866,102 @@ public class MainActivity extends Activity {
             String detail = "HTTP " + statusCode + (reason != null && !reason.trim().isEmpty() ? " " + reason.trim() : "");
             showSiteErrorDialog(view, failedUrl, detail);
         }
+
+        @SuppressLint("NewApi")
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            if (view != webView) return true;
+            clearPendingBack();
+            dismissErrorDialog();
+            exitFullscreen();
+            currentUrl = null;
+            sitePageLoaded = false;
+            root.removeView(view);
+            webView = null;
+            try {
+                view.destroy();
+            } catch (Throwable ignored) {
+            }
+            if (isFinishing() || isDestroyed()) return true;
+            if (!activityResumed) {
+                pendingRenderRecover = true;
+                return true;
+            }
+            boolean crashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    && detail != null && detail.didCrash();
+            long now = System.currentTimeMillis();
+            boolean autoRecover = shouldAutoRecoverRenderProcess(lastRenderCrashAtMs, now);
+            lastRenderCrashAtMs = now;
+            if (autoRecover && siteUrl != null && !siteUrl.isEmpty()) {
+                showToast(crashed ? "网页进程异常中断，正在重新加载…" : "系统内存紧张已回收网页进程，正在重新加载…");
+                openSite();
+            } else {
+                String msg = crashed
+                        ? "网页渲染进程多次异常中断，请点击重试或更换网站地址。"
+                        : "系统内存紧张导致网页进程被回收，请点击重试或更换网站地址。";
+                showRenderGoneDialog(msg);
+            }
+            return true;
+        }
+    }
+
+    private void showSiteRedirectDialog(WebView view, String targetUrl) {
+        dismissErrorDialog();
+        final String suggestedUrl = normalizeSiteUrl(targetUrl);
+        boolean canStayOnPage = sitePageLoaded || (view != null && view.canGoBack());
+        String message = suggestedUrl != null
+                ? "当前网站地址发生跨站跳转：\n" + targetUrl + "\n\n是否将网站地址更新为：\n" + suggestedUrl
+                : "当前网站地址发生跨站跳转：\n" + targetUrl + "\n\n请检查或重新配置网站地址。";
+        AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this)
+                .setTitle("网址发生跳转")
+                .setMessage(message)
+                .setNegativeButton(R.string.action_change_site, (d, w) -> {
+                    if (!isFinishing() && !isDestroyed()) showSetup(null);
+                })
+                .setCancelable(canStayOnPage);
+        if (suggestedUrl != null) {
+            builder.setPositiveButton("更新并打开", (d, w) -> {
+                if (isFinishing() || isDestroyed()) return;
+                String prevSite = siteUrl;
+                siteUrl = suggestedUrl;
+                prefs().edit().putString(KEY_SITE, siteUrl).apply();
+                if (!suggestedUrl.equals(prevSite)) {
+                    resetUpdateStateAndCache();
+                }
+                openSite();
+            });
+        }
+        if (canStayOnPage) {
+            builder.setNeutralButton("留在本页", (d, w) -> {});
+        }
+        errorDialog = builder.create();
+        errorDialog.setOnDismissListener(d -> {
+            if (errorDialog == d) errorDialog = null;
+        });
+        errorDialog.show();
+        styleDialogButtonsForTv(errorDialog);
+    }
+
+    private void showRenderGoneDialog(String message) {
+        dismissErrorDialog();
+        AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this)
+                .setTitle("页面需要重新加载")
+                .setMessage(message)
+                .setPositiveButton(R.string.action_retry, (d, w) -> {
+                    if (!isFinishing() && !isDestroyed() && siteUrl != null && !siteUrl.isEmpty()) {
+                        openSite();
+                    }
+                })
+                .setNegativeButton(R.string.action_change_site, (d, w) -> {
+                    if (!isFinishing() && !isDestroyed()) showSetup(null);
+                })
+                .setCancelable(false);
+        errorDialog = builder.create();
+        errorDialog.setOnDismissListener(d -> {
+            if (errorDialog == d) errorDialog = null;
+        });
+        errorDialog.show();
+        styleDialogButtonsForTv(errorDialog);
     }
 
     private void showSiteErrorDialog(WebView view, String failedUrl, CharSequence description) {
@@ -1499,6 +1990,7 @@ public class MainActivity extends Activity {
             if (errorDialog == d) errorDialog = null;
         });
         errorDialog.show();
+        styleDialogButtonsForTv(errorDialog);
     }
 
     private final class Chrome extends WebChromeClient {
@@ -1510,7 +2002,15 @@ public class MainActivity extends Activity {
             }
             fullscreenView = view;
             fullscreenCallback = callback;
+            if (webView != null) {
+                webView.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                webView.setFocusable(false);
+                webView.setFocusableInTouchMode(false);
+                webView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            }
             root.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            view.setFocusable(true);
+            view.requestFocus();
             setSystemBarsHidden(true);
             root.requestApplyInsets();
             // 全屏看视频时横屏（跟随重力在两个横屏方向之间切换）
@@ -1530,27 +2030,36 @@ public class MainActivity extends Activity {
             try {
                 startActivityForResult(params.createIntent(), FILE_CHOOSER_REQUEST);
                 return true;
+            } catch (ActivityNotFoundException e) {
+                fileCallback = null;
+                showToast(BuildConfig.IS_TV
+                        ? "当前电视未内置文件选择器，请改用「从 URL 导入配置」"
+                        : "未找到可用的文件选择器，请改用 URL 导入配置");
+                return false;
             } catch (Exception e) {
                 fileCallback = null;
+                showToast("无法打开文件选择器，请改用 URL 导入配置");
                 return false;
             }
         }
     }
 
     @SuppressWarnings("deprecation")
-    private void applySystemBarPadding(View view, WindowInsets insets) {
+    private WindowInsets applySystemBarPadding(View view, WindowInsets insets) {
+        if (insets == null) return null;
         if (fullscreenView != null) {
             view.setPadding(0, 0, 0, 0);
-            return;
+            return insets;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
                     | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-        } else {
-            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            return WindowInsets.CONSUMED;
         }
+        view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+        return insets.consumeSystemWindowInsets();
     }
 
     private void exitFullscreen() {
@@ -1559,6 +2068,13 @@ public class MainActivity extends Activity {
         fullscreenView = null;
         if (fullscreenCallback != null) fullscreenCallback.onCustomViewHidden();
         fullscreenCallback = null;
+        if (webView != null) {
+            webView.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            webView.setFocusable(true);
+            webView.setFocusableInTouchMode(true);
+            webView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            webView.requestFocus();
+        }
         setSystemBarsHidden(false);
         root.requestApplyInsets();
         setRequestedOrientation(BuildConfig.IS_TV ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
@@ -1626,39 +2142,88 @@ public class MainActivity extends Activity {
         }
     }
 
-    @Override
-    public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (event != null && event.getRepeatCount() > 0) return true;
-            if (fullscreenView != null) {
-                exitFullscreen();
-                return true;
+    static boolean isBackKeyCode(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE;
+    }
+
+    @SuppressLint("NewApi")
+    private void registerOnBackInvokedCallback() {
+        android.window.OnBackInvokedCallback callback = () -> {
+            if (!handleBackNavigation()) {
+                finish();
             }
-            if (isWebViewActive()) {
-                if (pendingBack) return true;
-                pendingBack = true;
-                final int seq = ++backRequestSeq;
-                final WebView target = webView;
-                final Runnable timeout = () -> {
+        };
+        backInvokedCallback = callback;
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                callback
+        );
+    }
+
+    @SuppressLint("NewApi")
+    private void unregisterOnBackInvokedCallback() {
+        if (backInvokedCallback instanceof android.window.OnBackInvokedCallback) {
+            try {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                        (android.window.OnBackInvokedCallback) backInvokedCallback
+                );
+            } catch (Throwable ignored) {
+            }
+        }
+        backInvokedCallback = null;
+    }
+
+    private void fallbackBackNavigation(WebView target) {
+        if (target == null || target != webView || isFinishing() || isDestroyed()) return;
+        if (target.canGoBack()) target.goBack();
+        else finish();
+    }
+
+    private boolean handleBackNavigation() {
+        if (fullscreenView != null) {
+            exitFullscreen();
+            return true;
+        }
+        if (isWebViewActive()) {
+            if (pendingBack) return true;
+            pendingBack = true;
+            final int seq = ++backRequestSeq;
+            final WebView target = webView;
+            final Runnable timeout = () -> {
+                if (seq != backRequestSeq) return;
+                clearPendingBack();
+                fallbackBackNavigation(target);
+            };
+            pendingBackTimeout = timeout;
+            main.postDelayed(timeout, BACK_EVAL_TIMEOUT_MS);
+            // 先让网页处理（关闭选集、设置面板，退出网页全屏），网页没处理再后退或退出 App
+            try {
+                target.evaluateJavascript("(function(){try{return window.LibreTVBack&&window.LibreTVBack()===true}catch(e){return false}})()", handled -> {
                     if (seq != backRequestSeq) return;
                     clearPendingBack();
-                };
-                pendingBackTimeout = timeout;
-                main.postDelayed(timeout, BACK_EVAL_TIMEOUT_MS);
-                // 先让网页处理（关闭选集、设置面板，退出网页全屏），网页没处理再后退或退出 App
-                try {
-                    target.evaluateJavascript("(function(){try{return window.LibreTVBack&&window.LibreTVBack()===true}catch(e){return false}})()", handled -> {
-                        if (seq != backRequestSeq) return;
-                        clearPendingBack();
-                        if (target != webView || "true".equals(handled) || isFinishing() || isDestroyed()) return;
-                        if (isWebViewActive() && target.canGoBack()) target.goBack();
-                        else finish();
-                    });
-                } catch (Throwable ignored) {
-                    if (seq == backRequestSeq) clearPendingBack();
+                    if ("true".equals(handled)) return;
+                    fallbackBackNavigation(target);
+                });
+            } catch (Throwable ignored) {
+                if (seq == backRequestSeq) {
+                    clearPendingBack();
+                    fallbackBackNavigation(target);
                 }
-                return true;
             }
+            return true;
+        }
+        if (siteUrl != null && !siteUrl.isEmpty() && webView == null) {
+            openSite();
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (isBackKeyCode(keyCode)) {
+            if (event != null && event.getRepeatCount() > 0) return true;
+            if (handleBackNavigation()) return true;
         }
         return super.onKeyDown(keyCode, event);
     }
@@ -1674,8 +2239,26 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
-        if (webView != null) webView.onResume();
+        if (pendingRenderRecover && webView == null && siteUrl != null && !siteUrl.isEmpty()) {
+            pendingRenderRecover = false;
+            showToast("网页进程已恢复，正在重新加载…");
+            openSite();
+        } else if (webView != null) {
+            webView.onResume();
+        }
+        if (fullscreenView != null) {
+            setSystemBarsHidden(true);
+            if (root != null) root.requestApplyInsets();
+        }
         resumePendingInstallIfNeeded();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && fullscreenView != null) {
+            setSystemBarsHidden(true);
+        }
     }
 
     @Override
@@ -1693,6 +2276,9 @@ public class MainActivity extends Activity {
         dismissErrorDialog();
         dismissInstallPermissionDialog();
         clearPendingBack();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backInvokedCallback != null) {
+            unregisterOnBackInvokedCallback();
+        }
         activityResumed = false;
         if (fileCallback != null) {
             fileCallback.onReceiveValue(null);
@@ -1718,10 +2304,13 @@ public class MainActivity extends Activity {
                 activeDiscover = null;
             }
         }
-        dlna.close();
-        discoverExecutor.shutdownNow();
-        controlExecutor.shutdownNow();
-        stopExecutor.shutdownNow();
+        synchronized (dlnaInitLock) {
+            dlnaDestroyed = true;
+            if (dlna != null) dlna.close();
+            if (discoverExecutor != null) discoverExecutor.shutdownNow();
+            if (controlExecutor != null) controlExecutor.shutdownNow();
+            if (stopExecutor != null) stopExecutor.shutdownNow();
+        }
         saveExecutor.shutdown();
         updateExecutor.shutdownNow();
         if (webView != null) {
@@ -1734,8 +2323,27 @@ public class MainActivity extends Activity {
 
     // ---- 网页调用的接口：window.LibreTVApp ----
 
+    private boolean ensureDlnaReady() {
+        if (BuildConfig.IS_TV) return false;
+        synchronized (dlnaInitLock) {
+            if (dlnaDestroyed) return false;
+            if (dlna == null) dlna = new DlnaClient();
+            if (discoverExecutor == null) {
+                discoverExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-discover"));
+            }
+            if (controlExecutor == null) {
+                controlExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-control"));
+            }
+            if (stopExecutor == null) {
+                stopExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "libretv-dlna-stop"));
+            }
+            return true;
+        }
+    }
+
     private void callPage(String function, JSONObject payload) {
-        String script = "window.LibreTVCast && window.LibreTVCast." + function + "(" + payload + ")";
+        String json = escapeJsJsonLiteral(payload == null ? null : payload.toString());
+        String script = "window.LibreTVCast && window.LibreTVCast." + function + "(" + json + ")";
         main.post(() -> {
             if (!isWebViewActive() || !isBridgeOriginAllowedOnMain()) return;
             webView.evaluateJavascript(script, null);
@@ -1806,9 +2414,7 @@ public class MainActivity extends Activity {
                             updateCoordinator.finishCheckOnCancel(task);
                         } catch (AppUpdater.HttpStatusException e) {
                             if (updateCoordinator.finishCheckOnError(task) && manual) {
-                                String msg = e.statusCode == 404
-                                        ? "当前站点未提供 App 更新清单"
-                                        : formatExceptionMessage(e);
+                                String msg = formatUpdateErrorMessage(e, false);
                                 callUpdatePage(updatePayload("error", null, -1, -1, -1, msg, true));
                             }
                         } catch (Exception e) {
@@ -1830,11 +2436,6 @@ public class MainActivity extends Activity {
             main.post(() -> {
                 if (!isWebViewActive() || !isBridgeOriginAllowedOnMain()) return;
                 final String targetSiteUrl = siteUrl;
-                final UpdateTask task = updateCoordinator.tryBeginBusy(null, targetSiteUrl);
-                if (task == null) return;
-                if (task.prevCancelled != null) task.prevCancelled.set(true);
-                disconnectQuietly(task.prevConn);
-                final AppUpdater.UpdateInfo cachedInfo = task.cachedAvailable;
                 final String manifestUrl = AppUpdater.resolveManifestUrl(targetSiteUrl);
                 final String cookie = manifestUrl != null ? readWebCookie(manifestUrl) : "";
                 final String ua = webView.getSettings().getUserAgentString();
@@ -1842,11 +2443,14 @@ public class MainActivity extends Activity {
                 final String pkg = getPackageName();
                 final long currentCode = appVersionCode();
                 final Context appContext = getApplicationContext();
-                try {
-                    updateExecutor.execute(() -> {
-                        AppUpdater.UpdateInfo target = cachedInfo;
-                        try {
-                            if (updateCoordinator.isStale(task)) return;
+                runBusyUpdateTask(
+                        null,
+                        targetSiteUrl,
+                        targetSiteUrl,
+                        false,
+                        "更新失败：",
+                        (task, targetRef, downloadingRef) -> {
+                            AppUpdater.UpdateInfo target = task.cachedAvailable;
                             if (target == null) {
                                 callUpdatePage(updatePayload("checking", null, -1, -1, -1, "", true));
                                 target = AppUpdater.fetchManifest(
@@ -1855,13 +2459,15 @@ public class MainActivity extends Activity {
                                     if (updateCoordinator.finishBusyUpToDate(task)) {
                                         callUpdatePage(updatePayload("up_to_date", null, -1, -1, -1, "", true));
                                     }
-                                    return;
+                                    return null;
                                 }
                                 if (!updateCoordinator.setLatestAvailableIfCurrent(task, target)) {
-                                    return;
+                                    return null;
                                 }
                             }
                             final AppUpdater.UpdateInfo finalTarget = target;
+                            targetRef.set(finalTarget);
+                            downloadingRef.set(true);
                             final String apkCookie = readWebCookie(finalTarget.apkUrl);
                             AppUpdater.downloadAndVerifyApk(
                                     appContext,
@@ -1886,35 +2492,15 @@ public class MainActivity extends Activity {
                                         }
                                     }
                             );
-                            if (!updateCoordinator.markVerifiedKeepingBusy(task, finalTarget, targetSiteUrl.equals(siteUrl))) {
+                            return finalTarget;
+                        },
+                        verifiedInfo -> {
+                            if (!targetSiteUrl.equals(siteUrl)) {
                                 return;
                             }
-                            Runnable launchTask = () -> {
-                                if (!updateCoordinator.finishBusyOnMain(task)) {
-                                    return;
-                                }
-                                if (isFinishing() || isDestroyed() || !targetSiteUrl.equals(siteUrl)) {
-                                    return;
-                                }
-                                requestInstallOrLaunch(finalTarget, targetSiteUrl);
-                            };
-                            if (!main.post(launchTask)) {
-                                updateCoordinator.releaseBusyIfCurrent(task);
-                            }
-                        } catch (AppUpdater.UpdateCancelledException e) {
-                            if (updateCoordinator.finishBusyOnCancelException(task)) {
-                                callUpdatePage(updatePayload("cancelled", target, -1, -1, -1, "", true));
-                            }
-                        } catch (Exception e) {
-                            if (!updateCoordinator.finishBusyOnError(task)) return;
-                            String msg = formatExceptionMessage(e);
-                            callUpdatePage(updatePayload("error", target, -1, -1, -1, msg, true));
-                            showToast("更新失败：" + msg);
+                            requestInstallOrLaunch(verifiedInfo, targetSiteUrl);
                         }
-                    });
-                } catch (RejectedExecutionException e) {
-                    updateCoordinator.releaseBusyIfCurrent(task);
-                }
+                );
             });
         }
 
@@ -1990,7 +2576,7 @@ public class MainActivity extends Activity {
                         pendingSaveFileName = null;
                     }
                     if (fallbackContent != null) {
-                        saveFileFallbackToDownloads(fallbackName, fallbackContent);
+                        saveFileFallbackToDownloads(fallbackName, safeMime, fallbackContent);
                     }
                 } catch (Exception e) {
                     clearPendingSave();
@@ -2017,6 +2603,14 @@ public class MainActivity extends Activity {
                 callPage("onDevices", result);
                 return;
             }
+            if (!ensureDlnaReady()) return;
+            final DlnaClient client;
+            final ExecutorService exec;
+            synchronized (dlnaInitLock) {
+                client = dlna;
+                exec = discoverExecutor;
+            }
+            if (client == null || exec == null) return;
             int generation = discoverGeneration.incrementAndGet();
             synchronized (discoverLock) {
                 if (activeDiscover != null) {
@@ -2024,7 +2618,7 @@ public class MainActivity extends Activity {
                     activeDiscover = null;
                 }
                 try {
-                    activeDiscover = discoverExecutor.submit(() -> {
+                    activeDiscover = exec.submit(() -> {
                         if (generation != discoverGeneration.get() || Thread.currentThread().isInterrupted()) return;
                         JSONObject result = new JSONObject();
                         WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -2034,7 +2628,7 @@ public class MainActivity extends Activity {
                                 lock.setReferenceCounted(false);
                                 lock.acquire();
                             }
-                            List<DlnaClient.Device> devices = dlna.search(4000,
+                            List<DlnaClient.Device> devices = client.search(4000,
                                     () -> generation != discoverGeneration.get() || Thread.currentThread().isInterrupted());
                             if (generation != discoverGeneration.get() || Thread.currentThread().isInterrupted()) return;
                             JSONArray list = new JSONArray();
@@ -2094,11 +2688,19 @@ public class MainActivity extends Activity {
                 callPage("onResult", result);
                 return;
             }
+            if (!ensureDlnaReady()) return;
+            final DlnaClient client;
+            final ExecutorService executor;
             String safeDeviceId = deviceId == null ? "" : deviceId;
             String safeAction = action == null ? "" : action;
+            synchronized (dlnaInitLock) {
+                client = dlna;
+                executor = "stop".equals(safeAction) ? stopExecutor : controlExecutor;
+            }
+            if (client == null || executor == null) return;
             long order = controlOrder.incrementAndGet();
             latestDeviceOrder.put(safeDeviceId, order);
-            ExecutorService executor = "stop".equals(safeAction) ? stopExecutor : controlExecutor;
+            final Object deviceLock = dlnaDeviceLocks.computeIfAbsent(safeDeviceId, k -> new Object());
             try {
                 executor.execute(() -> {
                     JSONObject result = baseResult(safeDeviceId, safeAction, seq);
@@ -2109,15 +2711,23 @@ public class MainActivity extends Activity {
                             callPage("onResult", result);
                             return;
                         }
-                        DlnaClient.Device device = dlna.find(safeDeviceId);
-                        if (device == null) throw new IllegalStateException(getString(R.string.error_dlna_device_not_found));
-                        switch (safeAction) {
-                            case "play": dlna.play(device, url, title, seconds); break;
-                            case "pause": dlna.pause(device); break;
-                            case "resume": dlna.resume(device); break;
-                            case "stop": dlna.stop(device); break;
-                            case "seek": dlna.seek(device, seconds); break;
-                            default: throw new IllegalArgumentException(getString(R.string.error_dlna_unknown_action, safeAction));
+                        synchronized (deviceLock) {
+                            Long latestLocked = latestDeviceOrder.get(safeDeviceId);
+                            if (latestLocked != null && order < latestLocked) {
+                                result.put("ok", false).put("error", "cancelled");
+                                callPage("onResult", result);
+                                return;
+                            }
+                            DlnaClient.Device device = client.find(safeDeviceId);
+                            if (device == null) throw new IllegalStateException(getString(R.string.error_dlna_device_not_found));
+                            switch (safeAction) {
+                                case "play": client.play(device, url, title, seconds); break;
+                                case "pause": client.pause(device); break;
+                                case "resume": client.resume(device); break;
+                                case "stop": client.stop(device); break;
+                                case "seek": client.seek(device, seconds); break;
+                                default: throw new IllegalArgumentException(getString(R.string.error_dlna_unknown_action, safeAction));
+                            }
                         }
                         result.put("ok", true);
                     } catch (Exception e) {

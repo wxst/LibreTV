@@ -2,6 +2,17 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.11 - 2027-01-02
+
+### 修复与优化
+
+- **Android 子路径更新、失败缓存清理与过期状态解锁（`P1-10`/`P1-11`/`P1-12`，`AppUpdater.java`、`MainActivity.java`、`js/android-app.js`）**：`AppUpdater.resolveApkUrl()` 将 `/download/` 优先挂载到 `baseDirPath`（对齐 `js/android-app.js` 并拦截 `..`/`\`/`%2e`/`%2f`/`%5c`/query/fragment/多级路径与跨站 URL）；错误收尾清零 `latestAvailableUpdate` 而取消或 `installing` 分支保留缓存支持零重下重装；新增零 `org.json` 依赖的 `PendingInstallState`（`pending_install_v2` 兼容迁移并清理旧 10 键）及 `classifyPendingInstall()`，区分 TTL 过期（解锁 UI 并回推 `available`）与已升级/换站（静默清除）。
+- **WebView 外链/重定向拦截、返回键超时与渲染进程崩溃恢复（`P1-13`/`P1-14`，`MainActivity.java`）**：`SiteClient.shouldOverrideUrlLoading()` 仅放行 `http`/`https` 与非重定向 `mailto` + `CATEGORY_BROWSABLE`，拦截子框架跨源拉起，主框架跨源重定向及 `http→https`/`www` 升级弹单实例 `showSiteRedirectDialog`（防叠窗与 Activity 销毁守卫），`ActivityNotFoundException` 按加载状态降级弹窗或 Toast；返回键 JS 超时/异常安全兜底 `canGoBack() ? goBack() : finish()`；API 26+ `onRenderProcessGone()` 先拆离销毁旧 WebView，后台延迟至 `onResume` 恢复，前台 10s 崩溃窗口防死循环并切 `showRenderGoneDialog`。
+- **安全区、预测返回、桥接转义、DLNA 并发与安全加固（`P2-29`–`P2-34`，`AndroidManifest.xml`、`ApkUpdateProvider.java`、`DlnaClient.java`、`MainActivity.java`、`strings.xml`）**：非全屏消费 insets 修复 Android 15 双倍安全区；对称注册/注销 API 33+ `OnBackInvokedCallback`，TV Manifest 补齐 `allowBackup="false"` 与 `keyboard|navigation`；`callUpdatePage`/`callPage` 转义 `\u2028`/`\u2029`；`normalizeSiteUrl` 裁 `/index.html` 且保留其他 `.html`；关闭 `setAllowFileAccess`/`setAllowContentAccess`、未知来源授权无 URI 降级并清理旧 `.part`；DLNA 统一锁序防死锁、per-device 串行 + generation/order 复验、单遍 XML 数字实体反转义、拒空/非 LAN `controlURL`、`Double.isFinite` `clock()` 及 `finally { disconnect(); }`。
+- **Android/TV UX 体验优化与瘦身（`MainActivity.java`、`js/android-app.js`）**：`showSetup` 改用 `ScrollView` 并支持取消返回；TV 弹窗高对比度焦点、`js/android-app.js` TV 焦点停靠 `.android-app-update-box`（`tabindex="-1"`）并在重启用后回焦检查按钮；全屏禁底聚焦、`onResume` 重施沉浸态与 `KEYCODE_ESCAPE`；TV 无选择器导入 Toast、`MediaStore.Downloads` 导出、隐身 `404`/`401`/`403` 提示、TV 懒初始化 DLNA 并抽取 `runBusyUpdateTask`。
+- **APK 签名块与清单严格校验及测试同步（`P2-35`，`scripts/sync-android-update.mjs`、`test/v11011-android-sync.test.mjs`、`test/v1108-android-update-ui-ci.test.mjs`）**：基于纯 `node:crypto/fs/path/url/zlib` 新增 `inspectApkSigningBlock` + `readApkManifestMetadata` 深度校验；新增 `test/v11011-android-sync.test.mjs` 并补齐 `ApkUpdateProviderTest`/`AppUpdaterTest`/`DlnaClientTest`/`MainActivityBridgeTest`/`MainActivityUrlTest` 回归用例；将 `test/v1108-android-update-ui-ci.test.mjs` 的实仓 APK 版本断言改为动态对齐 `android/app/build.gradle` 与 `download/android-update.json`。
+- **发布 Android Phone/TV 壳 `1.2.7`（`versionCode 12`）签名 APK**：使用官方发布签名证书（SHA-256 `17af9ca2...1ea7d9`）重新构建并更新 `download/LibreTV.apk`（`128920` B，`1.2.7`，SHA-256 `e49ff4f6...177824`）与 `download/LibreTV-TV.apk`（`137512` B，`1.2.7-tv`，SHA-256 `4d6221da...13b2cc`），同步生成 `download/android-update.json`。
+
 ## 1.10.10 - 2027-01-02
 
 ### 修复与优化

@@ -286,6 +286,20 @@ function buildSingleEntryZip(entryName, data, { deflate = false } = {}) {
   nameBuf.copy(localHeader, 30);
 
   const cdOffset = localHeader.length + compData.length;
+  const sigValue = Buffer.from('test-v2-sig');
+  const pairLen = 4 + sigValue.length;
+  const pair = Buffer.alloc(8 + pairLen);
+  pair.writeBigUInt64LE(BigInt(pairLen), 0);
+  pair.writeUInt32LE(0x7109871a, 8);
+  sigValue.copy(pair, 12);
+  const blockBodySize = BigInt(pair.length + 24);
+  const sigBlock = Buffer.alloc(8 + pair.length + 8 + 16);
+  sigBlock.writeBigUInt64LE(blockBodySize, 0);
+  pair.copy(sigBlock, 8);
+  sigBlock.writeBigUInt64LE(blockBodySize, 8 + pair.length);
+  sigBlock.write('APK Sig Block 42', 16 + pair.length, 'ascii');
+
+  const signedCdOffset = cdOffset + sigBlock.length;
   const cdHeader = Buffer.alloc(46 + nameBuf.length);
   cdHeader.writeUInt32LE(0x02014b50, 0);
   cdHeader.writeUInt16LE(20, 4);
@@ -302,10 +316,10 @@ function buildSingleEntryZip(entryName, data, { deflate = false } = {}) {
   eocd.writeUInt16LE(1, 8);
   eocd.writeUInt16LE(1, 10);
   eocd.writeUInt32LE(cdHeader.length, 12);
-  eocd.writeUInt32LE(cdOffset, 16);
+  eocd.writeUInt32LE(signedCdOffset, 16);
   eocd.writeUInt16LE(0, 20);
 
-  return Buffer.concat([localHeader, compData, cdHeader, eocd]);
+  return Buffer.concat([localHeader, compData, sigBlock, cdHeader, eocd]);
 }
 
 function makeTempRepo({ versionCode = 11, versionName = '1.2.6', phoneApkMeta, tvApkMeta, updatedAt = '2027-01-02' }) {
@@ -605,27 +619,36 @@ test('v1.10.8 theme.css, index.html, ci.yml and README.md include required guard
 
 test('v1.10.8 sync-android-update.mjs validates embedded APK AXML metadata and CLI option values', async t => {
   const gradle = await read('android/app/build.gradle');
-  assert.match(gradle, /\bversionCode\s+11\b/);
-  assert.match(gradle, /\bversionName\s+'1\.2\.6'/);
+  const codeMatch = gradle.match(/\bversionCode\s+(\d+)\b/);
+  const nameMatch = gradle.match(/\bversionName\s+'([^']+)'/);
+  assert.ok(codeMatch && nameMatch, 'android/app/build.gradle should declare versionCode and versionName');
+  const expectedCode = Number(codeMatch[1]);
+  const expectedVersion = nameMatch[1];
+  const manifest = JSON.parse(await read('download/android-update.json'));
+  assert.equal(manifest.phone.versionCode, expectedCode);
+  assert.equal(manifest.phone.versionName, expectedVersion);
+  assert.equal(manifest.tv.versionCode, expectedCode);
+  assert.equal(manifest.tv.versionName, `${expectedVersion}-tv`);
 
   // Real repository APKs (DEFLATE + UTF-16LE AXML)
   const phoneMeta = readApkManifestMetadata(path.join(REPO_ROOT, 'download/LibreTV.apk'));
   const tvMeta = readApkManifestMetadata(path.join(REPO_ROOT, 'download/LibreTV-TV.apk'));
   assert.deepEqual(phoneMeta, {
     packageName: 'io.github.wxst.libretv',
-    versionCode: 11,
-    versionName: '1.2.6'
+    versionCode: expectedCode,
+    versionName: expectedVersion
   });
   assert.deepEqual(tvMeta, {
     packageName: 'io.github.wxst.libretv.tv',
-    versionCode: 11,
-    versionName: '1.2.6-tv'
+    versionCode: expectedCode,
+    versionName: `${expectedVersion}-tv`
   });
 
   const { stdout } = await execFileAsync('node', ['scripts/sync-android-update.mjs', '--check'], {
     cwd: REPO_ROOT
   });
-  assert.match(stdout, /Android update manifest OK: 1\.2\.6 \(versionCode 11,/);
+  const escapedVersion = expectedVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  assert.match(stdout, new RegExp(`Android update manifest OK: ${escapedVersion} \\(versionCode ${expectedCode},`));
 
   // Synthetic valid repo (STORE + UTF-16 phone, DEFLATE + UTF-8 TV)
   const validDir = makeTempRepo({

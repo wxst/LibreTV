@@ -7,9 +7,16 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -217,5 +224,188 @@ public class DlnaClientTest {
         );
         assertEquals(Collections.emptyList(), blockedSingle);
         assertEquals(0, singleCalls.get());
+    }
+
+    @Test
+    public void parseDescription_unescapesControlAndBaseRejectsEmptyAndNonLanControlUrl() throws Exception {
+        String escapedUrls = "<?xml version=\"1.0\"?><root>"
+                + "<URLBase>http://192.168.1.20:8080/upnp&amp;v=1/</URLBase>"
+                + "<device><friendlyName>客厅&#x7535;&#35270; &#x1F4FA;</friendlyName><UDN>uuid:tv-esc</UDN>"
+                + "<serviceList><service>"
+                + "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+                + "<controlURL>ctl?a=1&amp;b=&#50;</controlURL>"
+                + "</service></serviceList></device></root>";
+        DlnaClient.Device device = DlnaClient.parseDescription("http://192.168.1.20:49152/desc.xml", escapedUrls);
+        assertEquals("客厅电视 \uD83D\uDCFA", device.name);
+        assertEquals("http://192.168.1.20:8080/upnp&v=1/ctl?a=1&b=2", device.controlUrl);
+
+        // 空 controlURL 必须拒绝，不能退化为 location 本身
+        String emptyControl = "<root><device><friendlyName>Broken TV</friendlyName><UDN>uuid:empty</UDN>"
+                + "<serviceList><service>"
+                + "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+                + "<controlURL>   </controlURL>"
+                + "</service></serviceList></device></root>";
+        assertNull(DlnaClient.parseDescription("http://192.168.1.20:49152/desc.xml", emptyControl));
+
+        // 指向非局域网 controlURL 或 URLBase 的脏设备必须被拒绝
+        String nonLanControl = "<root><device><friendlyName>Evil TV</friendlyName><UDN>uuid:evil</UDN>"
+                + "<serviceList><service>"
+                + "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+                + "<controlURL>http://127.0.0.1:8080/admin</controlURL>"
+                + "</service></serviceList></device></root>";
+        assertNull(DlnaClient.parseDescription("http://192.168.1.20:49152/desc.xml", nonLanControl));
+
+        String nonLanBase = "<root><URLBase>http://169.254.169.254/latest/</URLBase><device>"
+                + "<friendlyName>Meta TV</friendlyName><UDN>uuid:meta</UDN><serviceList><service>"
+                + "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+                + "<controlURL>meta-data/</controlURL>"
+                + "</service></serviceList></device></root>";
+        assertNull(DlnaClient.parseDescription("http://192.168.1.20:49152/desc.xml", nonLanBase));
+    }
+
+    @Test
+    public void unescape_decodesNamedAndNumericEntitiesWithoutDoubleUnescaping() {
+        assertEquals("A & B <C> \"D\" 'E'", DlnaClient.unescape("A &#38; B &lt;C&gt; &#x22;D&#x22; &apos;E&apos;"));
+        assertEquals("中文\uD83D\uDCFA", DlnaClient.unescape("&#20013;&#x6587;&#x1F4FA;"));
+        assertEquals("$100\\path", DlnaClient.unescape("&#36;100&#92;path"));
+        // 严禁二次反转义
+        assertEquals("&#65;", DlnaClient.unescape("&amp;#65;"));
+        assertEquals("&lt;tag&gt;", DlnaClient.unescape("&amp;lt;tag&amp;gt;"));
+        // 非法码位（NUL / 代理码位 / 越界）保持原样不抛异常
+        assertEquals("&#0;&#xD800;&#9999999;", DlnaClient.unescape("&#0;&#xD800;&#9999999;"));
+    }
+
+    @Test
+    public void clock_handlesNonFiniteAndExtremeValuesSafely() {
+        assertEquals("00:00:00", DlnaClient.clock(Double.NaN));
+        assertEquals("00:00:00", DlnaClient.clock(Double.POSITIVE_INFINITY));
+        assertEquals("00:00:00", DlnaClient.clock(Double.NEGATIVE_INFINITY));
+        assertEquals("00:00:00", DlnaClient.clock(-10.5));
+        assertEquals("99:59:59", DlnaClient.clock(1e20));
+        assertEquals("00:01:30", DlnaClient.clock(90.0));
+    }
+
+    @Test
+    public void pauseAndSeek_cancelPendingInitialSeekWhileRetainingRetry() throws Exception {
+        DlnaClient.Device tv = new DlnaClient.Device("uuid:tv-seek", "TV", "", "http://192.168.1.20/ctl");
+
+        // 1. play 后立刻 pause：挂起的初始 seek 必须取消
+        List<String> pauseLog = new CopyOnWriteArrayList<>();
+        DlnaClient pauseClient = new DlnaClient((dev, action, args, timeout) -> pauseLog.add(action + ":" + args), 80L);
+        try {
+            pauseClient.play(tv, "http://192.168.1.2/v.m3u8", "Ep1", 45.0);
+            pauseClient.pause(tv);
+            Thread.sleep(220L);
+            assertEquals(Arrays.asList("SetAVTransportURI", "Play", "Pause"),
+                    extractActions(pauseLog));
+        } finally {
+            pauseClient.close();
+        }
+
+        // 2. play 后立刻手动 seek(120)：初始 seek(45) 必须被取消，只发 00:02:00
+        List<String> seekLog = new CopyOnWriteArrayList<>();
+        DlnaClient seekClient = new DlnaClient((dev, action, args, timeout) -> seekLog.add(action + ":" + args), 80L);
+        try {
+            seekClient.play(tv, "http://192.168.1.2/v.m3u8", "Ep1", 45.0);
+            seekClient.seek(tv, 120.0);
+            Thread.sleep(220L);
+            assertEquals(Arrays.asList("SetAVTransportURI", "Play", "Seek"), extractActions(seekLog));
+            assertTrue(seekLog.get(2).contains("00:02:00"));
+        } finally {
+            seekClient.close();
+        }
+
+        // 3. 初始 seek 首次失败应自动重试成功（确认 sendSeek 不自取消）
+        AtomicInteger seekAttempts = new AtomicInteger();
+        CountDownLatch seekSucceeded = new CountDownLatch(1);
+        DlnaClient retryClient = new DlnaClient((dev, action, args, timeout) -> {
+            if ("Seek".equals(action)) {
+                if (seekAttempts.incrementAndGet() == 1) {
+                    throw new IOException("not ready yet");
+                }
+                seekSucceeded.countDown();
+            }
+        }, 30L);
+        try {
+            retryClient.play(tv, "http://192.168.1.2/v.m3u8", "Ep1", 65.0);
+            assertTrue("initial seek should retry and succeed", seekSucceeded.await(2, TimeUnit.SECONDS));
+            assertEquals(2, seekAttempts.get());
+        } finally {
+            retryClient.close();
+        }
+    }
+
+    @Test
+    public void sameDeviceStopAndPlay_serializePerDeviceAndSkipStaleStop() throws Exception {
+        DlnaClient.Device tvA = new DlnaClient.Device("uuid:tv-a", "TV A", "", "http://192.168.1.20/ctl");
+        DlnaClient.Device tvB = new DlnaClient.Device("uuid:tv-b", "TV B", "", "http://192.168.1.21/ctl");
+
+        CountDownLatch stopStarted = new CountDownLatch(1);
+        CountDownLatch releaseStop = new CountDownLatch(1);
+        List<String> events = new CopyOnWriteArrayList<>();
+
+        DlnaClient client = new DlnaClient((dev, action, args, timeout) -> {
+            events.add(dev.id + ":" + action + ":start");
+            if (dev.id.equals(tvA.id) && "Stop".equals(action)) {
+                stopStarted.countDown();
+                try {
+                    releaseStop.await(3, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            events.add(dev.id + ":" + action + ":end");
+        }, 50L);
+
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        try {
+            Future<?> stopA = pool.submit(() -> {
+                try {
+                    client.stop(tvA);
+                } catch (IOException ignored) {
+                }
+            });
+            assertTrue(stopStarted.await(2, TimeUnit.SECONDS));
+
+            // 同设备 play(tvA) 必须等正在发出的 stop(tvA) 结束，绝不会出现 Stop 晚于 Play 落盘
+            Future<?> playA = pool.submit(() -> {
+                try {
+                    client.play(tvA, "http://192.168.1.2/v.m3u8", "Ep1", 0.0);
+                } catch (IOException ignored) {
+                }
+            });
+            // 不同设备 stop(tvB) 不被 tvA 的锁阻塞
+            Future<?> stopB = pool.submit(() -> {
+                try {
+                    client.stop(tvB);
+                } catch (IOException ignored) {
+                }
+            });
+            stopB.get(2, TimeUnit.SECONDS);
+            assertTrue(events.contains("uuid:tv-b:Stop:end"));
+
+            releaseStop.countDown();
+            stopA.get(2, TimeUnit.SECONDS);
+            playA.get(2, TimeUnit.SECONDS);
+
+            int stopEnd = events.indexOf("uuid:tv-a:Stop:end");
+            int setUriStart = events.indexOf("uuid:tv-a:SetAVTransportURI:start");
+            int playEnd = events.indexOf("uuid:tv-a:Play:end");
+            assertTrue("Stop on tvA must finish before SetAVTransportURI starts: " + events,
+                    stopEnd >= 0 && setUriStart > stopEnd && playEnd > setUriStart);
+        } finally {
+            releaseStop.countDown();
+            pool.shutdownNow();
+            client.close();
+        }
+    }
+
+    private static List<String> extractActions(List<String> log) {
+        List<String> actions = new ArrayList<>(log.size());
+        for (String entry : log) {
+            int idx = entry.indexOf(':');
+            actions.add(idx >= 0 ? entry.substring(0, idx) : entry);
+        }
+        return actions;
     }
 }
