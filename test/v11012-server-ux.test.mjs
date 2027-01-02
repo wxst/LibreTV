@@ -331,7 +331,9 @@ test('v1.10.12 UX-1: loadPlaylist enforces 5s total budget across hops and norma
           return { body: master, url };
         }
         return new Promise((_resolve, reject) => {
+          const guard = setTimeout(() => reject(new Error('budget did not abort')), 2000);
           signal?.addEventListener('abort', () => {
+            clearTimeout(guard);
             secondHopAborted = true;
             reject(new Error('generic transport abort'));
           }, { once: true });

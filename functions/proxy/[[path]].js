@@ -84,7 +84,6 @@ function waitRetryBackoff(signal, minMs = RETRY_BACKOFF_MIN_MS, maxMs = RETRY_BA
             signal?.removeEventListener('abort', onAbort);
             resolve();
         }, delayMs);
-        timer.unref?.();
         signal?.addEventListener('abort', onAbort, { once: true });
     });
 }
