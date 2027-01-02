@@ -82,7 +82,7 @@
     <main class="container mx-auto px-4 py-4">        <!-- 视频播放区 -->
         <section id="quickPlayStatus" class="quick-play-status player-container" hidden aria-live="polite">
             <div class="quick-play-status-row"><span data-quick-status>正在寻找播放资源…</span>
-                <div><button type="button" onclick="QuickPlay.manual()">手动选源</button><a href="/" onclick="QuickPlay.stop()">返回首页</a></div>
+                <div><button type="button" onclick="QuickPlay.manual()">手动选源</button><a href="./" onclick="QuickPlay.stop()">返回首页</a></div>
             </div>
             <div id="quickPlayChoices" class="quick-play-choices" hidden></div>
         </section>
@@ -297,15 +297,18 @@
                     event.preventDefault();
                     event.stopPropagation();
 
-                    // 多重兜底跳转
+                    // 多重兜底跳转（兼容子路径部署）
+                    const homeUrl = (window.SourceUtils && typeof window.SourceUtils.resolveAppPath === 'function')
+                        ? window.SourceUtils.resolveAppPath('')
+                        : new URL('./', window.location.href).pathname;
                     try {
-                            window.location.href = '/';
+                        window.location.href = homeUrl;
                     } catch (e) {
                         try {
-                            window.location.replace('/');
+                            window.location.replace(homeUrl);
                         } catch (e2) {
-                            window.location.assign('/');
-                    }
+                            window.location.assign(homeUrl);
+                        }
                     }
                     return false;
                 }

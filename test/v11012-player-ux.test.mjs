@@ -616,6 +616,7 @@ test('v1.10.12 P2-19/20/21 & UX-6: _notFoundRetries resets, MP4 resets quality, 
   vm.runInContext(qpSrc, swSandbox);
   vm.runInContext(expSrc, swSandbox);
   vm.runInContext(`let resourceSwitchProbeController = null;\nlet resourceSwitchDetailCache = new Map();\nwindow.cancelResourceSwitchSpeedChecks = () => {};\n` + [
+    'getSourceDisplayName',
     'formatSpeedDisplay',
     'scoreResourceSpeedForSort',
     'compareResourceSwitchRows',

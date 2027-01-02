@@ -144,10 +144,14 @@
 
     function isCastFocusTargetVisible(element) {
         if (!element || element.isConnected === false) return false;
-        if (typeof window !== 'undefined' && typeof window.isElementVisible === 'function') {
+        const checker = typeof window !== 'undefined'
+            && (typeof window.SourceUtils?.isElementVisible === 'function'
+                ? window.SourceUtils.isElementVisible
+                : (typeof window.isElementVisible === 'function' ? window.isElementVisible : null));
+        if (checker) {
             let node = element;
             while (node && node.nodeType !== 9) {
-                if (!window.isElementVisible(node)) return false;
+                if (!checker(node)) return false;
                 node = node.parentElement;
             }
             return true;

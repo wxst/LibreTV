@@ -874,7 +874,11 @@
             window.showToast?.('上一项下载正在取消收尾，请稍候', 'info');
             return;
         }
-        if (job) { ensurePanel().hidden = false; return; }
+        if (job) {
+            ensurePanel().hidden = false;
+            window.showToast?.('已有下载任务正在进行中，已为你展开进度面板', 'info');
+            return;
+        }
         if (!url) { window.showToast?.('没有可下载的视频地址', 'error'); return; }
         clearCancelConfirmTimer();
         awaitingCancelConfirm = false;

@@ -78,7 +78,10 @@
 
     function open(request) {
         if (window.isPasswordRequired?.() || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())) { window.showPasswordModal?.(); return; }
-        const url = new URL('player.html', location.origin);
+        const playerPath = typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
+            ? window.SourceUtils.resolveAppPath('player.html')
+            : new URL('player.html', location.href || location.origin).pathname;
+        const url = new URL(playerPath, location.origin);
         url.searchParams.set('quick', '1');
         for (const key of ['title', 'year', 'kind', 'id', 'source']) if (request[key]) url.searchParams.set(key, request[key]);
         url.searchParams.set('returnUrl', location.href);
