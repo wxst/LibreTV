@@ -16,6 +16,12 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ZIP_LOCAL_FILE_SIG = 0x04034b50;
 const ZIP_CENTRAL_DIR_SIG = 0x02014b50;
 const ZIP_EOCD_SIG = 0x06054b50;
+const ZIP64_EOCD_LOCATOR_SIG = 0x07064b50;
+const ZIP64_EXTRA_FIELD_ID = 0x0001;
+const APK_SIG_BLOCK_MAGIC = 'APK Sig Block 42';
+const APK_SIG_SCHEME_V2_ID = 0x7109871a;
+const APK_SIG_SCHEME_V3_ID = 0xf05368c0;
+const APK_SIG_SCHEME_V31_ID = 0x1b93ad61;
 const AXML_FILE_TYPE = 0x0003;
 const RES_STRING_POOL_TYPE = 0x0001;
 const RES_XML_RESOURCE_MAP_TYPE = 0x0180;
@@ -27,6 +33,20 @@ const ANDROID_NS_URI = 'http://schemas.android.com/apk/res/android';
 const RES_ID_VERSION_CODE = 0x0101021b;
 const RES_ID_VERSION_NAME = 0x0101021c;
 const MAX_MANIFEST_XML_BYTES = 4 * 1024 * 1024;
+const MAX_APK_BYTES = 50 * 1024 * 1024;
+const MAX_NOTES_LENGTH = 2000;
+
+function isValidCalendarDate(dateStr) {
+  if (typeof dateStr !== 'string' || !DATE_RE.test(dateStr)) return false;
+  const [year, month, day] = dateStr.split('-').map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
 
 function formatUtcDate(now = new Date()) {
   const pad = n => String(n).padStart(2, '0');
@@ -110,7 +130,20 @@ function readGradleMetadata(root) {
   };
 }
 
-function extractZipEntry(buf, targetName, sourceLabel) {
+function hasZip64ExtraField(buf, start, end) {
+  let pos = start;
+  while (pos + 4 <= end) {
+    const headerId = buf.readUInt16LE(pos);
+    const dataSize = buf.readUInt16LE(pos + 2);
+    if (headerId === ZIP64_EXTRA_FIELD_ID) return true;
+    const next = pos + 4 + dataSize;
+    if (next > end) break;
+    pos = next;
+  }
+  return false;
+}
+
+function findZipEocdAndCd(buf, sourceLabel) {
   if (!Buffer.isBuffer(buf) || buf.length < 22) {
     throw new Error(`Invalid APK/ZIP file (${sourceLabel}): too small`);
   }
@@ -127,18 +160,83 @@ function extractZipEntry(buf, targetName, sourceLabel) {
   if (eocdOffset < 0) {
     throw new Error(`Invalid APK/ZIP file (${sourceLabel}): EOCD record not found`);
   }
+  if (eocdOffset >= 20 && buf.readUInt32LE(eocdOffset - 20) === ZIP64_EOCD_LOCATOR_SIG) {
+    throw new Error(`Unsupported ZIP64 APK (${sourceLabel})`);
+  }
+  const diskNumber = buf.readUInt16LE(eocdOffset + 4);
+  const cdStartDisk = buf.readUInt16LE(eocdOffset + 6);
+  const cdDiskEntries = buf.readUInt16LE(eocdOffset + 8);
   const cdCount = buf.readUInt16LE(eocdOffset + 10);
   const cdSize = buf.readUInt32LE(eocdOffset + 12);
   const cdOffset = buf.readUInt32LE(eocdOffset + 16);
   if (cdCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
     throw new Error(`Unsupported ZIP64 APK (${sourceLabel})`);
   }
+  if (diskNumber !== 0 || cdStartDisk !== 0 || cdDiskEntries !== cdCount) {
+    throw new Error(`Unsupported multi-disk APK/ZIP (${sourceLabel})`);
+  }
   const cdEnd = cdOffset + cdSize;
-  if (cdEnd > eocdOffset) {
+  if (!Number.isSafeInteger(cdEnd) || cdEnd > eocdOffset) {
     throw new Error(`Corrupt APK/ZIP central directory (${sourceLabel})`);
   }
+  return { eocdOffset, cdCount, cdSize, cdOffset, cdEnd };
+}
+
+export function inspectApkSigningBlock(buf, sourceLabel = 'APK') {
+  const { cdOffset } = findZipEocdAndCd(buf, sourceLabel);
+  if (cdOffset < 32) {
+    throw new Error(`Missing APK Signing Block v2/v3 (${sourceLabel})`);
+  }
+  const magic = buf.subarray(cdOffset - 16, cdOffset).toString('ascii');
+  if (magic !== APK_SIG_BLOCK_MAGIC) {
+    throw new Error(`Missing APK Signing Block v2/v3 (${sourceLabel})`);
+  }
+  const sizeFooter = buf.readBigUInt64LE(cdOffset - 24);
+  if (sizeFooter < 24n || sizeFooter > BigInt(cdOffset - 8)) {
+    throw new Error(`Invalid APK Signing Block size (${sourceLabel})`);
+  }
+  const blockStart = cdOffset - 8 - Number(sizeFooter);
+  if (!Number.isSafeInteger(blockStart) || blockStart < 0) {
+    throw new Error(`Invalid APK Signing Block offset (${sourceLabel})`);
+  }
+  const sizeHeader = buf.readBigUInt64LE(blockStart);
+  if (sizeHeader !== sizeFooter) {
+    throw new Error(`Mismatched APK Signing Block header/footer size (${sourceLabel})`);
+  }
+  const pairsEnd = cdOffset - 24;
+  let pos = blockStart + 8;
+  const schemeIds = [];
+  let hasV2 = false;
+  let hasV3 = false;
+  while (pos < pairsEnd) {
+    if (pos + 12 > pairsEnd) {
+      throw new Error(`Truncated APK Signing Block entry (${sourceLabel})`);
+    }
+    const pairLenBig = buf.readBigUInt64LE(pos);
+    if (pairLenBig < 4n || pairLenBig > BigInt(pairsEnd - (pos + 8))) {
+      throw new Error(`Corrupt APK Signing Block entry length (${sourceLabel})`);
+    }
+    const pairLen = Number(pairLenBig);
+    const id = buf.readUInt32LE(pos + 8);
+    schemeIds.push(id);
+    if (id === APK_SIG_SCHEME_V2_ID) hasV2 = true;
+    if (id === APK_SIG_SCHEME_V3_ID || id === APK_SIG_SCHEME_V31_ID) hasV3 = true;
+    pos += 8 + pairLen;
+  }
+  if (pos !== pairsEnd) {
+    throw new Error(`Corrupt APK Signing Block structure (${sourceLabel})`);
+  }
+  if (!hasV2 && !hasV3) {
+    throw new Error(`Missing APK Signature Scheme v2/v3 block (${sourceLabel})`);
+  }
+  return { hasV2, hasV3, schemeIds };
+}
+
+function extractZipEntry(buf, targetName, sourceLabel) {
+  const { cdCount, cdOffset, cdEnd } = findZipEocdAndCd(buf, sourceLabel);
 
   let pos = cdOffset;
+  let matched = null;
   for (let i = 0; i < cdCount; i++) {
     if (pos + 46 > cdEnd || buf.readUInt32LE(pos) !== ZIP_CENTRAL_DIR_SIG) {
       throw new Error(`Corrupt APK/ZIP central directory entry (${sourceLabel})`);
@@ -149,41 +247,84 @@ function extractZipEntry(buf, targetName, sourceLabel) {
     const nameLen = buf.readUInt16LE(pos + 28);
     const extraLen = buf.readUInt16LE(pos + 30);
     const commentLen = buf.readUInt16LE(pos + 32);
+    const diskNumberStart = buf.readUInt16LE(pos + 34);
     const localOffset = buf.readUInt32LE(pos + 42);
     const entryEnd = pos + 46 + nameLen + extraLen + commentLen;
     if (entryEnd > cdEnd) {
       throw new Error(`Truncated APK/ZIP central directory entry (${sourceLabel})`);
     }
+    if (diskNumberStart !== 0) {
+      throw new Error(`Unsupported multi-disk APK/ZIP entry (${sourceLabel})`);
+    }
+    const extraStart = pos + 46 + nameLen;
+    const extraEnd = extraStart + extraLen;
+    if (
+      compSize === 0xffffffff ||
+      uncompSize === 0xffffffff ||
+      localOffset === 0xffffffff ||
+      diskNumberStart === 0xffff ||
+      hasZip64ExtraField(buf, extraStart, extraEnd)
+    ) {
+      throw new Error(`Unsupported ZIP64 entry in APK (${sourceLabel})`);
+    }
     const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
     if (name === targetName) {
-      if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== ZIP_LOCAL_FILE_SIG) {
-        throw new Error(`Invalid local file header for ${targetName} (${sourceLabel})`);
+      if (matched !== null) {
+        throw new Error(`Duplicate ${targetName} in APK (${sourceLabel})`);
       }
-      const localNameLen = buf.readUInt16LE(localOffset + 26);
-      const localExtraLen = buf.readUInt16LE(localOffset + 28);
-      const dataStart = localOffset + 30 + localNameLen + localExtraLen;
-      const dataEnd = dataStart + compSize;
-      if (dataEnd > buf.length) {
-        throw new Error(`Truncated entry data for ${targetName} (${sourceLabel})`);
-      }
-      const raw = buf.subarray(dataStart, dataEnd);
-      if (method === 0) {
-        if (raw.length > MAX_MANIFEST_XML_BYTES) {
-          throw new Error(`${targetName} exceeds size limit (${sourceLabel})`);
-        }
-        return raw;
-      }
-      if (method === 8) {
-        if (uncompSize > MAX_MANIFEST_XML_BYTES) {
-          throw new Error(`${targetName} exceeds size limit (${sourceLabel})`);
-        }
-        return zlib.inflateRawSync(raw, { maxOutputLength: MAX_MANIFEST_XML_BYTES });
-      }
-      throw new Error(`Unsupported ZIP compression method ${method} for ${targetName} (${sourceLabel})`);
+      matched = { method, compSize, uncompSize, localOffset };
     }
     pos = entryEnd;
   }
-  throw new Error(`Missing ${targetName} in APK (${sourceLabel})`);
+  if (pos !== cdEnd) {
+    throw new Error(`Corrupt APK/ZIP central directory length (${sourceLabel})`);
+  }
+  if (!matched) {
+    throw new Error(`Missing ${targetName} in APK (${sourceLabel})`);
+  }
+
+  const { method, compSize, uncompSize, localOffset } = matched;
+  if (localOffset + 30 > cdOffset || buf.readUInt32LE(localOffset) !== ZIP_LOCAL_FILE_SIG) {
+    throw new Error(`Invalid local file header for ${targetName} (${sourceLabel})`);
+  }
+  const localNameLen = buf.readUInt16LE(localOffset + 26);
+  const localExtraLen = buf.readUInt16LE(localOffset + 28);
+  const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+  if (!Number.isSafeInteger(dataStart) || dataStart > cdOffset) {
+    throw new Error(`Invalid local file header bounds for ${targetName} (${sourceLabel})`);
+  }
+  const localName = buf.subarray(localOffset + 30, localOffset + 30 + localNameLen).toString('utf8');
+  if (localName !== targetName) {
+    throw new Error(`Mismatched local file header name for ${targetName} (${sourceLabel})`);
+  }
+  if (hasZip64ExtraField(buf, localOffset + 30 + localNameLen, dataStart)) {
+    throw new Error(`Unsupported ZIP64 local entry for ${targetName} (${sourceLabel})`);
+  }
+  const dataEnd = dataStart + compSize;
+  if (!Number.isSafeInteger(dataEnd) || dataEnd > cdOffset) {
+    throw new Error(`Truncated or out-of-bounds entry data for ${targetName} (${sourceLabel})`);
+  }
+  const raw = buf.subarray(dataStart, dataEnd);
+  if (method === 0) {
+    if (compSize !== uncompSize || raw.length !== uncompSize) {
+      throw new Error(`Invalid uncompressed length for ${targetName} (${sourceLabel})`);
+    }
+    if (uncompSize > MAX_MANIFEST_XML_BYTES) {
+      throw new Error(`${targetName} exceeds size limit (${sourceLabel})`);
+    }
+    return raw;
+  }
+  if (method === 8) {
+    if (uncompSize > MAX_MANIFEST_XML_BYTES) {
+      throw new Error(`${targetName} exceeds size limit (${sourceLabel})`);
+    }
+    const inflated = zlib.inflateRawSync(raw, { maxOutputLength: MAX_MANIFEST_XML_BYTES });
+    if (inflated.length !== uncompSize) {
+      throw new Error(`Inflated size mismatch for ${targetName} (${sourceLabel}): expected ${uncompSize}, got ${inflated.length}`);
+    }
+    return inflated;
+  }
+  throw new Error(`Unsupported ZIP compression method ${method} for ${targetName} (${sourceLabel})`);
 }
 
 function readStringPool(xml, offset, chunkHeaderSize, chunkSize, sourceLabel) {
@@ -195,7 +336,7 @@ function readStringPool(xml, offset, chunkHeaderSize, chunkSize, sourceLabel) {
   const flags = xml.readUInt32LE(offset + 16);
   const stringsStart = xml.readUInt32LE(offset + 20);
   const offsetsEnd = offset + chunkHeaderSize + stringCount * 4;
-  if (offsetsEnd > chunkEnd || stringsStart < chunkHeaderSize || stringsStart > chunkSize) {
+  if (offsetsEnd > chunkEnd || stringsStart < chunkHeaderSize + stringCount * 4 || stringsStart > chunkSize) {
     throw new Error(`Corrupt AXML string pool bounds (${sourceLabel})`);
   }
   const isUtf8 = (flags & 0x100) !== 0;
@@ -254,6 +395,8 @@ export function parseAxmlManifest(xml, sourceLabel = 'AndroidManifest.xml') {
 
   let strings = null;
   let resourceIds = [];
+  let hasResourceMap = false;
+  let seenRootElement = false;
   let packageName = '';
   let versionCode = null;
   let versionName = null;
@@ -267,9 +410,16 @@ export function parseAxmlManifest(xml, sourceLabel = 'AndroidManifest.xml') {
       throw new Error(`Corrupt AXML chunk at offset ${offset} (${sourceLabel})`);
     }
 
-    if (chunkType === RES_STRING_POOL_TYPE && strings === null) {
+    if (chunkType === RES_STRING_POOL_TYPE) {
+      if (strings !== null) {
+        throw new Error(`Duplicate AXML string pool (${sourceLabel})`);
+      }
       strings = readStringPool(xml, offset, chunkHeaderSize, chunkSize, sourceLabel);
     } else if (chunkType === RES_XML_RESOURCE_MAP_TYPE) {
+      if (hasResourceMap) {
+        throw new Error(`Duplicate AXML resource map (${sourceLabel})`);
+      }
+      hasResourceMap = true;
       const count = Math.floor((chunkSize - chunkHeaderSize) / 4);
       resourceIds = new Array(count);
       for (let i = 0; i < count; i++) {
@@ -283,18 +433,25 @@ export function parseAxmlManifest(xml, sourceLabel = 'AndroidManifest.xml') {
         throw new Error(`Invalid AXML start element (${sourceLabel})`);
       }
       const attrExt = offset + chunkHeaderSize;
+      const elemNsIdx = xml.readInt32LE(attrExt);
       const nameIdx = xml.readInt32LE(attrExt + 4);
+      const elemNs = elemNsIdx >= 0 && elemNsIdx < strings.length ? strings[elemNsIdx] : '';
       const elemName = nameIdx >= 0 && nameIdx < strings.length ? strings[nameIdx] : '';
-      if (elemName === 'manifest') {
+      if (!seenRootElement) {
+        seenRootElement = true;
+        if (elemName !== 'manifest' || elemNs !== '') {
+          throw new Error(`Invalid AXML root element <${elemNs ? `${elemNs}:` : ''}${elemName}> (expected <manifest>) (${sourceLabel})`);
+        }
         const attrStart = xml.readUInt16LE(attrExt + 8);
         const attrSize = xml.readUInt16LE(attrExt + 10);
         const attrCount = xml.readUInt16LE(attrExt + 12);
-        const attrsEnd = attrExt + attrStart + attrCount * attrSize;
-        if (attrSize < 20 || attrsEnd > offset + chunkSize) {
+        const attrsStartOffset = attrExt + attrStart;
+        const attrsEnd = attrsStartOffset + attrCount * attrSize;
+        if (attrStart < 20 || attrSize < 20 || attrsStartOffset > offset + chunkSize || attrsEnd > offset + chunkSize) {
           throw new Error(`Corrupt AXML manifest attributes (${sourceLabel})`);
         }
         for (let i = 0; i < attrCount; i++) {
-          const aOff = attrExt + attrStart + i * attrSize;
+          const aOff = attrsStartOffset + i * attrSize;
           const nsIdx = xml.readInt32LE(aOff);
           const attrNameIdx = xml.readInt32LE(aOff + 4);
           const rawValueIdx = xml.readInt32LE(aOff + 8);
@@ -331,11 +488,17 @@ export function parseAxmlManifest(xml, sourceLabel = 'AndroidManifest.xml') {
     offset += chunkSize;
   }
 
+  if (!seenRootElement) {
+    throw new Error(`Missing root <manifest> element in ${sourceLabel}`);
+  }
   if (!packageName) {
     throw new Error(`Could not read manifest package from ${sourceLabel}`);
   }
   if (!Number.isSafeInteger(versionCode) || versionCode <= 0) {
     throw new Error(`Could not read valid android:versionCode from ${sourceLabel}: ${versionCode}`);
+  }
+  if (versionName === null || versionName.trim() === '') {
+    throw new Error(`Could not read valid android:versionName from ${sourceLabel}`);
   }
   return { packageName, versionCode, versionName };
 }
@@ -346,14 +509,6 @@ export function readApkManifestMetadata(apkPath) {
   return parseAxmlManifest(xml, apkPath);
 }
 
-function digestFile(absPath) {
-  const buf = fs.readFileSync(absPath);
-  return {
-    size: buf.length,
-    sha256: crypto.createHash('sha256').update(buf).digest('hex')
-  };
-}
-
 function validateApkMetadata(apkMeta, expected, label) {
   const errors = [];
   if (apkMeta.packageName !== expected.applicationId) {
@@ -362,7 +517,7 @@ function validateApkMetadata(apkMeta, expected, label) {
   if (apkMeta.versionCode !== expected.versionCode) {
     errors.push(`${label} APK versionCode: expected ${JSON.stringify(expected.versionCode)}, got ${JSON.stringify(apkMeta.versionCode)}`);
   }
-  if (apkMeta.versionName !== null && apkMeta.versionName !== expected.versionName) {
+  if (apkMeta.versionName !== expected.versionName) {
     errors.push(`${label} APK versionName: expected ${JSON.stringify(expected.versionName)}, got ${JSON.stringify(apkMeta.versionName)}`);
   }
   return errors;
@@ -389,16 +544,36 @@ export function buildManifest(root, { notes, date }) {
   if (apkErrors.length > 0) {
     throw new Error(`APK embedded manifest mismatch (rebuild APKs to match ${GRADLE_REL}):\n- ${apkErrors.join('\n- ')}`);
   }
-  const phoneDigest = digestFile(phoneApkPath);
-  const tvDigest = digestFile(tvApkPath);
+  const phoneBuf = fs.readFileSync(phoneApkPath);
+  const tvBuf = fs.readFileSync(tvApkPath);
+  if (phoneBuf.length <= 0 || phoneBuf.length > MAX_APK_BYTES) {
+    throw new Error(`phone APK size out of bounds (${phoneBuf.length} B, max ${MAX_APK_BYTES} B)`);
+  }
+  if (tvBuf.length <= 0 || tvBuf.length > MAX_APK_BYTES) {
+    throw new Error(`tv APK size out of bounds (${tvBuf.length} B, max ${MAX_APK_BYTES} B)`);
+  }
+  inspectApkSigningBlock(phoneBuf, phoneApkPath);
+  inspectApkSigningBlock(tvBuf, tvApkPath);
+  const phoneDigest = {
+    size: phoneBuf.length,
+    sha256: crypto.createHash('sha256').update(phoneBuf).digest('hex')
+  };
+  const tvDigest = {
+    size: tvBuf.length,
+    sha256: crypto.createHash('sha256').update(tvBuf).digest('hex')
+  };
   const updatedAt = date || formatUtcDate();
-  if (!DATE_RE.test(updatedAt)) {
-    throw new Error(`Invalid --date "${updatedAt}" (expected YYYY-MM-DD)`);
+  if (!isValidCalendarDate(updatedAt)) {
+    throw new Error(`Invalid --date "${updatedAt}" (expected real YYYY-MM-DD calendar date)`);
+  }
+  const normalizedNotes = typeof notes === 'string' ? notes.trim() : '';
+  if (normalizedNotes.length > MAX_NOTES_LENGTH) {
+    throw new Error(`Invalid notes length: ${normalizedNotes.length} (max ${MAX_NOTES_LENGTH})`);
   }
   return {
     schema: 1,
     updatedAt,
-    notes: String(notes ?? '').trim(),
+    notes: normalizedNotes,
     phone: {
       applicationId: meta.phoneAppId,
       versionCode: meta.versionCode,
@@ -426,13 +601,21 @@ export function checkManifest(root) {
   const actual = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const errors = [];
   if (actual.schema !== 1) errors.push(`schema: expected 1, got ${actual.schema}`);
-  const actualDate = String(actual.updatedAt || '');
-  const hasValidDate = DATE_RE.test(actualDate);
+  const actualDate = actual.updatedAt;
+  const hasValidDate = isValidCalendarDate(actualDate);
   if (!hasValidDate) {
     errors.push(`updatedAt: invalid date "${actual.updatedAt}"`);
   }
+  let hasValidNotes = true;
+  if (actual.notes !== undefined && typeof actual.notes !== 'string') {
+    errors.push(`notes: expected string, got ${typeof actual.notes}`);
+    hasValidNotes = false;
+  } else if (typeof actual.notes === 'string' && actual.notes.length > MAX_NOTES_LENGTH) {
+    errors.push(`notes: exceeds max length ${MAX_NOTES_LENGTH}`);
+    hasValidNotes = false;
+  }
   const expected = buildManifest(root, {
-    notes: actual.notes,
+    notes: hasValidNotes && typeof actual.notes === 'string' ? actual.notes : '',
     date: hasValidDate ? actualDate : formatUtcDate()
   });
   for (const flavor of ['phone', 'tv']) {

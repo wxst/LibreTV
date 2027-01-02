@@ -286,6 +286,20 @@ function buildSingleEntryZip(entryName, data, { deflate = false } = {}) {
   nameBuf.copy(localHeader, 30);
 
   const cdOffset = localHeader.length + compData.length;
+  const sigValue = Buffer.from('test-v2-sig');
+  const pairLen = 4 + sigValue.length;
+  const pair = Buffer.alloc(8 + pairLen);
+  pair.writeBigUInt64LE(BigInt(pairLen), 0);
+  pair.writeUInt32LE(0x7109871a, 8);
+  sigValue.copy(pair, 12);
+  const blockBodySize = BigInt(pair.length + 24);
+  const sigBlock = Buffer.alloc(8 + pair.length + 8 + 16);
+  sigBlock.writeBigUInt64LE(blockBodySize, 0);
+  pair.copy(sigBlock, 8);
+  sigBlock.writeBigUInt64LE(blockBodySize, 8 + pair.length);
+  sigBlock.write('APK Sig Block 42', 16 + pair.length, 'ascii');
+
+  const signedCdOffset = cdOffset + sigBlock.length;
   const cdHeader = Buffer.alloc(46 + nameBuf.length);
   cdHeader.writeUInt32LE(0x02014b50, 0);
   cdHeader.writeUInt16LE(20, 4);
@@ -302,10 +316,10 @@ function buildSingleEntryZip(entryName, data, { deflate = false } = {}) {
   eocd.writeUInt16LE(1, 8);
   eocd.writeUInt16LE(1, 10);
   eocd.writeUInt32LE(cdHeader.length, 12);
-  eocd.writeUInt32LE(cdOffset, 16);
+  eocd.writeUInt32LE(signedCdOffset, 16);
   eocd.writeUInt16LE(0, 20);
 
-  return Buffer.concat([localHeader, compData, cdHeader, eocd]);
+  return Buffer.concat([localHeader, compData, sigBlock, cdHeader, eocd]);
 }
 
 function makeTempRepo({ versionCode = 11, versionName = '1.2.6', phoneApkMeta, tvApkMeta, updatedAt = '2027-01-02' }) {

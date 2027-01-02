@@ -13,6 +13,7 @@
     let bannerFlowActive = false;
     let lastBannerVisible = false;
     let lastNativeVersionName = '';
+    let pendingCheckFocusRestore = false;
 
     function isAndroidBrowser(ua = navigator.userAgent) {
         return /Android/i.test(ua || '') && !/LibreTVApp\//.test(ua || '');
@@ -275,6 +276,17 @@
         return false;
     }
 
+    function focusSafeCardFallback() {
+        const target = (uiRefs?.updateBox && !uiRefs.updateBox.hidden)
+            ? uiRefs.updateBox
+            : uiRefs?.card;
+        if (!target) return false;
+        if (typeof target.setAttribute === 'function' && target.getAttribute?.('tabindex') === null) {
+            target.setAttribute('tabindex', '-1');
+        }
+        return focusControl(target);
+    }
+
     function findPageFocusTarget() {
         const candidates = [];
         const searchInput = document.getElementById?.('searchInput');
@@ -311,15 +323,22 @@
             uiRefs.bannerDownloadLink,
             uiRefs.bannerDismissBtn
         ];
-        const cardControls = [
+        const safeCardControls = [
             uiRefs.cancelBtn,
             uiRefs.installBtn,
             uiRefs.downloadLink,
-            uiRefs.checkBtn,
-            uiRefs.changeSiteBtn
+            uiRefs.checkBtn
         ];
+        const cardControls = [...safeCardControls, uiRefs.changeSiteBtn];
         const wasFocusedInBanner = isFocusInside(uiRefs.banner, bannerControls, previousActive);
         const wasFocusedInCard = !wasFocusedInBanner && isFocusInside(uiRefs.card, cardControls, previousActive);
+        const wasFocusedOnCheckFallback = wasFocusedInCard && (
+            previousActive === uiRefs.updateBox ||
+            previousActive === uiRefs.card
+        );
+        if (previousActive && !wasFocusedOnCheckFallback && previousActive !== uiRefs.checkBtn) {
+            pendingCheckFocusRestore = false;
+        }
 
         const message = buildUpdateMessage(state);
         const legacyInfo = state.legacy ? resolveLegacyInfo(state) : null;
@@ -394,11 +413,20 @@
         lastBannerVisible = showBanner;
 
         if (wasFocusedInBanner && !isControlActionable(previousActive, uiRefs.banner)) {
+            pendingCheckFocusRestore = false;
             if (!showBanner || !focusFirstActionable(bannerControls, uiRefs.banner)) {
                 focusControl(findPageFocusTarget());
             }
         } else if (wasFocusedInCard && !isControlActionable(previousActive, uiRefs.card)) {
-            focusFirstActionable(cardControls, uiRefs.card);
+            if (previousActive === uiRefs.checkBtn) {
+                pendingCheckFocusRestore = true;
+            }
+            if (!focusFirstActionable(safeCardControls, uiRefs.card)) {
+                focusSafeCardFallback();
+            }
+        } else if (pendingCheckFocusRestore && wasFocusedOnCheckFallback && isControlActionable(uiRefs.checkBtn, uiRefs.card)) {
+            pendingCheckFocusRestore = false;
+            focusControl(uiRefs.checkBtn);
         }
     }
 
@@ -576,7 +604,12 @@
                 uiRefs.descEl.textContent = '支持遥控器方向键操作与自动检查更新。';
             }
 
-            uiRefs.checkBtn?.addEventListener('click', () => triggerCheck(true));
+            uiRefs.checkBtn?.addEventListener('click', () => {
+                if (document.activeElement === uiRefs.checkBtn) {
+                    pendingCheckFocusRestore = true;
+                }
+                triggerCheck(true);
+            });
             uiRefs.installBtn?.addEventListener('click', () => triggerStart(false));
             uiRefs.bannerInstallBtn?.addEventListener('click', () => triggerStart(true));
             uiRefs.cancelBtn?.addEventListener('click', triggerCancel);
