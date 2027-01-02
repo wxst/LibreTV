@@ -16,6 +16,8 @@
     const QIYI_WINDOW_CHUNKS = 3;
     const QIYI_LAZY_CHUNKS = 2;
     const LAZY_PREFETCH_SECONDS = 120;
+    const LAZY_RETRY_MAX = 3;
+    const LAZY_RETRY_BACKOFF_MS = 15000;
     const MGTV_LIST_CACHE_LIMIT = 20;
     const SEARCH_CACHE_LIMIT = 50;
     const MAX_TEXT = 40;
@@ -163,11 +165,18 @@
 
     // 芒果：从任意一期的视频 ID 拿到整档节目的分期（标题里有第几期）和每月节目单（有播出日期）
     const mgtvLists = new Map();
-    async function mgtvEpisodes(cid, vid, signal) {
-        const key = `${cid}`;
-        if (mgtvLists.has(key)) {
-            const cached = mgtvLists.get(key);
-            setBounded(mgtvLists, key, cached, MGTV_LIST_CACHE_LIMIT);
+    async function mgtvEpisodes(cid, vid, signal, options = {}) {
+        const includeDates = options.includeDates !== false;
+        const fullKey = `${cid}`;
+        const simpleKey = `${cid}:simple`;
+        if (mgtvLists.has(fullKey)) {
+            const cached = mgtvLists.get(fullKey);
+            setBounded(mgtvLists, fullKey, cached, MGTV_LIST_CACHE_LIMIT);
+            return cached;
+        }
+        if (!includeDates && mgtvLists.has(simpleKey)) {
+            const cached = mgtvLists.get(simpleKey);
+            setBounded(mgtvLists, simpleKey, cached, MGTV_LIST_CACHE_LIMIT);
             return cached;
         }
         const headers = API_CONFIG.search.headers;
@@ -175,17 +184,20 @@
         if (signal?.aborted || !list) return [];
         const items = Array.isArray(list?.data?.list) ? list.data.list : [];
         const dates = new Map();
-        const monthsResponse = await window.fetchVodApiJson(`https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=&page=1`, headers, signal).catch(() => null);
-        if (signal?.aborted) return [];
-        const months = monthsResponse?.data;
-        const monthIds = (months?.tab_m || []).map(item => item.m).filter(Boolean).slice(0, 12);
-        const monthPages = await pool(monthIds.map(month => () => window.fetchVodApiJson(
-            `https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=${month}&page=1`, headers, signal).then(r => (r ? (r.data ?? {}) : null)).catch(() => null)), MGTV_CONCURRENCY, signal);
-        if (signal?.aborted) return [];
-        const allMonthsLoaded = Boolean(monthsResponse) && monthPages.every(page => page !== null);
-        const pages = [months, ...monthPages];
-        for (const page of pages) for (const item of page?.list || []) {
-            if (/^\d{4}-\d{2}-\d{2}$/.test(item.t2 || '')) dates.set(String(item.video_id), item.t2.replace(/-/g, ''));
+        let allMonthsLoaded = true;
+        if (includeDates) {
+            const monthsResponse = await window.fetchVodApiJson(`https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=&page=1`, headers, signal).catch(() => null);
+            if (signal?.aborted) return [];
+            const months = monthsResponse?.data;
+            const monthIds = (months?.tab_m || []).map(item => item.m).filter(Boolean).slice(0, 12);
+            const monthPages = await pool(monthIds.map(month => () => window.fetchVodApiJson(
+                `https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=${month}&page=1`, headers, signal).then(r => (r ? (r.data ?? {}) : null)).catch(() => null)), MGTV_CONCURRENCY, signal);
+            if (signal?.aborted) return [];
+            allMonthsLoaded = Boolean(monthsResponse) && monthPages.every(page => page !== null);
+            const pages = [months, ...monthPages];
+            for (const page of pages) for (const item of page?.list || []) {
+                if (/^\d{4}-\d{2}-\d{2}$/.test(item.t2 || '')) dates.set(String(item.video_id), item.t2.replace(/-/g, ''));
+            }
         }
         const showTitle = (text, title) => String(text || '').replace(title || '', '').split(/[:：]/)[0];
         const episodes = items.map((item, order) => {
@@ -196,7 +208,9 @@
             if (date) features.date = date;
             return { features, order, vid: String(item.video_id), name: short, seconds: parseDurationSeconds(item.time), intact: String(item.isIntact) === '1' };
         });
-        if (episodes.length && !signal?.aborted && allMonthsLoaded) setBounded(mgtvLists, key, episodes, MGTV_LIST_CACHE_LIMIT);
+        if (episodes.length && !signal?.aborted && allMonthsLoaded) {
+            setBounded(mgtvLists, includeDates ? fullKey : simpleKey, episodes, MGTV_LIST_CACHE_LIMIT);
+        }
         return episodes;
     }
 
@@ -417,6 +431,7 @@
             return thinUncached(comments, perSecond);
         }
         if (!state) {
+            meta.streamState.cacheByRate.clear();
             state = { processedChunks: 0, buckets: new Map(), sortedSeconds: [], pickedBySecond: new Map(), merged: [] };
             meta.streamState.cacheByRate.set(perSecond, state);
         }
@@ -495,8 +510,28 @@
         return Array.from({ length: maxChunks }, (_, i) => start + i);
     }
 
-    async function fetchQiyiChunks(tvid, chunks, { signal, from, onItems, fetched, inFlight = new Set() }) {
-        const pending = chunks.filter(index => !fetched.has(index) && !inFlight.has(index));
+    function canAttemptLazyUnit(failures, index, now) {
+        const fail = failures?.get?.(index);
+        if (!fail) return true;
+        if (fail.attempts >= LAZY_RETRY_MAX) return false;
+        return now >= fail.nextRetryAt;
+    }
+
+    function recordLazyFailure(failures, index, now = Date.now()) {
+        if (!failures) return;
+        const attempts = (failures.get(index)?.attempts || 0) + 1;
+        // Allow one quick retry for transient blips, then back off and cap at LAZY_RETRY_MAX.
+        const delay = attempts === 1 ? 0 : LAZY_RETRY_BACKOFF_MS * (2 ** (attempts - 2));
+        failures.set(index, { attempts, nextRetryAt: now + delay });
+    }
+
+    function isLazyUnitDone(fetched, failures, index) {
+        return fetched.has(index) || (failures?.get?.(index)?.attempts || 0) >= LAZY_RETRY_MAX;
+    }
+
+    async function fetchQiyiChunks(tvid, chunks, { signal, from, onItems, fetched, inFlight = new Set(), failures = null }) {
+        const now = Date.now();
+        const pending = chunks.filter(index => !fetched.has(index) && !inFlight.has(index) && canAttemptLazyUnit(failures, index, now));
         if (!pending.length) return [];
         const path = `https://cmts.iqiyi.com/bullet/${tvid.slice(-4, -2)}/${tvid.slice(-2)}/${tvid}_300_`;
         const order = nearestFirst(pending.map(index => index * QIYI_STEP_SECONDS), from);
@@ -506,14 +541,25 @@
             try {
                 const file = await fetch(`${path}${index + 1}.z`, { signal, credentials: 'omit' });
                 if (!file.ok) {
-                    if (file.status === 404 && !signal?.aborted) fetched.add(index);
+                    if (file.status === 404 && !signal?.aborted) {
+                        fetched.add(index);
+                        failures?.delete?.(index);
+                    } else if (!signal?.aborted) {
+                        recordLazyFailure(failures, index);
+                    }
                     return [];
                 }
                 const stream = file.body.pipeThrough(new DecompressionStream('deflate'));
                 const xml = await new Response(stream).text();
                 const items = parseIqiyiXml(xml);
-                if (!signal?.aborted) fetched.add(index);
+                if (!signal?.aborted) {
+                    fetched.add(index);
+                    failures?.delete?.(index);
+                }
                 return items;
+            } catch {
+                if (!signal?.aborted) recordLazyFailure(failures, index);
+                return [];
             } finally {
                 inFlight.delete(index);
             }
@@ -521,7 +567,7 @@
         return pages.flat().filter(Boolean);
     }
 
-    async function loadQiyi({ id }, { signal, duration, from, onItems, fetched = new Set(), inFlight = new Set(), state = null }) {
+    async function loadQiyi({ id }, { signal, duration, from, onItems, fetched = new Set(), inFlight = new Set(), failures = null, state = null }) {
         if (typeof DecompressionStream === 'undefined') return [];
         const response = await fetch(`https://pcw-api.iq.com/api/decode/${id}?platformId=3&modeCode=intl&langCode=sg`, { signal, credentials: 'omit' });
         // Keep the id as text: some exceed the safe integer range of JSON numbers.
@@ -530,7 +576,7 @@
         if (state) state.tvid = tvid;
         // When duration is unknown, fetch a bounded window around playback instead of 24 blind requests.
         const chunks = qiyiChunkWindow(from, duration, QIYI_WINDOW_CHUNKS);
-        return fetchQiyiChunks(tvid, chunks, { signal, from, onItems, fetched, inFlight });
+        return fetchQiyiChunks(tvid, chunks, { signal, from, onItems, fetched, inFlight, failures });
     }
 
     function mgtvMinuteWindow(from, duration, maxMinutes = MGTV_WINDOW_MINUTES) {
@@ -544,8 +590,9 @@
         return Array.from({ length: Math.max(0, end - start) }, (_, i) => start + i);
     }
 
-    async function fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched, inFlight = new Set() }) {
-        const pending = minutes.filter(minute => !fetched.has(minute) && !inFlight.has(minute));
+    async function fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched, inFlight = new Set(), failures = null }) {
+        const now = Date.now();
+        const pending = minutes.filter(minute => !fetched.has(minute) && !inFlight.has(minute) && canAttemptLazyUnit(failures, minute, now));
         if (!pending.length) return [];
         const order = nearestFirst(pending.map(minute => minute * 60), from);
         const orderedMinutes = order.map(i => pending[i]);
@@ -556,11 +603,19 @@
                     `https://galaxy.bz.mgtv.com/rdbarrage?version=3.0.0&vid=${vid}&abroad=0&pid=0&os&uuid&deviceid&cid=${cid}&ticket&time=${minute * 60000}&mac&platform=0`,
                     API_CONFIG.search.headers, signal
                 );
-                if (signal?.aborted || page === null || page === undefined) return [];
+                if (signal?.aborted) return [];
+                if (page === null || page === undefined) {
+                    recordLazyFailure(failures, minute);
+                    return [];
+                }
                 fetched.add(minute);
+                failures?.delete?.(minute);
                 return (page?.data?.items || []).map(item => ({
                     text: item.content, time: Number(item.time) / 1000, likes: Number(item.up) || 0
                 }));
+            } catch {
+                if (!signal?.aborted) recordLazyFailure(failures, minute);
+                return [];
             } finally {
                 inFlight.delete(minute);
             }
@@ -568,10 +623,10 @@
         return pages.flat().filter(Boolean);
     }
 
-    async function loadMgtv({ cid, vid }, { signal, duration, from, onItems, fetched = new Set(), inFlight = new Set() }) {
+    async function loadMgtv({ cid, vid }, { signal, duration, from, onItems, fetched = new Set(), inFlight = new Set(), failures = null }) {
         // Never fall back to 7200s (120 proxied requests): fetch a bounded window around playback.
         const minutes = mgtvMinuteWindow(from, duration, MGTV_WINDOW_MINUTES);
-        return fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched, inFlight });
+        return fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched, inFlight, failures });
     }
 
     const LOADERS = { qq: loadQq, qiyi: loadQiyi, imgo: loadMgtv };
@@ -684,11 +739,18 @@
             };
             const fetched = (source.site === 'imgo' || source.site === 'qiyi') ? new Set() : null;
             const inFlight = (source.site === 'imgo' || source.site === 'qiyi') ? new Set() : null;
+            const failures = (source.site === 'imgo' || source.site === 'qiyi') ? new Map() : null;
             const loaderState = source.site === 'qiyi' ? { tvid: '' } : null;
-            const raw = await LOADERS[source.site](source, { signal, duration, from, onItems, fetched, inFlight, state: loaderState }).catch(() => []);
+            const raw = await LOADERS[source.site](source, { signal, duration, from, onItems, fetched, inFlight, failures, state: loaderState }).catch(() => []);
             if (signal?.aborted) return null;
-            if (raw.length > (best?.raw.length || 0)) {
-                best = { ...meta, raw, source, fetched, inFlight, loaderState, streamState };
+            const canLazyLoad = Boolean(
+                fetched && (
+                    source.site === 'imgo'
+                    || (source.site === 'qiyi' && loaderState?.tvid && !(Number.isFinite(duration) && duration > 0))
+                )
+            );
+            if (raw.length > (best?.raw.length || 0) || (!best && canLazyLoad)) {
+                best = { ...meta, raw, source, fetched, inFlight, failures, loaderState, streamState };
             }
             if (raw.length >= ENOUGH) break;
         }
@@ -696,7 +758,7 @@
         // 平台正片多长（芒果有），用来认出资源站插播的广告
         let seconds = best.source.seconds || 0;
         if (!seconds && best.site === 'imgo') {
-            const list = await mgtvEpisodes(best.source.cid, best.source.vid, signal).catch(() => []);
+            const list = await mgtvEpisodes(best.source.cid, best.source.vid, signal, { includeDates: isVariety }).catch(() => []);
             seconds = list.find(item => item.vid === String(best.source.vid))?.seconds || 0;
         }
         const result = { ...best, seconds };
@@ -707,9 +769,9 @@
         const appendLazyItems = items => {
             if (!items.length) return;
             if (streamState && !streamState.chunks.length && result.raw.length) {
-                streamState.chunks.push(result.raw);
+                streamState.chunks.push(result.raw.slice());
             }
-            result.raw = result.raw.concat(items);
+            for (const item of items) result.raw.push(item);
             if (streamState) {
                 streamState.chunks.push(items);
                 incrementalRawMeta.set(result.raw, { streamState, chunkCount: streamState.chunks.length });
@@ -719,6 +781,7 @@
             const mgtvSource = best.source;
             const fetched = best.fetched;
             const inFlight = best.inFlight || new Set();
+            const failures = best.failures || new Map();
             let loadingMore = false;
             result.loadAround = (position, totalDuration = seconds || duration, onUpdate = null) => {
                 if (loadingMore || signal?.aborted) return Promise.resolve(0);
@@ -727,16 +790,17 @@
                 const hasDuration = Number.isFinite(totalDuration) && totalDuration > 0;
                 const maxMinute = hasDuration ? Math.max(1, Math.ceil(totalDuration / 60)) : Infinity;
                 let nextUnfetched = center;
-                while (nextUnfetched < maxMinute && fetched.has(nextUnfetched)) nextUnfetched++;
+                while (nextUnfetched < maxMinute && isLazyUnitDone(fetched, failures, nextUnfetched)) nextUnfetched++;
                 if (nextUnfetched >= maxMinute) return Promise.resolve(0);
                 // Prefetch the next window when less than 2 minutes remain in the current fetched range.
                 if (nextUnfetched * 60 - pos >= LAZY_PREFETCH_SECONDS) return Promise.resolve(0);
                 const fetchFrom = nextUnfetched > center ? nextUnfetched * 60 : pos;
+                const now = Date.now();
                 const minutes = mgtvMinuteWindow(fetchFrom, totalDuration, MGTV_LAZY_STEP_MINUTES)
-                    .filter(minute => !fetched.has(minute) && !inFlight.has(minute));
+                    .filter(minute => !fetched.has(minute) && !inFlight.has(minute) && canAttemptLazyUnit(failures, minute, now));
                 if (!minutes.length) return Promise.resolve(0);
                 loadingMore = true;
-                return fetchMgtvMinutes(mgtvSource, minutes, { signal, from: fetchFrom, fetched, inFlight })
+                return fetchMgtvMinutes(mgtvSource, minutes, { signal, from: fetchFrom, fetched, inFlight, failures })
                     .then(items => {
                         if (!signal?.aborted && items.length) {
                             appendLazyItems(items);
@@ -751,6 +815,7 @@
             const tvid = best.loaderState.tvid;
             const fetched = best.fetched;
             const inFlight = best.inFlight || new Set();
+            const failures = best.failures || new Map();
             let loadingMore = false;
             result.loadAround = (position, totalDuration = seconds || duration, onUpdate = null) => {
                 if (loadingMore || signal?.aborted) return Promise.resolve(0);
@@ -759,16 +824,17 @@
                 const hasDuration = Number.isFinite(totalDuration) && totalDuration > 0;
                 const maxChunk = hasDuration ? Math.max(1, Math.ceil(totalDuration / QIYI_STEP_SECONDS)) : Infinity;
                 let nextUnfetched = center;
-                while (nextUnfetched < maxChunk && fetched.has(nextUnfetched)) nextUnfetched++;
+                while (nextUnfetched < maxChunk && isLazyUnitDone(fetched, failures, nextUnfetched)) nextUnfetched++;
                 if (nextUnfetched >= maxChunk) return Promise.resolve(0);
                 if (nextUnfetched * QIYI_STEP_SECONDS - pos >= LAZY_PREFETCH_SECONDS) return Promise.resolve(0);
+                const now = Date.now();
                 const chunks = [];
                 for (let idx = nextUnfetched; idx < Math.min(maxChunk, nextUnfetched + QIYI_LAZY_CHUNKS); idx++) {
-                    if (!fetched.has(idx) && !inFlight.has(idx)) chunks.push(idx);
+                    if (!fetched.has(idx) && !inFlight.has(idx) && canAttemptLazyUnit(failures, idx, now)) chunks.push(idx);
                 }
                 if (!chunks.length) return Promise.resolve(0);
                 loadingMore = true;
-                return fetchQiyiChunks(tvid, chunks, { signal, from: nextUnfetched * QIYI_STEP_SECONDS, fetched, inFlight })
+                return fetchQiyiChunks(tvid, chunks, { signal, from: nextUnfetched * QIYI_STEP_SECONDS, fetched, inFlight, failures })
                     .then(items => {
                         if (!signal?.aborted && items.length) {
                             appendLazyItems(items);
@@ -783,6 +849,7 @@
         delete result.source;
         delete result.fetched;
         delete result.inFlight;
+        delete result.failures;
         delete result.loaderState;
         delete result.streamState;
         return result;

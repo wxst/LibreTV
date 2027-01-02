@@ -581,12 +581,22 @@
         modal.classList.remove('hidden');
         return new Promise(resolve => {
             modalChoiceResolve = resolve;
+            let renderedCount = 0;
             detail.episodes.forEach((url, index) => {
+                if (!playable(url)) return;
+                renderedCount++;
                 const button = document.createElement('button');
                 button.textContent = detail.episodeNames?.[index] || `第 ${index + 1} 集`;
                 button.onclick = () => { modalChoiceResolve = null; window.closeModal?.(); resolve(index); };
                 content.appendChild(button);
             });
+            if (!renderedCount) {
+                const empty = document.createElement('p');
+                empty.textContent = '该资源暂无可用播放地址';
+                content.appendChild(empty);
+                modalChoiceResolve = null;
+                resolve(-1);
+            }
         });
     }
     function cancelChoice() { modalChoiceResolve?.(-1); modalChoiceResolve = null; }

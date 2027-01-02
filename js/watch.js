@@ -1,7 +1,9 @@
 // 兼容旧版 /watch 书签：立即将参数转发到 player.html，不做人为等待
 (function() {
     const currentParams = new URLSearchParams(window.location.search);
-    const playerUrlObj = new URL('player.html', window.location.origin);
+    const rawBaseHref = window.location.href || `${window.location.origin}/watch.html`;
+    const baseHref = rawBaseHref.replace(/\/watch\/(?=[?#]|$)/i, '/');
+    const playerUrlObj = new URL('player.html', baseHref);
 
     // 保留所有原始参数
     currentParams.forEach((value, key) => {
@@ -61,6 +63,18 @@
     const metaRefresh = document.querySelector('meta[http-equiv="refresh"]');
     if (metaRefresh) {
         metaRefresh.content = `0; url=${finalPlayerUrl}`;
+    }
+
+    const updateManualRedirect = () => {
+        const manualLink = typeof document.getElementById === 'function'
+            ? document.getElementById('manual-redirect')
+            : null;
+        if (manualLink) manualLink.href = finalPlayerUrl;
+    };
+    if (document.readyState === 'loading') {
+        document.addEventListener?.('DOMContentLoaded', updateManualRedirect, { once: true });
+    } else {
+        updateManualRedirect();
     }
 
     window.location.replace(finalPlayerUrl);
