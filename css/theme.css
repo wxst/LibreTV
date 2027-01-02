@@ -591,6 +591,9 @@ html body .lt-recent-head button:hover { color: var(--lt-text); }
 }
 
 html body .search-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
     padding: 0.35rem 0.6rem 0.35rem 0.9rem;
     border-radius: 999px;
     font-size: 0.8rem;
@@ -601,10 +604,44 @@ html body .search-tag {
     transition: all 0.25s var(--lt-ease);
 }
 
-html body .search-tag:hover {
+html body .search-tag:hover,
+html body .search-tag:focus-within {
     background: rgba(139, 92, 246, 0.16);
     border-color: rgba(139, 92, 246, 0.45);
     transform: translateY(-1px);
+}
+
+html body .search-tag-query,
+html body .search-tag-delete {
+    background: transparent;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+    cursor: pointer;
+    box-shadow: none;
+}
+
+html body .search-tag-delete {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--lt-faint);
+    padding-left: 0.25rem;
+    border-radius: 999px;
+    transition: color 0.2s var(--lt-ease);
+}
+
+html body .search-tag-delete:hover,
+html body .search-tag-delete:focus-visible {
+    color: #f87171;
+}
+
+html body .search-tag-query:focus-visible,
+html body .search-tag-delete:focus-visible {
+    outline: 2px solid rgba(139, 92, 246, 0.8);
+    outline-offset: 2px;
+    border-radius: 4px;
 }
 
 /* ========== 首页：区块标题 ========== */
@@ -1880,3 +1917,35 @@ body.tv-mode.lt-player-page::before {
 html.tv-mode #castButton,
 html.tv-mode #downloadVideoButton,
 html.tv-mode .ios-install-hint { display: none !important; }
+
+/* Service Worker 新版本更新提示条（Aurora 主题） */
+.lt-sw-update-banner {
+    position: fixed;
+    right: 16px;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    z-index: 9999;
+    max-width: calc(100vw - 32px);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-radius: 14px;
+    background: var(--lt-surface-solid);
+    color: var(--lt-text);
+    border: 1px solid var(--lt-line-strong);
+    -webkit-backdrop-filter: var(--lt-blur);
+    backdrop-filter: var(--lt-blur);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45);
+    font-size: 13px;
+    line-height: 1.4;
+}
+
+.lt-sw-update-text {
+    color: var(--lt-text);
+    margin-right: 2px;
+}
+
+.lt-sw-update-dismiss {
+    color: var(--lt-muted);
+}

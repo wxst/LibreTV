@@ -202,6 +202,7 @@ function loadDoubanFilterResults(reset = true) {
     const moreButton = document.getElementById('douban-more');
 
     if (reset) {
+        window.SourceAvailability?.clearQueue?.();
         showDoubanLoadingOverlay(container);
         setDoubanButtonVisible('douban-more', false);
     } else if (moreButton) {
@@ -226,11 +227,15 @@ function loadDoubanFilterResults(reset = true) {
             console.error('豆瓣筛选加载失败：', error);
             if (reset) {
                 container.innerHTML = `
-                    <div class="col-span-full text-center py-8">
+                    <div class="col-span-full text-center py-8" data-douban-error="true">
                         <div class="text-red-400">❌ 筛选结果加载失败，请稍后重试</div>
                         <div class="text-gray-500 text-sm mt-2">可以先关闭“筛选”，用上方标签浏览</div>
+                        <button type="button" class="lt-btn lt-btn-sm mt-3" data-douban-retry>重试</button>
                     </div>
                 `;
+                container.querySelector?.('[data-douban-retry]')?.addEventListener?.('click', () => {
+                    loadDoubanFilterResults(true);
+                });
             } else {
                 showToast('加载失败，请稍后重试', 'error');
             }
@@ -353,6 +358,9 @@ function fetchDoubanDataShared(url) {
 }
 
 function isDoubanAuthBlocked() {
+    if (typeof window.isAuthReadyForApp === 'function') {
+        return !window.isAuthReadyForApp();
+    }
     return Boolean(
         window.isPasswordRequired?.()
         || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
@@ -444,8 +452,10 @@ function switchDoubanKind(kind) {
         const inactiveToggle = targetKind === 'movie' ? tvToggle : movieToggle;
         activeToggle.classList.add('bg-pink-600', 'text-white');
         activeToggle.classList.remove('text-gray-300');
+        activeToggle.setAttribute?.('aria-pressed', 'true');
         inactiveToggle.classList.remove('bg-pink-600', 'text-white');
         inactiveToggle.classList.add('text-gray-300');
+        inactiveToggle.setAttribute?.('aria-pressed', 'false');
     }
 
     clearDoubanAutoLoadTimer();
@@ -558,10 +568,15 @@ function setupDoubanRefreshBtn() {
     if (!btn) return;
     
     btn.onclick = function() {
-        doubanPageStart += doubanPageSize;
-        // 列表不长的标签（如纪录片）翻到底就回到第一页，不显示空白页
-        if (doubanPageStart > 9 * doubanPageSize || (doubanTagTotal && doubanPageStart >= doubanTagTotal)) {
+        const container = document.getElementById('douban-results');
+        if (container && !hasRealDoubanCards(container)) {
             doubanPageStart = 0;
+        } else {
+            doubanPageStart += doubanPageSize;
+            // 列表不长的标签（如纪录片）翻到底就回到第一页，不显示空白页
+            if (doubanPageStart > 9 * doubanPageSize || (doubanTagTotal && doubanPageStart >= doubanTagTotal)) {
+                doubanPageStart = 0;
+            }
         }
         
         renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
@@ -574,6 +589,7 @@ function renderRecommend(tag, pageLimit, pageStart) {
     if (!container) return;
 
     clearDoubanAutoLoadTimer();
+    window.SourceAvailability?.clearQueue?.();
 
     if (isDoubanFilterMode()) {
         return loadDoubanFilterResults(true);
@@ -602,11 +618,15 @@ function renderRecommend(tag, pageLimit, pageStart) {
             if (!isCurrentRequest()) return;
             console.error("获取豆瓣数据失败：", error);
             container.innerHTML = `
-                <div class="col-span-full text-center py-8">
+                <div class="col-span-full text-center py-8" data-douban-error="true">
                     <div class="text-red-400">❌ 获取豆瓣数据失败，请稍后重试</div>
                     <div class="text-gray-500 text-sm mt-2">提示：使用VPN可能有助于解决此问题</div>
+                    <button type="button" class="lt-btn lt-btn-sm mt-3" data-douban-retry>重试</button>
                 </div>
             `;
+            container.querySelector?.('[data-douban-retry]')?.addEventListener?.('click', () => {
+                renderRecommend(tag, pageLimit, pageStart);
+            });
         });
 }
 
@@ -646,10 +666,14 @@ async function renderAdultRecommend(pageLimit, pageStart, isCurrentRequest = () 
         if (!isCurrentRequest()) return;
         console.error("获取成人视频数据失败：", error);
         container.innerHTML = `
-            <div class="col-span-full text-center py-8">
+            <div class="col-span-full text-center py-8" data-douban-error="true">
                 <div class="text-red-400">❌ 获取成人视频数据失败，请稍后重试</div>
+                <button type="button" class="lt-btn lt-btn-sm mt-3" data-douban-retry>重试</button>
             </div>
         `;
+        container.querySelector?.('[data-douban-retry]')?.addEventListener?.('click', () => {
+            renderRecommend(ADULT_RECOMMEND_TAG, pageLimit, pageStart);
+        });
     }
 }
 
@@ -990,7 +1014,7 @@ function showTagManageModal() {
     // 模态框内容
     modal.innerHTML = `
         <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
-            <button id="closeTagModal" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl">&times;</button>
+            <button id="closeTagModal" type="button" aria-label="关闭标签管理" class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl">&times;</button>
             
             <h3 class="text-xl font-bold text-white mb-4">标签管理 (${isMovie ? '电影' : '电视剧'})</h3>
             
@@ -1007,7 +1031,7 @@ function showTagManageModal() {
             <div class="border-t border-gray-700 pt-4">
                 <h4 class="text-lg font-medium text-gray-300 mb-3">添加新标签</h4>
                 <form id="addTagForm" class="flex items-center">
-                    <input type="text" id="newTagInput" placeholder="输入标签名称..." 
+                    <input type="text" id="newTagInput" placeholder="输入标签名称..." aria-label="新标签名称"
                            maxlength="${MAX_DOUBAN_TAG_LENGTH}"
                            class="flex-1 bg-[#222] text-white border border-gray-700 rounded px-3 py-2 focus:outline-none focus:border-pink-500">
                     <button type="submit" class="ml-2 bg-pink-600 hover:bg-pink-700 text-white px-4 py-2 rounded">添加</button>
@@ -1142,7 +1166,9 @@ function deleteTag(tag) {
             doubanCurrentTag = '热门';
             doubanPageStart = 0;
             doubanTagTotal = 0;
-            renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+            if (!isDoubanFilterMode()) {
+                renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+            }
         }
         
         // 重新渲染标签
