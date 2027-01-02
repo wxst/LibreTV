@@ -283,8 +283,26 @@ void main() {
         return result;
     }
 
+    let supportedCache = null;
+
     function isSupported() {
-        try { return Boolean(document.createElement('canvas').getContext('webgl2')); } catch { return false; }
+        if (supportedCache !== null) return supportedCache;
+        let canvas = null;
+        let gl = null;
+        try {
+            canvas = document.createElement('canvas');
+            gl = canvas.getContext('webgl2');
+            supportedCache = Boolean(gl);
+        } catch {
+            supportedCache = false;
+        } finally {
+            try { gl?.getExtension?.('WEBGL_lose_context')?.loseContext?.(); } catch { /* ignore */ }
+            if (canvas) {
+                canvas.width = 0;
+                canvas.height = 0;
+            }
+        }
+        return supportedCache;
     }
 
     // One enhancer per player. host: the player element (.art-video-player); video: its <video>.

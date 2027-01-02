@@ -131,6 +131,10 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
 
     function onMove(event) {
         if (!active || !gesture || event.touches.length !== 1) return;
+        if (options.isLongPressActive?.()) {
+            gesture = null;
+            return;
+        }
         // 全屏手势由这里统一处理；不让 Artplayer 自带的滑动调进度再收到移动事件，否则松手时会把进度改回去
         event.stopPropagation();
         const point = localPoint(event.touches[0]);
@@ -146,6 +150,7 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
                 return;
             }
             gesture.moved = true;
+            options.cancelLongPress?.();
         }
         event.preventDefault();
         event.stopPropagation();
@@ -189,6 +194,7 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
             update();
         }
         if (gesture?.moved) {
+            options.cancelLongPress?.();
             event.preventDefault();
             event.stopPropagation();
             suppressClickUntil = performance.now() + 500;
@@ -197,6 +203,7 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
     }
 
     function onCancel() {
+        options.cancelLongPress?.();
         if (gesture?.mode === 'seek') {
             clearTimeout(levelTimer);
             level.classList.remove('visible');

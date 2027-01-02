@@ -145,11 +145,69 @@
         host.appendChild(panel);
         const rows = panel.querySelector('.player-stats-rows');
         const graphs = { speed: [], network: [], buffer: [] };
+        const rowNodes = new Map();
+        const useNodeReuse = Boolean(rows && typeof rows.appendChild === 'function' && typeof rows.insertBefore === 'function' && typeof document.createElement === 'function');
         let timer = null;
         let previousFocus = null;
 
         const graphRow = (key, label, value, note) => `<dt>${label}</dt><dd><span class="player-stats-graph-value">${escapeHtml(value)}</span>
             <canvas class="player-stats-graph" data-graph="${key}" aria-hidden="true"></canvas>${note ? `<small>${escapeHtml(note)}</small>` : ''}</dd>`;
+
+        function syncRowNodes(entries) {
+            const activeKeys = new Set();
+            let cursor = rows.firstChild || null;
+            for (const entry of entries) {
+                activeKeys.add(entry.key);
+                let node = rowNodes.get(entry.key);
+                if (!node) {
+                    const dt = document.createElement('dt');
+                    dt.textContent = entry.label;
+                    const dd = document.createElement('dd');
+                    if (entry.graphKey) {
+                        const valueEl = document.createElement('span');
+                        valueEl.className = 'player-stats-graph-value';
+                        const canvas = document.createElement('canvas');
+                        canvas.className = 'player-stats-graph';
+                        canvas.dataset.graph = entry.graphKey;
+                        canvas.setAttribute('aria-hidden', 'true');
+                        const noteEl = document.createElement('small');
+                        noteEl.hidden = true;
+                        dd.append(valueEl, canvas, noteEl);
+                        node = { dt, dd, valueEl, canvas, noteEl };
+                    } else {
+                        node = { dt, dd };
+                    }
+                    rowNodes.set(entry.key, node);
+                } else if (node.dt.textContent !== entry.label) {
+                    node.dt.textContent = entry.label;
+                }
+                if (entry.graphKey) {
+                    if (node.valueEl.textContent !== entry.value) node.valueEl.textContent = entry.value;
+                    const noteText = entry.note || '';
+                    node.noteEl.hidden = !noteText;
+                    if (node.noteEl.textContent !== noteText) node.noteEl.textContent = noteText;
+                } else if (node.dd.textContent !== entry.value) {
+                    node.dd.textContent = entry.value;
+                }
+                if (node.dt !== cursor) rows.insertBefore(node.dt, cursor);
+                else cursor = cursor.nextSibling;
+                if (node.dd !== cursor) rows.insertBefore(node.dd, cursor);
+                else cursor = cursor.nextSibling;
+            }
+            for (const [key, node] of rowNodes.entries()) {
+                if (activeKeys.has(key)) continue;
+                node.dt.remove?.();
+                node.dd.remove?.();
+                rowNodes.delete(key);
+            }
+            for (const entry of entries) {
+                if (!entry.graphKey) continue;
+                const node = rowNodes.get(entry.key);
+                if (node?.canvas) {
+                    sparkline(node.canvas, graphs[entry.graphKey], entry.graphKey === 'buffer' ? '#34d399' : entry.graphKey === 'speed' ? '#a78bfa' : '#60a5fa');
+                }
+            }
+        }
 
         function render() {
             const video = getVideo();
@@ -182,17 +240,39 @@
             const versions = [window.Artplayer?.version && `ArtPlayer ${window.Artplayer.version}`, window.Hls?.version && hls && `hls.js ${window.Hls.version}`].filter(Boolean).join(' · ');
 
             const list = [
-                ['视频', [info.title, info.episode].filter(Boolean).join(' · ') || '—'],
-                ['资源站', [info.source, summary?.host].filter(Boolean).join(' · ') || '—'],
-                ['视口 / 丢帧', viewport + frames],
-                ['当前 / 最高分辨率', best?.height && levels.length > 1 ? `${current} / ${best.width}×${best.height}` : current],
-                ['编码', [videoCodec, audioCodec].filter(Boolean).join(' / ') || '—'],
-                ['码率', bitrate ? `${formatBits(bitrate)}${summary?.mediaBitrate ? '（实测）' : ''}` : '—'],
-                ['音量 / 倍速', `${video.muted ? '静音' : `${Math.round((video.volume || 0) * 100)}%`} / ${video.playbackRate || 1}x`]
+                ['video', '视频', [info.title, info.episode].filter(Boolean).join(' · ') || '—'],
+                ['source', '资源站', [info.source, summary?.host].filter(Boolean).join(' · ') || '—'],
+                ['viewport', '视口 / 丢帧', viewport + frames],
+                ['resolution', '当前 / 最高分辨率', best?.height && levels.length > 1 ? `${current} / ${best.width}×${best.height}` : current],
+                ['codec', '编码', [videoCodec, audioCodec].filter(Boolean).join(' / ') || '—'],
+                ['bitrate', '码率', bitrate ? `${formatBits(bitrate)}${summary?.mediaBitrate ? '（实测）' : ''}` : '—'],
+                ['volume', '音量 / 倍速', `${video.muted ? '静音' : `${Math.round((video.volume || 0) * 100)}%`} / ${video.playbackRate || 1}x`]
             ];
-            if (info.enhance) list.push(['画质增强', info.enhance]);
-            if (info.danmaku) list.push(['弹幕', info.danmaku]);
-            let html = list.map(([label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`).join('');
+            if (info.enhance) list.push(['enhance', '画质增强', info.enhance]);
+            if (info.danmaku) list.push(['danmaku', '弹幕', info.danmaku]);
+            if (useNodeReuse) {
+                const entries = list.map(([key, label, value]) => ({ key, label, value: String(value) }));
+                if (hls) {
+                    entries.push(
+                        { key: 'graph:speed', graphKey: 'speed', label: '连接速度', value: formatBits(speed), note: '' },
+                        { key: 'graph:network', graphKey: 'network', label: '网络活动', value: `${formatBytes(network)}/秒`, note: '' },
+                        { key: 'graph:buffer', graphKey: 'buffer', label: '缓冲健康度', value: `${ahead.toFixed(1)} 秒`, note: ahead < 3 && !video.paused ? '即将卡顿' : '' },
+                        { key: 'fragments', label: '分片', value: summary?.fragments ? `已加载 ${summary.fragments} 个，平均 ${summary.averageSegment.toFixed(1)} 秒/个；首字节 ${Math.round(summary.averageFirstByteMs)} ms，下载 ${Math.round(summary.averageLoadMs)} ms` : '—' },
+                        { key: 'downloaded', label: '本集已下载', value: formatBytes(summary?.bytes) },
+                        { key: 'ads', label: '广告过滤', value: ads?.removedSegments ? `已去掉 ${ads.removedSegments} 个分片（约 ${Math.round(ads.removedSeconds)} 秒）` : '未发现广告' }
+                    );
+                } else {
+                    entries.push(
+                        { key: 'graph:buffer', graphKey: 'buffer', label: '缓冲健康度', value: `${ahead.toFixed(1)} 秒`, note: '' },
+                        { key: 'nativeNetwork', label: '网络', value: '系统原生播放，浏览器不提供网络统计' }
+                    );
+                }
+                entries.push({ key: 'progress', label: '进度', value: `${formatClock(video.currentTime)} / ${formatClock(video.duration)}` });
+                if (versions) entries.push({ key: 'versions', label: '播放器', value: versions });
+                syncRowNodes(entries);
+                return;
+            }
+            let html = list.map(([, label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`).join('');
             if (hls) {
                 html += graphRow('speed', '连接速度', formatBits(speed), '');
                 html += graphRow('network', '网络活动', `${formatBytes(network)}/秒`, '');
@@ -230,6 +310,34 @@
             loop();
             focusElement(panel);
         }
+        function isTargetVisible(element) {
+            if (!element || element.isConnected === false) return false;
+            if (typeof window !== 'undefined' && typeof window.isElementVisible === 'function') {
+                let node = element;
+                while (node && node.nodeType !== 9) {
+                    if (!window.isElementVisible(node)) return false;
+                    node = node.parentElement;
+                }
+            } else if (element.hidden || element.closest?.('[hidden]')) {
+                return false;
+            }
+            if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+                try {
+                    let node = element;
+                    while (node && node.nodeType !== 9) {
+                        const style = window.getComputedStyle(node);
+                        if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+                        node = node.parentElement;
+                    }
+                } catch { /* ignore in minimal hosts */ }
+            }
+            if (typeof element.getClientRects === 'function') {
+                try {
+                    if (!element.getClientRects().length) return false;
+                } catch { /* ignore */ }
+            }
+            return true;
+        }
         function hide({ restoreFocus = true } = {}) {
             const wasOpen = !panel.hidden;
             panel.hidden = true;
@@ -237,7 +345,7 @@
             timer = null;
             const target = previousFocus;
             previousFocus = null;
-            if (restoreFocus && wasOpen && target && target.isConnected !== false && !target.hidden && !target.closest?.('[hidden]')) {
+            if (restoreFocus && wasOpen && isTargetVisible(target)) {
                 focusElement(target);
             }
         }
