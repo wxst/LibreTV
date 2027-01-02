@@ -129,7 +129,9 @@
         const match = String(value || '').match(/^(\d+)(?:@(\d+))?$/);
         if (!match) return null;
         const length = Number(match[1]);
+        if (!Number.isFinite(length) || length <= 0) return null;
         const start = match[2] !== undefined ? Number(match[2]) : previousEnd;
+        if (!Number.isFinite(start) || start < 0) return null;
         return { start, end: start + length - 1 };
     }
 
@@ -314,6 +316,7 @@
     async function fetchBytes(url, signal, range = null) {
         let lastError;
         for (let attempt = 0; attempt <= RETRIES; attempt++) {
+            if (signal?.aborted) throw signal.reason || new DOMException('已取消', 'AbortError');
             const requestSignal = createRequestSignal(signal, SEGMENT_TIMEOUT_MS);
             try {
                 const response = await fetch(url, {
@@ -330,6 +333,12 @@
                     throw error;
                 }
                 if (range) {
+                    if (!Number.isFinite(range.start) || !Number.isFinite(range.end) || range.start < 0 || range.end < range.start) {
+                        await response.body?.cancel?.().catch(() => {});
+                        const error = new Error('分片范围参数无效');
+                        error.noRetry = true;
+                        throw error;
+                    }
                     if (response.status !== 206) {
                         await response.body?.cancel?.().catch(() => {});
                         const error = new Error(`服务器不支持分片范围请求 (HTTP ${response.status})`);
@@ -339,7 +348,7 @@
                     const contentRange = response.headers?.get?.('content-range') || response.headers?.get?.('Content-Range') || '';
                     if (contentRange) {
                         const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange.trim());
-                        if (!match || Number(match[1]) !== range.start || Number(match[2]) < range.start || Number(match[2]) > range.end) {
+                        if (!match || Number(match[1]) !== range.start || Number(match[2]) !== range.end) {
                             await response.body?.cancel?.().catch(() => {});
                             const error = new Error(`服务器返回了异常的范围响应 (${contentRange})`);
                             error.noRetry = true;
@@ -347,7 +356,14 @@
                         }
                     }
                 }
-                return new Uint8Array(await response.arrayBuffer());
+                const data = new Uint8Array(await response.arrayBuffer());
+                if (range) {
+                    const expectedLength = range.end - range.start + 1;
+                    if (data.byteLength !== expectedLength) {
+                        throw new Error(`分片范围字节长度不匹配 (期望 ${expectedLength}，实际 ${data.byteLength})`);
+                    }
+                }
+                return data;
             } catch (error) {
                 if (signal?.aborted || error?.noRetry) throw error;
                 lastError = requestSignal.timedOut()
@@ -490,23 +506,75 @@
             };
 
             if (!isPlaylist) {
-                // A plain video file: stream it straight through.
-                const response = await fetch(url, { signal });
-                if (!response.ok || !response.body) {
-                    if (response.status === 401 && isSameOriginAuthUrl(response.url || url)) window.handleAuthExpired?.();
-                    await response.body?.cancel?.().catch(() => {});
-                    throw new Error(`HTTP ${response.status}`);
+                // A plain video file: connect with timeout/retries, then stream with idle read timeout and safe cancel.
+                let response = null;
+                let lastError;
+                for (let attempt = 0; attempt <= RETRIES; attempt++) {
+                    if (signal?.aborted) throw signal.reason || new DOMException('已取消', 'AbortError');
+                    const requestSignal = createRequestSignal(signal, SEGMENT_TIMEOUT_MS);
+                    try {
+                        const res = await fetch(url, { signal: requestSignal.signal });
+                        if (!res.ok || !res.body) {
+                            if (res.status === 401 && isSameOriginAuthUrl(res.url || url)) window.handleAuthExpired?.();
+                            await res.body?.cancel?.().catch(() => {});
+                            const err = new Error(`HTTP ${res.status}`);
+                            if (res.status === 401 || res.status === 403 || res.status === 404) err.noRetry = true;
+                            throw err;
+                        }
+                        response = res;
+                        break;
+                    } catch (error) {
+                        if (signal?.aborted || error?.noRetry) throw error;
+                        lastError = requestSignal.timedOut()
+                            ? new Error(`请求超时 (${Math.round(SEGMENT_TIMEOUT_MS / 1000)}s)`)
+                            : error;
+                        if (attempt < RETRIES) await sleep(800 * 2 ** attempt, signal);
+                    } finally {
+                        requestSignal.cleanup();
+                    }
                 }
-                const total = Number(response.headers.get('content-length')) || 0;
+                if (!response) throw lastError || new Error('下载请求失败');
+                const total = Number(response.headers?.get?.('content-length')) || 0;
                 const reader = response.body.getReader();
-                for (;;) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    activeWriting = Promise.resolve().then(() => writer.write(value));
-                    await activeWriting;
-                    bytes += value.byteLength;
-                    report(0, 0, total ? bytes / total : 0);
+                const readWithIdleTimeout = () => {
+                    if (signal?.aborted) {
+                        return Promise.reject(signal.reason || new DOMException('已取消', 'AbortError'));
+                    }
+                    if (typeof setTimeout !== 'function') return reader.read();
+                    return new Promise((resolve, reject) => {
+                        let settled = false;
+                        const finish = (fn, value) => {
+                            if (settled) return;
+                            settled = true;
+                            if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+                            signal?.removeEventListener?.('abort', onAbort);
+                            fn(value);
+                        };
+                        const onAbort = () => finish(reject, signal.reason || new DOMException('已取消', 'AbortError'));
+                        const timer = setTimeout(() => {
+                            finish(reject, new Error(`请求超时 (${Math.round(SEGMENT_TIMEOUT_MS / 1000)}s)`));
+                        }, SEGMENT_TIMEOUT_MS);
+                        signal?.addEventListener?.('abort', onAbort, { once: true });
+                        Promise.resolve().then(() => reader.read()).then(
+                            chunk => finish(resolve, chunk),
+                            error => finish(reject, error)
+                        );
+                    });
+                };
+                try {
+                    for (;;) {
+                        const { done, value } = await readWithIdleTimeout();
+                        if (done) break;
+                        if (signal?.aborted) throw signal.reason || new DOMException('已取消', 'AbortError');
+                        activeWriting = Promise.resolve().then(() => writer.write(value));
+                        await activeWriting;
+                        bytes += value.byteLength;
+                        report(0, 0, total ? bytes / total : 0);
+                    }
+                } finally {
+                    await reader.cancel().catch(() => {});
                 }
+                if (signal?.aborted) throw signal.reason || new DOMException('已取消', 'AbortError');
                 await writer.close();
                 return { name, bytes, streamed: writer.streamed };
             }
@@ -645,6 +713,64 @@
     // ---- 下载面板（页面右下角）----
     let panel = null;
     let job = null;
+    let cancelConfirmTimer = null;
+    let awaitingCancelConfirm = false;
+    let lastProgressView = null;
+
+    function clearCancelConfirmTimer() {
+        if (cancelConfirmTimer !== null && typeof clearTimeout === 'function') {
+            clearTimeout(cancelConfirmTimer);
+            cancelConfirmTimer = null;
+        }
+    }
+
+    function runningActions() {
+        return awaitingCancelConfirm
+            ? [['继续下载', resetCancelConfirm], ['确认取消？', confirmCancelDownload, true]]
+            : [['取消', requestCancelConfirm]];
+    }
+
+    function resetCancelConfirm() {
+        clearCancelConfirmTimer();
+        awaitingCancelConfirm = false;
+        if (!job || !panel) return;
+        setPanel({
+            fraction: lastProgressView?.fraction ?? 0,
+            text: lastProgressView?.text || '正在准备…',
+            actions: runningActions()
+        });
+    }
+
+    function confirmCancelDownload() {
+        clearCancelConfirmTimer();
+        awaitingCancelConfirm = false;
+        job?.cancel();
+        if (panel) panel.hidden = true;
+    }
+
+    function requestCancelConfirm() {
+        if (!job) {
+            if (panel) panel.hidden = true;
+            return;
+        }
+        if (awaitingCancelConfirm) {
+            confirmCancelDownload();
+            return;
+        }
+        awaitingCancelConfirm = true;
+        setPanel({
+            fraction: lastProgressView?.fraction ?? 0,
+            text: lastProgressView?.text || '正在准备…',
+            actions: runningActions()
+        });
+        clearCancelConfirmTimer();
+        if (typeof setTimeout === 'function') {
+            cancelConfirmTimer = setTimeout(() => {
+                cancelConfirmTimer = null;
+                resetCancelConfirm();
+            }, 4000);
+        }
+    }
 
     function ensurePanel() {
         if (panel) return panel;
@@ -661,8 +787,8 @@
         document.body.appendChild(panel);
         panel.querySelector('.download-panel-close').onclick = () => {
             if (job) {
-                if (!confirm('取消正在进行的下载？')) return;
-                job.cancel();
+                requestCancelConfirm();
+                return;
             }
             panel.hidden = true;
         };
@@ -693,15 +819,26 @@
     function start({ url, fileName, filterAds = true, format = 'mp4' }) {
         if (job) { ensurePanel().hidden = false; return; }
         if (!url) { window.showToast?.('没有可下载的视频地址', 'error'); return; }
+        clearCancelConfirmTimer();
+        awaitingCancelConfirm = false;
+        const needsMemoryBuffer = isM3u8(url) && typeof window.showSaveFilePicker !== 'function';
+        const memoryHint = needsMemoryBuffer ? ' · 内存缓冲模式，大文件可能占用较多内存' : '';
+        if (needsMemoryBuffer) {
+            window.showToast?.('当前浏览器不支持边下边写，大文件将先缓存在内存中，请留意内存占用', 'warning');
+        }
         const label = `下载：${fileName}`;
-        setPanel({ title: label, fraction: 0, text: '正在准备…', actions: [['取消', () => job?.cancel()]] });
+        lastProgressView = {
+            fraction: 0,
+            text: needsMemoryBuffer ? '正在准备…（大文件将先缓存在内存中，可能占用较多内存）' : '正在准备…'
+        };
+        setPanel({ title: label, fraction: 0, text: lastProgressView.text, actions: runningActions() });
         job = createJob({
             url, fileName, filterAds, format,
-            onProgress: ({ done, total, bytes, speed, eta, fraction }) => setPanel({
-                fraction,
-                text: [`${Math.floor(fraction * 100)}%`, total ? `${done}/${total} 段` : '', formatBytes(bytes), `${formatBytes(speed)}/秒`, eta > 1 ? `剩余约 ${formatDuration(eta)}` : ''].filter(Boolean).join(' · '),
-                actions: [['取消', () => job?.cancel()]]
-            })
+            onProgress: ({ done, total, bytes, speed, eta, fraction }) => {
+                const text = [`${Math.floor(fraction * 100)}%`, total ? `${done}/${total} 段` : '', formatBytes(bytes), `${formatBytes(speed)}/秒`, eta > 1 ? `剩余约 ${formatDuration(eta)}` : ''].filter(Boolean).join(' · ') + memoryHint;
+                lastProgressView = { fraction, text };
+                setPanel({ fraction, text, actions: runningActions() });
+            }
         });
         window.addEventListener('beforeunload', warnBeforeLeaving);
         job.promise.then(result => {
@@ -727,6 +864,9 @@
             if (error?.canSaveAsMp4) actions.unshift(['改存为 MP4', () => start({ url, fileName, filterAds, format: 'mp4' }), true]);
             setPanel({ title: '下载失败', fraction: null, text: `${error?.message || error}`, actions });
         }).finally(() => {
+            clearCancelConfirmTimer();
+            awaitingCancelConfirm = false;
+            lastProgressView = null;
             job = null;
             window.removeEventListener('beforeunload', warnBeforeLeaving);
         });
@@ -735,6 +875,6 @@
     window.PlayerDownload = {
         start,
         get running() { return Boolean(job); },
-        logic: { resolveUrl, loadScript, parsePlaylist, pickVariant, ivFor, safeFileName, parseAttributes, formatBytes, formatDuration, createJob, createRemuxer }
+        logic: { resolveUrl, loadScript, parsePlaylist, parseByteRange, pickVariant, ivFor, safeFileName, parseAttributes, formatBytes, formatDuration, createJob, createRemuxer }
     };
 })();

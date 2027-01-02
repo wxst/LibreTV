@@ -172,12 +172,17 @@
         }
         const headers = API_CONFIG.search.headers;
         const list = await window.fetchVodApiJson(`https://pcweb.api.mgtv.com/episode/list?video_id=${vid}&page=1&size=50`, headers, signal);
+        if (signal?.aborted || !list) return [];
         const items = Array.isArray(list?.data?.list) ? list.data.list : [];
         const dates = new Map();
-        const months = (await window.fetchVodApiJson(`https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=&page=1`, headers, signal).catch(() => null))?.data;
+        const monthsResponse = await window.fetchVodApiJson(`https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=&page=1`, headers, signal).catch(() => null);
+        if (signal?.aborted) return [];
+        const months = monthsResponse?.data;
         const monthIds = (months?.tab_m || []).map(item => item.m).filter(Boolean).slice(0, 12);
         const monthPages = await pool(monthIds.map(month => () => window.fetchVodApiJson(
-            `https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=${month}&page=1`, headers, signal).then(r => r?.data).catch(() => null)), MGTV_CONCURRENCY, signal);
+            `https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=${month}&page=1`, headers, signal).then(r => (r ? (r.data ?? {}) : null)).catch(() => null)), MGTV_CONCURRENCY, signal);
+        if (signal?.aborted) return [];
+        const allMonthsLoaded = Boolean(monthsResponse) && monthPages.every(page => page !== null);
         const pages = [months, ...monthPages];
         for (const page of pages) for (const item of page?.list || []) {
             if (/^\d{4}-\d{2}-\d{2}$/.test(item.t2 || '')) dates.set(String(item.video_id), item.t2.replace(/-/g, ''));
@@ -191,7 +196,7 @@
             if (date) features.date = date;
             return { features, order, vid: String(item.video_id), name: short, seconds: parseDurationSeconds(item.time), intact: String(item.isIntact) === '1' };
         });
-        if (episodes.length) setBounded(mgtvLists, key, episodes, MGTV_LIST_CACHE_LIMIT);
+        if (episodes.length && !signal?.aborted && allMonthsLoaded) setBounded(mgtvLists, key, episodes, MGTV_LIST_CACHE_LIMIT);
         return episodes;
     }
 
@@ -431,7 +436,7 @@
         const items = [];
         for (const block of String(text).split('<bulletInfo>').slice(1)) {
             const field = name => block.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`))?.[1] ?? '';
-            const content = field('content').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+            const content = decodeEntities(field('content'));
             items.push({ text: content, time: Number(field('showTime')), color: color(field('color')), likes: Number(field('likeCount')) || 0 });
         }
         return items;
@@ -446,7 +451,7 @@
                 if (signal?.aborted) return;
                 const index = next++;
                 try { results[index] = await tasks[index](); } catch { results[index] = null; }
-                if (results[index]) onEach?.(results[index]);
+                if (!signal?.aborted && results[index]) onEach?.(results[index]);
             }
         }));
         return results;
@@ -501,12 +506,14 @@
             try {
                 const file = await fetch(`${path}${index + 1}.z`, { signal, credentials: 'omit' });
                 if (!file.ok) {
-                    if (file.status === 404) fetched.add(index);
+                    if (file.status === 404 && !signal?.aborted) fetched.add(index);
                     return [];
                 }
                 const stream = file.body.pipeThrough(new DecompressionStream('deflate'));
-                fetched.add(index);
-                return parseIqiyiXml(await new Response(stream).text());
+                const xml = await new Response(stream).text();
+                const items = parseIqiyiXml(xml);
+                if (!signal?.aborted) fetched.add(index);
+                return items;
             } finally {
                 inFlight.delete(index);
             }
@@ -549,6 +556,7 @@
                     `https://galaxy.bz.mgtv.com/rdbarrage?version=3.0.0&vid=${vid}&abroad=0&pid=0&os&uuid&deviceid&cid=${cid}&ticket&time=${minute * 60000}&mac&platform=0`,
                     API_CONFIG.search.headers, signal
                 );
+                if (signal?.aborted || page === null || page === undefined) return [];
                 fetched.add(minute);
                 return (page?.data?.items || []).map(item => ({
                     text: item.content, time: Number(item.time) / 1000, likes: Number(item.up) || 0
@@ -692,9 +700,21 @@
             seconds = list.find(item => item.vid === String(best.source.vid))?.seconds || 0;
         }
         const result = { ...best, seconds };
-        if (best.streamState?.chunks.length) {
-            incrementalRawMeta.set(result.raw, { streamState: best.streamState, chunkCount: best.streamState.chunks.length });
+        const streamState = best.streamState;
+        if (streamState?.chunks.length) {
+            incrementalRawMeta.set(result.raw, { streamState, chunkCount: streamState.chunks.length });
         }
+        const appendLazyItems = items => {
+            if (!items.length) return;
+            if (streamState && !streamState.chunks.length && result.raw.length) {
+                streamState.chunks.push(result.raw);
+            }
+            result.raw = result.raw.concat(items);
+            if (streamState) {
+                streamState.chunks.push(items);
+                incrementalRawMeta.set(result.raw, { streamState, chunkCount: streamState.chunks.length });
+            }
+        };
         if (best.site === 'imgo' && best.fetched) {
             const mgtvSource = best.source;
             const fetched = best.fetched;
@@ -719,7 +739,7 @@
                 return fetchMgtvMinutes(mgtvSource, minutes, { signal, from: fetchFrom, fetched, inFlight })
                     .then(items => {
                         if (!signal?.aborted && items.length) {
-                            result.raw = result.raw.concat(items);
+                            appendLazyItems(items);
                             onUpdate?.(result);
                         }
                         return items.length;
@@ -751,7 +771,7 @@
                 return fetchQiyiChunks(tvid, chunks, { signal, from: nextUnfetched * QIYI_STEP_SECONDS, fetched, inFlight })
                     .then(items => {
                         if (!signal?.aborted && items.length) {
-                            result.raw = result.raw.concat(items);
+                            appendLazyItems(items);
                             onUpdate?.(result);
                         }
                         return items.length;

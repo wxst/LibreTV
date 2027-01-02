@@ -288,6 +288,22 @@
             return true;
         }
         if (typeof episodeDrawer !== 'undefined' && episodeDrawer?.isOpen) { episodeDrawer.close(); return true; }
+        const statsPanel = document.querySelector('.player-stats-panel:not([hidden])');
+        if (statsPanel) {
+            if (typeof window.playerStats?.hide === 'function') {
+                window.playerStats.hide();
+            } else if (typeof playerStats !== 'undefined' && typeof playerStats?.hide === 'function') {
+                playerStats.hide();
+            } else {
+                statsPanel.hidden = true;
+            }
+            return true;
+        }
+        const shortcutHelp = document.querySelector('.player-shortcut-help:not([hidden])');
+        if (shortcutHelp) {
+            shortcutHelp.hidden = true;
+            return true;
+        }
         const cast = document.querySelector('.cast-panel-backdrop:not([hidden])');
         if (cast) { cast.hidden = true; return true; }
         const messageBoxModal = document.getElementById('messageBoxModal');
@@ -335,6 +351,8 @@
             } else {
                 settings.classList.remove('show');
                 settings.setAttribute('aria-hidden', 'true');
+                settings.inert = true;
+                settings.setAttribute?.('inert', '');
                 window.closeSettingsPasswordForm?.();
             }
             return true;
@@ -346,6 +364,8 @@
             } else {
                 history.classList.remove('show');
                 history.setAttribute('aria-hidden', 'true');
+                history.inert = true;
+                history.setAttribute?.('inert', '');
             }
             return true;
         }

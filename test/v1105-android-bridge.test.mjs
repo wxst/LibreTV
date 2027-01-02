@@ -28,11 +28,16 @@ function loadSaveHelper(fnSrc, { libreTVApp } = {}) {
     blobCalls: [],
     createdUrls: [],
     revokedUrls: [],
+    timers: [],
     appended: [],
     removed: [],
     clicked: 0
   };
   const sandbox = {
+    setTimeout(fn, delay) {
+      events.timers.push({ fn, delay });
+      return events.timers.length;
+    },
     window: {
       LibreTVApp: libreTVApp,
       URL: {
@@ -175,6 +180,10 @@ test('v1.10.5 saveStringAsFile prefers LibreTVApp.saveFile and falls back to Blo
   assert.equal(nativeFalse.events.clicked, 1);
   assert.equal(nativeFalse.events.appended.length, 1);
   assert.equal(nativeFalse.events.removed.length, 1);
+  assert.deepEqual(nativeFalse.events.revokedUrls, []);
+  assert.equal(nativeFalse.events.timers.length, 1);
+  assert.equal(nativeFalse.events.timers[0].delay, 1000);
+  nativeFalse.events.timers[0].fn();
   assert.deepEqual(nativeFalse.events.revokedUrls, ['blob:test-url']);
 
   // Bridge throwing -> falls back to Blob download without throwing

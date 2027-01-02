@@ -868,6 +868,8 @@ test('v1.10.3 cast-receiver times out proxy HEAD probe after 5s and keeps 405 on
   assert.equal(headSignals[1]?.aborted, true, 'HEAD probe must abort at 5000ms');
   assert.match(env.statusEl.textContent, /恢复/);
   env.timers.advance(1000);
+  assert.equal(env.videoEl.loadCalls, 2);
+  env.timers.advance(1000);
   assert.equal(env.videoEl.loadCalls, 3);
   env.videoEl.dispatch('loadedmetadata');
   assert.equal(env.videoEl.currentTime, 88);
