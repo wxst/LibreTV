@@ -53,6 +53,38 @@ export function isMasterPlaylist(content) {
 }
 
 /**
+ * 从分块字节流数组中拷贝至多 `limit` 字节的前缀样本（兼容 Node Buffer 与 Web Uint8Array）。
+ */
+export function samplePrefixBytes(chunks, limit = M3U8_SNIFF_LIMIT) {
+  if (!Array.isArray(chunks) || chunks.length === 0 || limit <= 0) {
+    return new Uint8Array(0);
+  }
+  if (chunks.length === 1) {
+    const first = chunks[0];
+    return first.byteLength > limit ? first.subarray(0, limit) : first;
+  }
+  let total = 0;
+  for (const chunk of chunks) {
+    total += chunk.byteLength;
+    if (total >= limit) {
+      total = limit;
+      break;
+    }
+  }
+  const sample = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    const copyLen = Math.min(chunk.byteLength, total - offset);
+    if (copyLen > 0) {
+      sample.set(chunk.subarray(0, copyLen), offset);
+      offset += copyLen;
+    }
+    if (offset >= total) break;
+  }
+  return sample;
+}
+
+/**
  * 流式前缀嗅探：判断解码后的字节流开头是否为可选 UTF-8 BOM + 可选空白 + `#EXTM3U` + 空白。
  * 返回 `'yes'`（确认 M3U8）、`'no'`（非 M3U8，可立即透传）或 `'need_more'`（前缀仍合法，需更多字节或等待 EOF）。
  */

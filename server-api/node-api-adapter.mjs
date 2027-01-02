@@ -4,6 +4,28 @@ import { buildApiCorsHeaders, mergeCorsHeaders } from './http-utils.mjs';
 import { isNullBodyStatus } from './proxy-headers.mjs';
 
 export const FORBIDDEN_FETCH_METHODS = Object.freeze(new Set(['CONNECT', 'TRACE', 'TRACK']));
+const VALID_HTTP_METHOD_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const NON_LATIN1_OR_CTL_RE = /[^\x00-\xff]|[\r\n\x00]/;
+
+function buildAuthRequestHeaders(rawHeaders = {}) {
+  const rawAuth = Array.isArray(rawHeaders.authorization)
+    ? rawHeaders.authorization.join(', ')
+    : String(rawHeaders.authorization || '');
+  const rawApiKey = Array.isArray(rawHeaders['x-api-key'])
+    ? rawHeaders['x-api-key'].join(', ')
+    : String(rawHeaders['x-api-key'] || '');
+  if (NON_LATIN1_OR_CTL_RE.test(rawAuth) || NON_LATIN1_OR_CTL_RE.test(rawApiKey)) {
+    return new Headers();
+  }
+  const headers = new Headers();
+  try {
+    if (rawAuth) headers.set('authorization', rawAuth);
+    if (rawApiKey) headers.set('x-api-key', rawApiKey);
+  } catch {
+    return new Headers();
+  }
+  return headers;
+}
 
 export function buildConnectRejectionResponse({
   allow = 'GET',
@@ -136,7 +158,7 @@ export function createNodeApiV1Handler({
       });
     };
 
-    if (FORBIDDEN_FETCH_METHODS.has(method)) {
+    if (!method || FORBIDDEN_FETCH_METHODS.has(method) || !VALID_HTTP_METHOD_RE.test(method)) {
       sendMethodNotAllowed();
       return;
     }
@@ -163,14 +185,12 @@ export function createNodeApiV1Handler({
     res.once('close', onClose);
 
     try {
+      const requestHeaders = buildAuthRequestHeaders(req.headers);
       let webRequest;
       try {
         webRequest = new Request(reqUrl, {
           method,
-          headers: {
-            authorization: req.headers.authorization || '',
-            'x-api-key': String(req.headers['x-api-key'] || '')
-          },
+          headers: requestHeaders,
           signal: controller.signal
         });
       } catch {

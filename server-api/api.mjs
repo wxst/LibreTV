@@ -79,6 +79,7 @@ export const ROUTES = {
       fallback_title: { maxLength: 60, description: '配合 id 使用：仅当原片目失效或源站不可达时，按该片名回退查找其他线路' },
       fallback_year: { type: 'integer', min: 1900, max: 2100, description: '配合 id 与 fallback_title 使用的回退年份' },
       fallback_kind: { enum: KINDS, description: '配合 id 与 fallback_title 使用的回退类别' },
+      fallback_episode: { maxLength: 40, description: '配合 id 与 fallback_title 使用的回退分集名（如「第1期下」），用于冷缓存换线时精确对齐分集' },
       max_height: maxHeight,
       exclude: { maxLength: MAX_EXCLUDE_LENGTH, description: '不要用的线路（片目编号，逗号分隔，最多 400 字符，自动保留最近的编号）。换线路时直接请求返回的 switch_line_path 即可' }
     },
@@ -278,7 +279,7 @@ async function detail(params, { fetchText, signal }) {
   return catalog.describeItem(await fetchItem(params.id, fetchText, signal));
 }
 
-async function resolveLinesByTitle({ title, year, kind, episode, excluded }, fetchText, signal) {
+async function resolveLinesByTitle({ title, year, kind, episode, allowSingleEpisodeFallback = false, excluded }, fetchText, signal) {
   const found = await findGroups(title, { year, kind }, fetchText, 1, signal, { excluded }); // 豆瓣和资源站登记的年份常差一年
   if (!found.length) throw new ApiError(404, 'not_found', `没有找到《${title}》`, '检查片名，或去掉年份和类别再试；也可以先用 search 搜片名的一部分');
   const name = catalog.normalizeTitle(title);
@@ -295,7 +296,11 @@ async function resolveLinesByTitle({ title, year, kind, episode, excluded }, fet
   }
   const candidates = exact[0].group.map(item => {
     const episodes = catalog.episodesOf(item);
-    return { item, episodes, at: catalog.findEpisode(episodes, episode) };
+    let at = catalog.findEpisode(episodes, episode);
+    if (at < 0 && allowSingleEpisodeFallback && episodes.length === 1) {
+      at = 0;
+    }
+    return { item, episodes, at };
   });
   // 「最新一集」先剔除 excluded 再计算最大集数基准，避免故障源多 1 集导致误返 404 no_more_lines
   if (episode === 'latest') {
@@ -324,18 +329,28 @@ const fitsHeight = (ready, maxHeight) => !maxHeight || !ready?.stream?.height ||
 async function play(params, { fetchText, signal }) {
   if (Boolean(params.title) === Boolean(params.id)) throw new ApiError(400, 'invalid_parameter', 'title 和 id 要给且只能给一个');
   if (params.index && (params.episode || !params.id)) throw new ApiError(400, 'invalid_parameter', 'index 只能和 id 一起用，且不能再给 episode');
-  if (!params.id && (params.fallback_title || params.fallback_year || params.fallback_kind)) {
+  if (!params.id && (params.fallback_title || params.fallback_year || params.fallback_kind || params.fallback_episode)) {
     throw new ApiError(400, 'invalid_parameter', 'fallback_* 参数只能和 id 一起用');
+  }
+  if (params.fallback_episode && !params.fallback_title) {
+    throw new ApiError(400, 'invalid_parameter', 'fallback_episode 需要配合 id 和 fallback_title 一起用');
   }
   const excluded = new Set((params.exclude || '').split(',').map(value => value.trim()).filter(Boolean));
 
   const runFallbackByTitle = async () => {
-    const fallbackEpisode = params.episode || (params.index ? String(params.index) : null);
+    const fallbackEpisode = params.fallback_episode || params.episode || (params.index ? String(params.index) : null);
+    const allowSingleEpisodeFallback = Boolean(
+      params.fallback_episode &&
+      !params.episode &&
+      params.index === 1 &&
+      catalog.episodeNumber(params.fallback_episode) === null
+    );
     const fallbackLines = (await resolveLinesByTitle({
       title: params.fallback_title,
       year: params.fallback_year,
       kind: params.fallback_kind,
       episode: fallbackEpisode,
+      allowSingleEpisodeFallback,
       excluded
     }, fetchText, signal)).filter(line => !excluded.has(catalog.idOf(line.item)));
     if (!fallbackLines.length) throw new ApiError(404, 'no_more_lines', '没有其他线路了', '去掉 exclude 可以从第一条线路重新开始');
@@ -514,14 +529,23 @@ function buildNextExclude(excluded, itemId, maxLen = MAX_EXCLUDE_LENGTH) {
   return kept.reverse().join(',');
 }
 
-function buildSwitchLinePath(itemId, info, at, extra, nextExclude) {
+function buildSwitchLinePath(itemId, info, episodes, at, extra, nextExclude) {
   const validYear = validApiYear(info.year);
   const validKind = KINDS.includes(info.kind) ? info.kind : null;
   const fallbackTitle = info.title && info.title.length <= 60 ? info.title : null;
+  const rawEpisodeName = String(episodes?.[at]?.name || '').trim();
+  const fallbackEpisode = rawEpisodeName && rawEpisodeName.length <= 40 ? rawEpisodeName : null;
   return buildQueryPath('/play', {
     id: itemId,
     index: at + 1,
-    ...(fallbackTitle ? { fallback_title: fallbackTitle, fallback_year: validYear, fallback_kind: validKind } : {}),
+    ...(fallbackTitle
+      ? {
+          fallback_title: fallbackTitle,
+          fallback_year: validYear,
+          fallback_kind: validKind,
+          fallback_episode: fallbackEpisode
+        }
+      : {}),
     ...extra,
     exclude: nextExclude
   });
@@ -550,7 +574,7 @@ function playback({ item, episodes, at, stream, verified }, params, excluded) {
       duration_seconds: stream?.seconds ?? null,
       height: stream?.height ?? null
     },
-    switch_line_path: buildSwitchLinePath(itemId, info, at, extra, nextExclude)
+    switch_line_path: buildSwitchLinePath(itemId, info, episodes, at, extra, nextExclude)
   };
 }
 

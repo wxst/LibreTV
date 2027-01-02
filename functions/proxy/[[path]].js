@@ -1,16 +1,13 @@
 // functions/proxy/[[path]].js
 import {
     SESSION_COOKIE_NAME,
-    parseCookies,
-    resolvePasswordHash,
     sha256Hex,
     verifySessionToken
 } from '../../server-api/auth.mjs';
 import {
     applyProxyCorsHeaders,
     combineSignal,
-    isHttpsWebRequest,
-    readResponseTextWithLimit
+    isHttpsWebRequest
 } from '../../server-api/http-utils.mjs';
 import {
     DROPPED_PROXY_HEADERS,
@@ -18,12 +15,15 @@ import {
     applyBaselineSecurityHeaders,
     buildProxyCacheControl,
     getTargetReferer,
+    hasNonIdentityEncoding,
     isActiveContentMediaType,
     isLikelyApiUrl,
     isNoStoreContentType,
     isNullBodyStatus,
     isUpstreamAuthStatus,
-    resolveKvCacheTtl
+    parseProxyTargetPath,
+    resolveKvCacheTtl,
+    stripTransformedValidators
 } from '../../server-api/proxy-headers.mjs';
 import {
     M3U8_CONTENT_TYPE,
@@ -34,9 +34,15 @@ import {
     isM3u8ContentType,
     isM3u8Payload,
     rewriteM3u8Playlist,
+    samplePrefixBytes,
     toProxyUrl
 } from '../../server-api/hls-rewrite.mjs';
-import { isValidPublicUrl, stripUrlCredentialsAndHash } from '../../server-api/ssrf.mjs';
+import {
+    isStealthMode,
+    stealthErrorText,
+    verifyWebRequestSession
+} from '../../server-api/runtime-policy.mjs';
+import { isValidPublicUrl } from '../../server-api/ssrf.mjs';
 import {
     DEFAULT_MAX_REDIRECTS,
     DEFAULT_WEB_USER_AGENT,
@@ -85,31 +91,6 @@ function once(fn) {
         called = true;
         fn?.();
     };
-}
-
-function samplePrefixBytes(chunks, limit = M3U8_SNIFF_LIMIT) {
-    if (chunks.length === 1) {
-        return chunks[0].byteLength > limit ? chunks[0].subarray(0, limit) : chunks[0];
-    }
-    let total = 0;
-    for (const chunk of chunks) {
-        total += chunk.byteLength;
-        if (total >= limit) {
-            total = limit;
-            break;
-        }
-    }
-    const sample = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-        const copyLen = Math.min(chunk.byteLength, total - offset);
-        if (copyLen > 0) {
-            sample.set(chunk.subarray(0, copyLen), offset);
-            offset += copyLen;
-        }
-        if (offset >= total) break;
-    }
-    return sample;
 }
 
 function wrapStreamWithCleanup(body, onDone) {
@@ -216,35 +197,44 @@ function limitStreamBytes(body, maxBytes, onDone) {
     }
     const reader = body.getReader();
     let sent = 0;
+    const stopAtLimit = async controller => {
+        await reader.cancel('probe limit exceeded').catch(() => {});
+        try { reader.releaseLock(); } catch {}
+        finish();
+        controller.close();
+    };
     return new ReadableStream({
         async pull(controller) {
             try {
-                const { done, value } = await reader.read();
-                if (done) {
-                    reader.releaseLock();
-                    finish();
-                    controller.close();
+                while (true) {
+                    const remaining = maxBytes - sent;
+                    if (remaining <= 0) {
+                        await stopAtLimit(controller);
+                        return;
+                    }
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        reader.releaseLock();
+                        finish();
+                        controller.close();
+                        return;
+                    }
+                    if (!value || value.byteLength === 0) {
+                        continue;
+                    }
+                    if (value.byteLength >= remaining) {
+                        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+                        if (slice.byteLength > 0) {
+                            controller.enqueue(slice);
+                            sent += slice.byteLength;
+                        }
+                        await stopAtLimit(controller);
+                        return;
+                    }
+                    sent += value.byteLength;
+                    controller.enqueue(value);
                     return;
                 }
-                const remaining = maxBytes - sent;
-                if (remaining <= 0) {
-                    await reader.cancel('probe limit exceeded').catch(() => {});
-                    try { reader.releaseLock(); } catch {}
-                    finish();
-                    controller.close();
-                    return;
-                }
-                if (value.byteLength > remaining) {
-                    controller.enqueue(value.subarray(0, remaining));
-                    sent += remaining;
-                    await reader.cancel('probe limit exceeded').catch(() => {});
-                    try { reader.releaseLock(); } catch {}
-                    finish();
-                    controller.close();
-                    return;
-                }
-                sent += value.byteLength;
-                controller.enqueue(value);
             } catch (error) {
                 try { reader.releaseLock(); } catch {}
                 finish();
@@ -265,32 +255,42 @@ async function kvCacheKey(prefix, targetUrl) {
 }
 
 async function validateAuth(request, env) {
-    const canonicalHash = await resolvePasswordHash({
-        password: env.PASSWORD || '',
-        passwordHash: env.PASSWORD_HASH || ''
+    const session = await verifyWebRequestSession(request, env, {
+        cookieName: SESSION_COOKIE_NAME,
+        verifyToken: verifySessionToken
     });
-    if (!canonicalHash) {
+    if (!session.configured) {
         console.error('服务器未设置 PASSWORD 或 PASSWORD_HASH 环境变量，代理访问被拒绝');
         return false;
     }
-
-    const cookies = parseCookies(request.headers.get('Cookie') || '');
-    const token = cookies[SESSION_COOKIE_NAME] || '';
-    if (!token) {
-        return false;
-    }
-    const sessionSecret = typeof env.SESSION_SECRET === 'string' ? env.SESSION_SECRET.trim() : '';
-    return await verifySessionToken(token, canonicalHash, Date.now(), sessionSecret);
+    return session.authenticated;
 }
 
-export async function onRequestOptions(context) {
-    const corsOrigin = typeof context?.env?.CORS_ORIGIN === 'string' ? context.env.CORS_ORIGIN.trim() : '';
-    const headers = applyProxySecurityHeaders(new Headers(), context?.request, {
+function buildProxyOptionsResponse(request, corsOrigin) {
+    const headers = applyProxySecurityHeaders(new Headers(), request, {
         includeNoStore: true,
         includeCsp: false
     });
     applyProxyCorsHeaders(headers, corsOrigin, { preflight: true });
     return new Response(null, { status: 204, headers });
+}
+
+function buildStealthNotFoundResponse(request) {
+    const headers = applyProxySecurityHeaders(new Headers({
+        'Content-Type': 'text/plain; charset=utf-8'
+    }), request, { includeNoStore: true });
+    return new Response(request?.method === 'HEAD' ? null : 'Not Found', { status: 404, headers });
+}
+
+export async function onRequestOptions(context = {}) {
+    const request = context?.request;
+    const env = context?.env || {};
+    const corsOrigin = typeof env.CORS_ORIGIN === 'string' ? env.CORS_ORIGIN.trim() : '';
+    const stealthMode = isStealthMode(env);
+    if (stealthMode && !corsOrigin && (!request || !(await validateAuth(request, env)))) {
+        return buildStealthNotFoundResponse(request);
+    }
+    return buildProxyOptionsResponse(request, corsOrigin);
 }
 
 /**
@@ -302,9 +302,25 @@ export async function onRequest(context) {
     const url = new URL(request.url);
     const isHead = request.method === 'HEAD';
     const corsOrigin = typeof env.CORS_ORIGIN === 'string' ? env.CORS_ORIGIN.trim() : '';
+    const stealthMode = isStealthMode(env);
+    const errorText = (defaultMessage, neutralMessage) => stealthErrorText(stealthMode, defaultMessage, neutralMessage);
+
+    let cachedAuth = null;
+    const ensureAuth = async () => {
+        if (cachedAuth === null) {
+            cachedAuth = await validateAuth(request, env);
+        }
+        return cachedAuth;
+    };
+
+    if (stealthMode && !corsOrigin && request.method !== 'GET' && !isHead) {
+        if (!(await ensureAuth())) {
+            return buildStealthNotFoundResponse(request);
+        }
+    }
 
     if (request.method === 'OPTIONS') {
-        return onRequestOptions(context);
+        return buildProxyOptionsResponse(request, corsOrigin);
     }
     if (request.method !== 'GET' && !isHead) {
         const headers = applyProxySecurityHeaders(new Headers({
@@ -316,15 +332,15 @@ export async function onRequest(context) {
     }
 
     // 仅允许有效 HttpOnly 会话 Cookie 访问代理
-    const isValidAuth = await validateAuth(request, env);
+    const isValidAuth = await ensureAuth();
     if (!isValidAuth) {
         const headers = applyProxySecurityHeaders(new Headers({
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json; charset=utf-8'
         }), request, { includeNoStore: true });
         applyProxyCorsHeaders(headers, corsOrigin);
         return new Response(isHead ? null : JSON.stringify({
             success: false,
-            error: '代理访问未授权：请先登录验证会话'
+            error: errorText('代理访问未授权：请先登录验证会话', 'Unauthorized')
         }), {
             status: 401,
             headers
@@ -365,22 +381,6 @@ export async function onRequest(context) {
         }
     }
 
-    function getTargetUrlFromPath(pathname) {
-        const encodedUrl = pathname.replace(/^\/proxy\//, '');
-        if (!encodedUrl) return null;
-        try {
-            const decodedUrl = decodeURIComponent(encodedUrl);
-            if (!/^https?:\/\//i.test(decodedUrl)) {
-                logDebug(`无效的目标URL格式 (解码后): ${decodedUrl}`);
-                return null;
-            }
-            return stripUrlCredentialsAndHash(decodedUrl).href;
-        } catch (e) {
-            logDebug(`解码目标URL时出错: ${encodedUrl} - ${e.message}`);
-            return null;
-        }
-    }
-
     function hardenProxyHeaders(headers, status = 200, { finalUrl = '', isM3u8 = false, range = false, probe = false } = {}) {
         const incomingCacheControl = headers.get('cache-control');
         const incomingContentLength = headers.get('content-length');
@@ -417,7 +417,7 @@ export async function onRequest(context) {
                 'Content-Type': 'text/plain; charset=utf-8',
                 'Cache-Control': 'no-store'
             }), 502);
-            return new Response(isHead ? null : '上游资源请求失败', { status: 502, headers: safeHeaders });
+            return new Response(isHead ? null : errorText('上游资源请求失败', 'Bad Gateway'), { status: 502, headers: safeHeaders });
         }
         const responseHeaders = hardenProxyHeaders(new Headers(headers), status, options);
         if (isHead || isNullBodyStatus(status)) {
@@ -490,6 +490,7 @@ export async function onRequest(context) {
             }
 
             const contentType = response.headers.get('Content-Type') || '';
+            const declaredM3u8ContentType = isM3u8ContentType(contentType);
             if (method === 'HEAD') {
                 cleanup();
                 await response.body?.cancel?.().catch(() => {});
@@ -504,34 +505,20 @@ export async function onRequest(context) {
                 return { content, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
 
-            // 显式声明为 M3U8 Content-Type 时缓冲解码并校验 #EXTM3U（兼容伪 M3U8 返回 502 及 2 MiB 上限 413），
-            // 读体阶段单独挂上超时与 request.signal，防止上游发头后挂死拖住 Worker。
-            if (isM3u8ContentType(contentType)) {
-                const bodyTimer = combineSignal(FETCH_TIMEOUT_MS, request.signal);
-                let content;
-                try {
-                    content = await readResponseTextWithLimit(response, M3U8_MAX_BYTES, {
-                        message: '上游响应超过大小限制',
-                        status: 413,
-                        signal: bodyTimer.signal
-                    });
-                } finally {
-                    bodyTimer.cleanup();
-                    cleanup();
-                }
-                logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=false`);
-                return { content, contentType, responseHeaders: response.headers, isBinary: false, streamDirectly: false, status: response.status, finalUrl };
-            }
-
             if (!response.body || typeof response.body.getReader !== 'function') {
                 cleanup();
+                if (declaredM3u8ContentType) {
+                    const err = new Error('上游响应不是有效的 M3U8 播放列表');
+                    err.status = 502;
+                    throw err;
+                }
                 logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=true`);
                 return { content: response.body, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
 
-            // 其余响应通过 ReadableStream 读取首 <=144B 前缀字节调 inspectM3u8Prefix：
-            // 仅命中 #EXTM3U 时才缓冲 UTF-8 解码并改写；其余原样拼接首段字节与剩余流二进制透传（不经 TextDecoder）。
-            // 前缀嗅探与 M3U8 缓冲阶段均挂接 combineSignal(FETCH_TIMEOUT_MS, request.signal)，转直通或结束时释放。
+            // 统一通过 ReadableStream 嗅探首 <=144B 前缀字节调 inspectM3u8Prefix：
+            // 仅命中 #EXTM3U 时才按 2 MiB 上限缓冲 UTF-8 解码并改写；显式 M3U8 Content-Type 但非 #EXTM3U 时立即 cancel 返回 502（对齐 server.mjs）；
+            // 其余原样拼接首段字节与剩余流二进制透传（不经 TextDecoder）。
             const reader = response.body.getReader();
             const prefixChunks = [];
             let bufferedBytes = 0;
@@ -665,6 +652,17 @@ export async function onRequest(context) {
                 }
             }
 
+            if (declaredM3u8ContentType) {
+                stopBodyGuard();
+                if (!reachedEof) await reader.cancel('invalid m3u8').catch(() => {});
+                try { reader.releaseLock(); } catch {}
+                cleanup();
+                logDebug(`上游声明为 M3U8 但前缀嗅探非 #EXTM3U: ${finalUrl}`);
+                const err = new Error('上游响应不是有效的 M3U8 播放列表');
+                err.status = 502;
+                throw err;
+            }
+
             stopBodyGuard();
             const passthrough = createPrefixPassthroughStream(prefixChunks, reader, reachedEof, cleanup);
             logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=true`);
@@ -695,15 +693,22 @@ export async function onRequest(context) {
     }
 
     try {
-        const targetUrl = getTargetUrlFromPath(url.pathname);
-
-        if (!targetUrl) {
+        const parsedTarget = parseProxyTargetPath(url.pathname);
+        if (!parsedTarget.ok) {
             logDebug(`无效的代理请求路径: ${url.pathname}`);
-            return createResponse('无效的代理请求。路径应为 /proxy/<经过编码的URL>', 400, { 'Cache-Control': 'no-store' });
+            if (parsedTarget.reason === 'not_found') {
+                return createResponse(errorText('页面未找到', 'Not Found'), 404, { 'Cache-Control': 'no-store' });
+            }
+            return createResponse(
+                errorText('无效的代理请求。路径应为 /proxy/<经过编码的URL>', 'Bad Request'),
+                400,
+                { 'Cache-Control': 'no-store' }
+            );
         }
+        const targetUrl = parsedTarget.targetUrl;
 
         if (!isValidPublicUrl(targetUrl)) {
-            return createResponse('禁止访问私有或本地网络地址', 403, { 'Cache-Control': 'no-store' });
+            return createResponse(errorText('禁止访问私有或本地网络地址', 'Forbidden'), 403, { 'Cache-Control': 'no-store' });
         }
 
         // 测速探针最多读取 2 MiB，不进入常规缓存，流式硬限字节数透传上游响应。
@@ -711,7 +716,7 @@ export async function onRequest(context) {
             const range = request.headers.get('Range') || '';
             const rangeEnd = /^bytes=0-(\d+)$/.exec(range);
             if (!rangeEnd || Number(rangeEnd[1]) >= PROBE_MAX_BYTES) {
-                return createResponse('无效的测速范围', 400, { 'Cache-Control': 'no-store' });
+                return createResponse(errorText('无效的测速范围', 'Bad Request'), 400, { 'Cache-Control': 'no-store' });
             }
             const probeHeaders = new Headers({
                 'User-Agent': getRandomUserAgent(),
@@ -736,7 +741,7 @@ export async function onRequest(context) {
                 cleanup();
                 await upstream.body?.cancel?.().catch(() => {});
                 logDebug(`测速探针上游返回 ${upstream.status}，映射为 502: ${targetUrl}`);
-                return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
+                return createResponse(errorText('上游资源请求失败', 'Bad Gateway'), 502, { 'Cache-Control': 'no-store' });
             }
             const responseHeaders = new Headers({
                 'Content-Type': upstream.headers.get('Content-Type') || 'application/octet-stream',
@@ -784,7 +789,7 @@ export async function onRequest(context) {
                         return createM3u8Response(rewriteProxyM3u8(cachedFinalUrl, content), cachedCacheControl, cachedFinalUrl);
                     }
                     if (isM3u8ContentType(contentType)) {
-                        return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
+                        return createResponse(errorText('上游资源请求失败', 'Bad Gateway'), 502, { 'Cache-Control': 'no-store' });
                     }
                 }
             }
@@ -797,7 +802,7 @@ export async function onRequest(context) {
         const payloadIsM3u8 = textM3u8Candidate && isM3u8Payload(content);
         if (textM3u8Candidate && isM3u8ContentType(contentType) && !payloadIsM3u8) {
             logDebug(`上游声明为 M3U8 但内容非 #EXTM3U: ${finalUrl}`);
-            return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
+            return createResponse(errorText('上游资源请求失败', 'Bad Gateway'), 502, { 'Cache-Control': 'no-store' });
         }
 
         const kvTtl = resolveKvCacheTtl(upstreamCacheControl, { maxTtl: M3U8_CACHE_TTL, minTtl: MIN_CACHE_TTL });
@@ -839,17 +844,11 @@ export async function onRequest(context) {
 
         logDebug(`内容不是 M3U8 (类型: ${contentType})，直接返回: ${finalUrl}`);
         const finalHeaders = new Headers(responseHeaders);
-        const rawEncoding = finalHeaders.get('content-encoding') || '';
-        const hasEncoding = rawEncoding
-            .split(',')
-            .map(part => part.trim().toLowerCase())
-            .some(part => part && part !== 'identity');
+        const hasEncoding = hasNonIdentityEncoding(finalHeaders.get('content-encoding'));
         finalHeaders.delete('Content-Encoding');
         // 响应体已由运行时解压后，原强验证器与字节范围声明已失效（对齐 server.mjs / RFC 9110 §8.8.3）
         if (hasEncoding) {
-            finalHeaders.delete('ETag');
-            finalHeaders.delete('Content-MD5');
-            finalHeaders.delete('Accept-Ranges');
+            stripTransformedValidators(finalHeaders);
         }
         if (!streamDirectly || hasEncoding || isNullBodyStatus(status)) {
             finalHeaders.delete('Content-Length');
@@ -857,16 +856,16 @@ export async function onRequest(context) {
         return createResponse(content, status, finalHeaders, { finalUrl, range: Boolean(rangeHeader) });
     } catch (error) {
         if (error?.status === 403) {
-            return createResponse('禁止访问私有或本地网络地址', 403, { 'Cache-Control': 'no-store' });
+            return createResponse(errorText('禁止访问私有或本地网络地址', 'Forbidden'), 403, { 'Cache-Control': 'no-store' });
         }
         if (error?.status === 413) {
-            return createResponse('响应内容超过大小限制', 413, { 'Cache-Control': 'no-store' });
+            return createResponse(errorText('响应内容超过大小限制', 'Payload Too Large'), 413, { 'Cache-Control': 'no-store' });
         }
         if (error?.status === 502) {
             logDebug(`代理上游请求失败: ${error.message}`);
-            return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
+            return createResponse(errorText('上游资源请求失败', 'Bad Gateway'), 502, { 'Cache-Control': 'no-store' });
         }
         logDebug(`处理代理请求时发生严重错误: ${error.message}`);
-        return createResponse('代理处理错误', 500, { 'Cache-Control': 'no-store' });
+        return createResponse(errorText('代理处理错误', 'Internal Server Error'), 500, { 'Cache-Control': 'no-store' });
     }
 }

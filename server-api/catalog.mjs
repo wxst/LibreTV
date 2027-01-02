@@ -68,8 +68,10 @@ export function episodesOf(item) {
   return [];
 }
 
+const RESOLUTION_TAG_RE = /(?<!\d)(?:(?:360|480|720|1080|1440|2160)[pi]|[248]k|(?:60|120)fps)(?![a-z0-9])/gi;
+
 export function episodeNumber(name) {
-  const value = String(name || '').normalize('NFKC');
+  const value = String(name || '').normalize('NFKC').replace(RESOLUTION_TAG_RE, ' ');
   const match = /第\s*(\d+)/.exec(value) || /^\D*(\d+)\D*$/.exec(value);
   return match ? Number(match[1]) : null;
 }
