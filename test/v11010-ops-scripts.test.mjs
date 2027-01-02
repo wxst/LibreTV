@@ -4,7 +4,9 @@ import { readFile, writeFile, mkdtemp, rm, mkdir, symlink, readlink, access } fr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
+import { renderEnvInjection } from '../server-api/auth.mjs';
 
 const execFileAsync = promisify(execFile);
 const read = path => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
@@ -133,22 +135,42 @@ test('v1.10.10 P2-38: deploy-vps.sh homepage self-check allows unrelated 64-hex 
 
     const bodyFile = join(dir, 'index.html');
 
-    // 1. Unrelated 64-hex string (e.g. build hash / SRI) should PASS
+    // 1. Real rendered index.html (with PASSWORD_PROTECTED / AUTH_MODE) should PASS
+    const rawIndex = await read('index.html');
+    const renderedIndex = renderEnvInjection(rawIndex, { passwordConfigured: true });
+    await writeFile(bodyFile, renderedIndex, 'utf8');
+    await runNodeStdin(checkSrc, [bodyFile, envFile]);
+
+    // 1b. Unrelated 64-hex string (e.g. build hash / SRI) should PASS
     await writeFile(bodyFile, `<html><meta name="build" content="${otherHex}"></html>`, 'utf8');
     await runNodeStdin(checkSrc, [bodyFile, envFile]);
 
-    // 2. window.__ENV__ leak should FAIL
-    await writeFile(bodyFile, `<html><script>window.__ENV__={};</script></html>`, 'utf8');
+    // 2. Unreplaced raw index.html ({{PASSWORD}} / window.__ENV__.PASSWORD =) should FAIL
+    await writeFile(bodyFile, rawIndex, 'utf8');
     await assert.rejects(
       runNodeStdin(checkSrc, [bodyFile, envFile]),
-      err => /window\.__ENV__/.test(err.stderr)
+      err => /unsafe PASSWORD\/PASSWORD_HASH/.test(err.stderr)
+    );
+
+    // 2b. Bracket notation window.__ENV__['PASSWORD'] / ['PASSWORD_HASH'] leak should FAIL
+    await writeFile(bodyFile, `<html><script>window.__ENV__['PASSWORD_HASH'] = 'x';</script></html>`, 'utf8');
+    await assert.rejects(
+      runNodeStdin(checkSrc, [bodyFile, envFile]),
+      err => /unsafe PASSWORD\/PASSWORD_HASH/.test(err.stderr)
+    );
+
+    // 2c. Standalone {{PASSWORD}} template marker should FAIL
+    await writeFile(bodyFile, `<html><body>{{PASSWORD}}</body></html>`, 'utf8');
+    await assert.rejects(
+      runNodeStdin(checkSrc, [bodyFile, envFile]),
+      err => /unsafe PASSWORD\/PASSWORD_HASH/.test(err.stderr)
     );
 
     // 3. PASSWORD_HASH identifier leak should FAIL
     await writeFile(bodyFile, `<html><script>const x = "PASSWORD_HASH";</script></html>`, 'utf8');
     await assert.rejects(
       runNodeStdin(checkSrc, [bodyFile, envFile]),
-      err => /PASSWORD_HASH/.test(err.stderr)
+      err => /unsafe PASSWORD\/PASSWORD_HASH/.test(err.stderr)
     );
 
     // 4. Actual PASSWORD_HASH value leak (case-insensitive) should FAIL without echoing value
@@ -159,6 +181,22 @@ test('v1.10.10 P2-38: deploy-vps.sh homepage self-check allows unrelated 64-hex 
         assert.match(err.stderr, /leaked configured PASSWORD_HASH value/);
         assert.ok(!err.stderr.toLowerCase().includes(fakeHash), 'must never echo secret hash');
         assert.ok(!err.stdout.toLowerCase().includes(fakeHash), 'must never echo secret hash');
+        return true;
+      }
+    );
+
+    // 5. PASSWORD-only env file: leaked SHA-256 derived hash should FAIL without echoing secret
+    const pwOnlyEnv = join(dir, 'pw-only.env');
+    const secretPw = 'TestOnlyPass!9876';
+    const derivedHash = createHash('sha256').update(secretPw).digest('hex');
+    await writeFile(pwOnlyEnv, `PASSWORD="${secretPw}"\n`, 'utf8');
+    await writeFile(bodyFile, `<html><body>${derivedHash}</body></html>`, 'utf8');
+    await assert.rejects(
+      runNodeStdin(checkSrc, [bodyFile, pwOnlyEnv]),
+      err => {
+        assert.match(err.stderr, /leaked derived PASSWORD_HASH value/);
+        assert.ok(!err.stderr.includes(secretPw), 'must never echo password');
+        assert.ok(!err.stderr.includes(derivedHash), 'must never echo derived hash');
         return true;
       }
     );

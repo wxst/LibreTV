@@ -362,31 +362,52 @@ elif grep -qi '^x-powered-by:' "$root_headers"; then
   failed=1
 elif ! "$NODE_BIN" - "$root_body" "$ENV_FILE" <<'CHECK_EOF'
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const [bodyFile, envFile] = process.argv.slice(2);
 const body = fs.readFileSync(bodyFile, 'utf8');
-if (/window\.__ENV__\b/i.test(body) || /\bPASSWORD_HASH\b/i.test(body)) {
-  process.stderr.write('FAIL: GET / leaked window.__ENV__ or PASSWORD_HASH reference\n');
+const leakPatterns = [
+  /window\.__ENV__\.PASSWORD\s*=/i,
+  /window\.__ENV__\[['"]PASSWORD(?:_HASH)?['"]\]/i,
+  /\{\{PASSWORD\}\}/i,
+  /\bPASSWORD_HASH\b/i,
+];
+if (leakPatterns.some(re => re.test(body))) {
+  process.stderr.write('FAIL: GET / leaked unsafe PASSWORD/PASSWORD_HASH placeholder or reference\n');
   process.exit(1);
 }
 if (fs.existsSync(envFile)) {
   const envText = fs.readFileSync(envFile, 'utf8');
   let secretHash = '';
+  let secretPassword = '';
   for (const line of envText.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    const match = trimmed.match(/^(?:export\s+)?PASSWORD_HASH\s*=\s*(.*)$/);
+    const match = trimmed.match(/^(?:export\s+)?(PASSWORD_HASH|PASSWORD)\s*=\s*(.*)$/);
     if (!match) continue;
-    let val = match[1].trim();
-    if ((val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
-        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)) {
+    const key = match[1];
+    let val = match[2].trim();
+    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+      val = val.slice(1, -1).replace(/\\(.)/g, '$1');
+    } else if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
       val = val.slice(1, -1);
     }
-    secretHash = val;
-    break;
+    if (key === 'PASSWORD_HASH' && val) {
+      secretHash = val;
+    } else if (key === 'PASSWORD' && val) {
+      secretPassword = val;
+    }
   }
-  if (secretHash && body.toLowerCase().includes(secretHash.toLowerCase())) {
+  const lowerBody = body.toLowerCase();
+  if (secretHash && lowerBody.includes(secretHash.toLowerCase())) {
     process.stderr.write('FAIL: GET / body leaked configured PASSWORD_HASH value\n');
     process.exit(1);
+  }
+  if (!secretHash && secretPassword) {
+    const derivedHash = crypto.createHash('sha256').update(secretPassword).digest('hex');
+    if (lowerBody.includes(derivedHash)) {
+      process.stderr.write('FAIL: GET / body leaked derived PASSWORD_HASH value\n');
+      process.exit(1);
+    }
   }
 }
 CHECK_EOF
