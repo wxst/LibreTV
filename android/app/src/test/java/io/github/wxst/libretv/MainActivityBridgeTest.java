@@ -12,6 +12,9 @@ import java.nio.charset.StandardCharsets;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class MainActivityBridgeTest {
@@ -244,5 +247,96 @@ public class MainActivityBridgeTest {
                 "https://tv.example.com/", 11L, "1.2.6", 120_000L, validSha, "https://evil.example/a.apk", "", "", now, MainActivity.PENDING_INSTALL_MODE_PERMISSION);
         assertFalse(MainActivity.isValidPendingInstall(badPath, "https://tv.example.com/", 10L, now));
         assertFalse(MainActivity.isValidPendingInstall(null, "https://tv.example.com/", 10L, now));
+    }
+
+    @Test
+    public void updateTaskCoordinator_keepsBusyAcrossMainHandoffBlockingConcurrentAutoCheck() {
+        String validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        AppUpdater.UpdateInfo info = new AppUpdater.UpdateInfo(
+                "phone", "io.github.wxst.libretv", 11L, "1.2.6",
+                "/download/LibreTV.apk", "https://tv.example.com/download/LibreTV.apk",
+                120_000L, validSha, "notes", "2027-01-02"
+        );
+        MainActivity.UpdateTaskCoordinator coord = new MainActivity.UpdateTaskCoordinator();
+
+        // 模拟 Android 11 killUid 重建后 onResume() 启动缓存复验
+        MainActivity.UpdateTask resumeTask = coord.tryBeginBusy(info, null);
+        assertNotNull(resumeTask);
+        assertTrue(coord.isBusy());
+        int gen = resumeTask.generation;
+
+        // 后台验签完成，准备 main.post(...)：必须保持 busy=true
+        assertTrue(coord.markVerifiedKeepingBusy(resumeTask, info, true));
+        assertTrue(coord.isBusy());
+
+        // 交接窗口内 WebView scheduleAutoCheck() 触发 checkAppUpdate(false)：必须被 busy 拦下，不递增代次
+        assertNull(coord.tryBeginCheck());
+        assertNull(coord.tryBeginBusy(null, "https://tv.example.com/"));
+        assertEquals(gen, coord.currentGeneration());
+
+        // main.post lambda 在主线程头部执行 finishBusyOnMain：成功接管并释放 busy
+        assertTrue(coord.finishBusyOnMain(resumeTask));
+        assertFalse(coord.isBusy());
+
+        // 释放后新的检查任务可正常启动
+        MainActivity.UpdateTask nextCheck = coord.tryBeginCheck();
+        assertNotNull(nextCheck);
+        assertEquals(gen + 1, nextCheck.generation);
+    }
+
+    @Test
+    public void updateTaskCoordinator_handlesCancelRestartSiteMismatchAndMainPostFailure() {
+        String validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        AppUpdater.UpdateInfo infoA = new AppUpdater.UpdateInfo(
+                "phone", "io.github.wxst.libretv", 11L, "1.2.6",
+                "/download/LibreTV.apk", "https://a.example.com/download/LibreTV.apk",
+                120_000L, validSha, "A", "2027-01-02"
+        );
+        AppUpdater.UpdateInfo infoB = new AppUpdater.UpdateInfo(
+                "phone", "io.github.wxst.libretv", 12L, "1.2.7",
+                "/download/LibreTV.apk", "https://b.example.com/download/LibreTV.apk",
+                125_000L, validSha, "B", "2027-01-02"
+        );
+        MainActivity.UpdateTaskCoordinator coord = new MainActivity.UpdateTaskCoordinator();
+
+        // 1. 取消 → 立即重下：旧任务在 main.post / releaseBusyIfCurrent 中绝不能覆盖新任务的 busy 锁
+        MainActivity.UpdateTask task1 = coord.tryBeginBusy(infoA, null);
+        assertNotNull(task1);
+        assertTrue(coord.markVerifiedKeepingBusy(task1, infoA, true));
+        MainActivity.CancelSnapshot snap = coord.cancelActive();
+        assertSame(task1.cancelled, snap.prevCancelled);
+        snap.prevCancelled.set(true);
+        assertFalse(coord.isBusy());
+
+        MainActivity.UpdateTask task2 = coord.tryBeginBusy(null, "https://a.example.com/");
+        assertNotNull(task2);
+        assertSame(infoA, task2.cachedAvailable);
+        assertTrue(coord.isBusy());
+        assertFalse(coord.finishBusyOnMain(task1));
+        assertFalse(coord.releaseBusyIfCurrent(task1));
+        assertFalse(coord.finishBusyOnError(task1));
+        assertTrue("new task busy lock must remain held", coord.isBusy());
+
+        // 2. 站点不匹配时 markVerifiedKeepingBusy 必须释放 busy，防止锁死
+        assertFalse(coord.markVerifiedKeepingBusy(task2, infoA, false));
+        assertFalse(coord.isBusy());
+
+        // 3. main.post 投递失败时 releaseBusyIfCurrent 兜底释放 busy
+        MainActivity.UpdateTask task3 = coord.tryBeginBusy(infoB, null);
+        assertNotNull(task3);
+        assertTrue(coord.markVerifiedKeepingBusy(task3, infoB, true));
+        assertTrue(coord.isBusy());
+        assertTrue(coord.releaseBusyIfCurrent(task3));
+        assertFalse(coord.isBusy());
+
+        // 4. 进行中的 checkAppUpdate 被 startAppUpdate 抢占后，旧 check 完成不覆写 latestAvailableUpdate
+        MainActivity.UpdateTask checkTask = coord.tryBeginCheck();
+        assertNotNull(checkTask);
+        MainActivity.UpdateTask busyTask = coord.tryBeginBusy(infoB, null);
+        assertNotNull(busyTask);
+        assertSame(checkTask.cancelled, busyTask.prevCancelled);
+        busyTask.prevCancelled.set(true);
+        assertFalse(coord.finishCheck(checkTask, infoA, true, true));
+        assertSame(infoB, coord.latestAvailableUpdate());
     }
 }

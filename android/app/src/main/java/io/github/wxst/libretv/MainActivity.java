@@ -135,19 +135,293 @@ public class MainActivity extends Activity {
     private boolean saveClosed;
     private String pendingSaveContent;
     private String pendingSaveFileName;
-    private final Object updateLock = new Object();
-    private final AtomicInteger updateGeneration = new AtomicInteger();
-    private boolean updateClosed;
-    private boolean updateBusy;
-    private AtomicBoolean activeUpdateCancelled;
-    private AtomicReference<HttpURLConnection> activeUpdateConn;
-    private AppUpdater.UpdateInfo latestAvailableUpdate;
-    private String verifiedUpdateSha256;
-    private long verifiedUpdateSize;
-    private long verifiedUpdateVersionCode;
+    private final UpdateTaskCoordinator updateCoordinator = new UpdateTaskCoordinator();
     private volatile boolean activityResumed;
     private volatile String siteUrl;
     private volatile String currentUrl;
+
+    static final class UpdateTask {
+        final int generation;
+        final AtomicBoolean cancelled;
+        final AtomicReference<HttpURLConnection> conn;
+        final AtomicBoolean prevCancelled;
+        final AtomicReference<HttpURLConnection> prevConn;
+        final AppUpdater.UpdateInfo cachedAvailable;
+
+        UpdateTask(
+                int generation,
+                AtomicBoolean cancelled,
+                AtomicReference<HttpURLConnection> conn,
+                AtomicBoolean prevCancelled,
+                AtomicReference<HttpURLConnection> prevConn,
+                AppUpdater.UpdateInfo cachedAvailable
+        ) {
+            this.generation = generation;
+            this.cancelled = cancelled;
+            this.conn = conn;
+            this.prevCancelled = prevCancelled;
+            this.prevConn = prevConn;
+            this.cachedAvailable = cachedAvailable;
+        }
+    }
+
+    static final class CancelSnapshot {
+        final AtomicBoolean prevCancelled;
+        final AtomicReference<HttpURLConnection> prevConn;
+        final AppUpdater.UpdateInfo latestAvailable;
+
+        CancelSnapshot(
+                AtomicBoolean prevCancelled,
+                AtomicReference<HttpURLConnection> prevConn,
+                AppUpdater.UpdateInfo latestAvailable
+        ) {
+            this.prevCancelled = prevCancelled;
+            this.prevConn = prevConn;
+            this.latestAvailable = latestAvailable;
+        }
+    }
+
+    /**
+     * 自更新并发代次与忙态协调器：
+     * 保证取消/重下/恢复安装与后台自动检查之间的严格互斥，并在跨主线程交接（main.post）期间
+     * 保持 busy=true，防止并发 checkAppUpdate 递增代次打断已验签安装拉起。
+     */
+    static final class UpdateTaskCoordinator {
+        private final Object updateLock = new Object();
+        private final AtomicInteger updateGeneration = new AtomicInteger();
+        private boolean updateClosed;
+        private boolean updateBusy;
+        private AtomicBoolean activeUpdateCancelled;
+        private AtomicReference<HttpURLConnection> activeUpdateConn;
+        private AppUpdater.UpdateInfo latestAvailableUpdate;
+        private String verifiedUpdateSha256;
+        private long verifiedUpdateSize;
+        private long verifiedUpdateVersionCode;
+
+        boolean isBusy() {
+            synchronized (updateLock) {
+                return updateBusy;
+            }
+        }
+
+        int currentGeneration() {
+            return updateGeneration.get();
+        }
+
+        AppUpdater.UpdateInfo latestAvailableUpdate() {
+            synchronized (updateLock) {
+                return latestAvailableUpdate;
+            }
+        }
+
+        boolean isStale(UpdateTask task) {
+            return task == null || task.cancelled.get() || task.generation != updateGeneration.get();
+        }
+
+        UpdateTask tryBeginCheck() {
+            synchronized (updateLock) {
+                if (updateClosed || updateBusy) return null;
+                AtomicBoolean prevCancelled = activeUpdateCancelled;
+                AtomicReference<HttpURLConnection> prevConn = activeUpdateConn;
+                int gen = updateGeneration.incrementAndGet();
+                AtomicBoolean taskCancelled = new AtomicBoolean(false);
+                AtomicReference<HttpURLConnection> taskConn = new AtomicReference<>();
+                activeUpdateCancelled = taskCancelled;
+                activeUpdateConn = taskConn;
+                return new UpdateTask(gen, taskCancelled, taskConn, prevCancelled, prevConn, null);
+            }
+        }
+
+        UpdateTask tryBeginBusy(AppUpdater.UpdateInfo overrideAvailable, String targetSiteUrl) {
+            synchronized (updateLock) {
+                if (updateClosed || updateBusy) return null;
+                updateBusy = true;
+                AtomicBoolean prevCancelled = activeUpdateCancelled;
+                AtomicReference<HttpURLConnection> prevConn = activeUpdateConn;
+                int gen = updateGeneration.incrementAndGet();
+                AtomicBoolean taskCancelled = new AtomicBoolean(false);
+                AtomicReference<HttpURLConnection> taskConn = new AtomicReference<>();
+                activeUpdateCancelled = taskCancelled;
+                activeUpdateConn = taskConn;
+                if (overrideAvailable != null) {
+                    latestAvailableUpdate = overrideAvailable;
+                }
+                AppUpdater.UpdateInfo cached = null;
+                if (overrideAvailable == null
+                        && latestAvailableUpdate != null
+                        && targetSiteUrl != null
+                        && isSameSite(targetSiteUrl, latestAvailableUpdate.apkUrl)) {
+                    cached = latestAvailableUpdate;
+                }
+                return new UpdateTask(gen, taskCancelled, taskConn, prevCancelled, prevConn, cached);
+            }
+        }
+
+        void restoreAvailableIfOpen(AppUpdater.UpdateInfo info) {
+            synchronized (updateLock) {
+                if (!updateClosed) {
+                    latestAvailableUpdate = info;
+                }
+            }
+        }
+
+        boolean setLatestAvailableIfCurrent(UpdateTask task, AppUpdater.UpdateInfo info) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task)) return false;
+                latestAvailableUpdate = info;
+                return true;
+            }
+        }
+
+        boolean finishCheck(UpdateTask task, AppUpdater.UpdateInfo info, boolean isNewer, boolean siteMatches) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task) || !siteMatches) {
+                    if (task != null && task.generation == updateGeneration.get()) {
+                        activeUpdateCancelled = null;
+                        activeUpdateConn = null;
+                    }
+                    return false;
+                }
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                latestAvailableUpdate = isNewer ? info : null;
+                return true;
+            }
+        }
+
+        boolean finishCheckOnError(UpdateTask task) {
+            synchronized (updateLock) {
+                if (isStale(task)) return false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return !updateClosed;
+            }
+        }
+
+        void finishCheckOnCancel(UpdateTask task) {
+            synchronized (updateLock) {
+                if (task != null && task.generation == updateGeneration.get()) {
+                    activeUpdateCancelled = null;
+                    activeUpdateConn = null;
+                }
+            }
+        }
+
+        boolean finishBusyUpToDate(UpdateTask task) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task)) return false;
+                latestAvailableUpdate = null;
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return true;
+            }
+        }
+
+        boolean markVerifiedKeepingBusy(UpdateTask task, AppUpdater.UpdateInfo info, boolean siteMatches) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task)) {
+                    return false;
+                }
+                if (!siteMatches) {
+                    updateBusy = false;
+                    activeUpdateCancelled = null;
+                    activeUpdateConn = null;
+                    return false;
+                }
+                verifiedUpdateSha256 = info.sha256;
+                verifiedUpdateSize = info.size;
+                verifiedUpdateVersionCode = info.versionCode;
+                return true;
+            }
+        }
+
+        boolean finishBusyOnMain(UpdateTask task) {
+            synchronized (updateLock) {
+                if (updateClosed || isStale(task)) {
+                    return false;
+                }
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return true;
+            }
+        }
+
+        boolean finishBusyOnError(UpdateTask task) {
+            synchronized (updateLock) {
+                if (isStale(task)) {
+                    return false;
+                }
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return !updateClosed;
+            }
+        }
+
+        boolean finishBusyOnCancelException(UpdateTask task) {
+            synchronized (updateLock) {
+                if (task == null || task.generation != updateGeneration.get()) {
+                    return false;
+                }
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return !updateClosed && !task.cancelled.get();
+            }
+        }
+
+        boolean releaseBusyIfCurrent(UpdateTask task) {
+            synchronized (updateLock) {
+                if (task == null || task.generation != updateGeneration.get()) {
+                    return false;
+                }
+                updateBusy = false;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                return true;
+            }
+        }
+
+        void clearCachedMetadata() {
+            synchronized (updateLock) {
+                latestAvailableUpdate = null;
+                verifiedUpdateSha256 = null;
+                verifiedUpdateSize = 0L;
+                verifiedUpdateVersionCode = 0L;
+            }
+        }
+
+        CancelSnapshot cancelActive() {
+            synchronized (updateLock) {
+                updateGeneration.incrementAndGet();
+                AtomicBoolean prevCancelled = activeUpdateCancelled;
+                AtomicReference<HttpURLConnection> prevConn = activeUpdateConn;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                updateBusy = false;
+                return new CancelSnapshot(prevCancelled, prevConn, latestAvailableUpdate);
+            }
+        }
+
+        CancelSnapshot closeAll() {
+            synchronized (updateLock) {
+                updateClosed = true;
+                updateBusy = false;
+                updateGeneration.incrementAndGet();
+                AtomicBoolean prevCancelled = activeUpdateCancelled;
+                AtomicReference<HttpURLConnection> prevConn = activeUpdateConn;
+                activeUpdateCancelled = null;
+                activeUpdateConn = null;
+                latestAvailableUpdate = null;
+                verifiedUpdateSha256 = null;
+                verifiedUpdateSize = 0L;
+                verifiedUpdateVersionCode = 0L;
+                return new CancelSnapshot(prevCancelled, prevConn, null);
+            }
+        }
+    }
 
     static final class PendingInstallState {
         final String siteUrl;
@@ -883,12 +1157,7 @@ public class MainActivity extends Activity {
 
     private void resetUpdateStateAndCache() {
         clearPendingInstall();
-        synchronized (updateLock) {
-            latestAvailableUpdate = null;
-            verifiedUpdateSha256 = null;
-            verifiedUpdateSize = 0L;
-            verifiedUpdateVersionCode = 0L;
-        }
+        updateCoordinator.clearCachedMetadata();
         final Context appContext = getApplicationContext();
         try {
             updateExecutor.execute(() -> AppUpdater.deleteUpdateCacheFiles(appContext));
@@ -908,26 +1177,15 @@ public class MainActivity extends Activity {
     }
 
     private void cancelActiveUpdate(boolean notifyPage) {
-        AtomicBoolean prevCancelled;
-        AtomicReference<HttpURLConnection> prevConnRef;
-        AppUpdater.UpdateInfo info;
-        synchronized (updateLock) {
-            updateGeneration.incrementAndGet();
-            prevCancelled = activeUpdateCancelled;
-            prevConnRef = activeUpdateConn;
-            activeUpdateCancelled = null;
-            activeUpdateConn = null;
-            info = latestAvailableUpdate;
-            updateBusy = false;
-        }
+        CancelSnapshot snapshot = updateCoordinator.cancelActive();
         clearPendingInstall();
-        if (prevCancelled != null) {
-            prevCancelled.set(true);
+        if (snapshot.prevCancelled != null) {
+            snapshot.prevCancelled.set(true);
         }
-        disconnectQuietly(prevConnRef);
+        disconnectQuietly(snapshot.prevConn);
         dismissInstallPermissionDialog();
         if (notifyPage) {
-            callUpdatePage(updatePayload("cancelled", info, -1, -1, -1, "", true));
+            callUpdatePage(updatePayload("cancelled", snapshot.latestAvailable, -1, -1, -1, "", true));
         }
     }
 
@@ -1038,48 +1296,26 @@ public class MainActivity extends Activity {
                 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 && !getPackageManager().canRequestPackageInstalls()) {
             clearPendingInstall();
-            synchronized (updateLock) {
-                if (!updateClosed) {
-                    latestAvailableUpdate = info;
-                }
-            }
+            updateCoordinator.restoreAvailableIfOpen(info);
             String msg = "未开启允许安装应用权限，请开启后重试";
             callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
             showToast(msg);
             return;
         }
-        final int generation;
-        final AtomicBoolean taskCancelled = new AtomicBoolean(false);
-        final AtomicReference<HttpURLConnection> taskConn = new AtomicReference<>();
-        AtomicBoolean prevCancelled;
-        AtomicReference<HttpURLConnection> prevConnRef;
-        synchronized (updateLock) {
-            if (updateClosed || updateBusy) return;
-            updateBusy = true;
-            prevCancelled = activeUpdateCancelled;
-            prevConnRef = activeUpdateConn;
-            generation = updateGeneration.incrementAndGet();
-            activeUpdateCancelled = taskCancelled;
-            activeUpdateConn = taskConn;
-            latestAvailableUpdate = info;
-        }
-        if (prevCancelled != null) prevCancelled.set(true);
-        disconnectQuietly(prevConnRef);
+        final UpdateTask task = updateCoordinator.tryBeginBusy(info, null);
+        if (task == null) return;
+        if (task.prevCancelled != null) task.prevCancelled.set(true);
+        disconnectQuietly(task.prevConn);
 
         final Context appContext = getApplicationContext();
         try {
             updateExecutor.execute(() -> {
                 try {
-                    if (taskCancelled.get() || generation != updateGeneration.get()) return;
+                    if (updateCoordinator.isStale(task)) return;
                     callUpdatePage(updatePayload("verifying", info, 100, info.size, info.size, "", true));
                     File apkFile = ApkUpdateProvider.getUpdateFile(appContext);
                     if (!AppUpdater.verifyFileMatchesSha256(apkFile, pending.size, pending.sha256)) {
-                        synchronized (updateLock) {
-                            if (generation != updateGeneration.get() || taskCancelled.get()) return;
-                            updateBusy = false;
-                            activeUpdateCancelled = null;
-                            activeUpdateConn = null;
-                        }
+                        if (!updateCoordinator.finishBusyOnError(task)) return;
                         clearPendingInstall();
                         String msg = "更新包校验已失效，请重新下载";
                         callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
@@ -1089,34 +1325,25 @@ public class MainActivity extends Activity {
                     try {
                         AppUpdater.verifyArchiveMatchesInstalled(appContext, apkFile, currentVersionCode);
                     } catch (IOException e) {
-                        synchronized (updateLock) {
-                            if (generation != updateGeneration.get() || taskCancelled.get()) return;
-                            updateBusy = false;
-                            activeUpdateCancelled = null;
-                            activeUpdateConn = null;
-                        }
+                        if (!updateCoordinator.finishBusyOnError(task)) return;
                         clearPendingInstall();
                         String msg = formatExceptionMessage(e);
                         callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
                         showToast(msg);
                         return;
                     }
-                    synchronized (updateLock) {
-                        if (updateClosed || taskCancelled.get() || generation != updateGeneration.get()) {
+                    if (!updateCoordinator.markVerifiedKeepingBusy(task, info, pending.siteUrl.equals(siteUrl))) {
+                        return;
+                    }
+                    Runnable launchTask = () -> {
+                        if (!updateCoordinator.finishBusyOnMain(task)) {
                             return;
                         }
-                        verifiedUpdateSha256 = pending.sha256;
-                        verifiedUpdateSize = pending.size;
-                        verifiedUpdateVersionCode = pending.versionCode;
-                        updateBusy = false;
-                        activeUpdateCancelled = null;
-                        activeUpdateConn = null;
-                    }
-                    main.post(() -> {
-                        if (isFinishing() || isDestroyed()
-                                || taskCancelled.get()
-                                || generation != updateGeneration.get()
-                                || !pending.siteUrl.equals(siteUrl)) {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (!pending.siteUrl.equals(siteUrl)) {
+                            clearPendingInstall();
                             return;
                         }
                         if (!activityResumed) {
@@ -1125,18 +1352,12 @@ public class MainActivity extends Activity {
                         }
                         clearPendingInstall();
                         requestInstallOrLaunch(info, pending.siteUrl);
-                    });
-                } catch (Exception e) {
-                    boolean stale;
-                    synchronized (updateLock) {
-                        stale = taskCancelled.get() || generation != updateGeneration.get();
-                        if (!stale) {
-                            updateBusy = false;
-                            activeUpdateCancelled = null;
-                            activeUpdateConn = null;
-                        }
+                    };
+                    if (!main.post(launchTask)) {
+                        updateCoordinator.releaseBusyIfCurrent(task);
                     }
-                    if (!stale) {
+                } catch (Exception e) {
+                    if (updateCoordinator.finishBusyOnError(task)) {
                         clearPendingInstall();
                         String msg = formatExceptionMessage(e);
                         callUpdatePage(updatePayload("error", info, -1, -1, info.size, msg, true));
@@ -1145,13 +1366,7 @@ public class MainActivity extends Activity {
                 }
             });
         } catch (RejectedExecutionException ignored) {
-            synchronized (updateLock) {
-                if (generation == updateGeneration.get()) {
-                    updateBusy = false;
-                    activeUpdateCancelled = null;
-                    activeUpdateConn = null;
-                }
-            }
+            updateCoordinator.releaseBusyIfCurrent(task);
         }
     }
 
@@ -1491,25 +1706,11 @@ public class MainActivity extends Activity {
             pendingSaveContent = null;
             pendingSaveFileName = null;
         }
-        AtomicBoolean prevCancelled;
-        AtomicReference<HttpURLConnection> prevConnRef;
-        synchronized (updateLock) {
-            updateClosed = true;
-            updateBusy = false;
-            updateGeneration.incrementAndGet();
-            prevCancelled = activeUpdateCancelled;
-            prevConnRef = activeUpdateConn;
-            activeUpdateCancelled = null;
-            activeUpdateConn = null;
-            latestAvailableUpdate = null;
-            verifiedUpdateSha256 = null;
-            verifiedUpdateSize = 0L;
-            verifiedUpdateVersionCode = 0L;
+        CancelSnapshot snapshot = updateCoordinator.closeAll();
+        if (snapshot.prevCancelled != null) {
+            snapshot.prevCancelled.set(true);
         }
-        if (prevCancelled != null) {
-            prevCancelled.set(true);
-        }
-        disconnectQuietly(prevConnRef);
+        disconnectQuietly(snapshot.prevConn);
         discoverGeneration.incrementAndGet();
         synchronized (discoverLock) {
             if (activeDiscover != null) {
@@ -1579,93 +1780,45 @@ public class MainActivity extends Activity {
                 final String flavor = appFlavor();
                 final String pkg = getPackageName();
                 final long currentCode = appVersionCode();
-                final int generation;
-                final AtomicBoolean taskCancelled = new AtomicBoolean(false);
-                final AtomicReference<HttpURLConnection> taskConn = new AtomicReference<>();
-                AtomicBoolean prevCancelled;
-                AtomicReference<HttpURLConnection> prevConnRef;
-                synchronized (updateLock) {
-                    if (updateClosed || updateBusy) return;
-                    prevCancelled = activeUpdateCancelled;
-                    prevConnRef = activeUpdateConn;
-                    generation = updateGeneration.incrementAndGet();
-                    activeUpdateCancelled = taskCancelled;
-                    activeUpdateConn = taskConn;
-                }
-                if (prevCancelled != null) prevCancelled.set(true);
-                disconnectQuietly(prevConnRef);
+                final UpdateTask task = updateCoordinator.tryBeginCheck();
+                if (task == null) return;
+                if (task.prevCancelled != null) task.prevCancelled.set(true);
+                disconnectQuietly(task.prevConn);
                 if (manual) {
                     callUpdatePage(updatePayload("checking", null, -1, -1, -1, "", true));
                 }
                 try {
                     updateExecutor.execute(() -> {
                         try {
-                            if (taskCancelled.get() || generation != updateGeneration.get()) return;
+                            if (updateCoordinator.isStale(task)) return;
                             AppUpdater.UpdateInfo info = AppUpdater.fetchManifest(
-                                    targetSiteUrl, flavor, pkg, cookie, ua, taskCancelled, taskConn);
-                            boolean stale;
-                            synchronized (updateLock) {
-                                stale = updateClosed || taskCancelled.get() || generation != updateGeneration.get()
-                                        || !targetSiteUrl.equals(siteUrl);
-                                if (!stale) {
-                                    activeUpdateCancelled = null;
-                                    activeUpdateConn = null;
-                                    if (AppUpdater.isNewerVersionCode(info.versionCode, currentCode)) {
-                                        latestAvailableUpdate = info;
-                                    } else {
-                                        latestAvailableUpdate = null;
-                                    }
-                                }
+                                    targetSiteUrl, flavor, pkg, cookie, ua, task.cancelled, task.conn);
+                            boolean isNewer = AppUpdater.isNewerVersionCode(info.versionCode, currentCode);
+                            if (!updateCoordinator.finishCheck(task, info, isNewer, targetSiteUrl.equals(siteUrl))) {
+                                return;
                             }
-                            if (stale) return;
-                            if (AppUpdater.isNewerVersionCode(info.versionCode, currentCode)) {
+                            if (isNewer) {
                                 callUpdatePage(updatePayload("available", info, -1, -1, info.size, "", manual));
                             } else if (manual) {
                                 callUpdatePage(updatePayload("up_to_date", null, -1, -1, -1, "", true));
                             }
                         } catch (AppUpdater.UpdateCancelledException ignored) {
-                            synchronized (updateLock) {
-                                if (generation == updateGeneration.get()) {
-                                    activeUpdateCancelled = null;
-                                    activeUpdateConn = null;
-                                }
-                            }
+                            updateCoordinator.finishCheckOnCancel(task);
                         } catch (AppUpdater.HttpStatusException e) {
-                            boolean stale;
-                            synchronized (updateLock) {
-                                stale = taskCancelled.get() || generation != updateGeneration.get();
-                                if (!stale) {
-                                    activeUpdateCancelled = null;
-                                    activeUpdateConn = null;
-                                }
-                            }
-                            if (!stale && manual) {
+                            if (updateCoordinator.finishCheckOnError(task) && manual) {
                                 String msg = e.statusCode == 404
                                         ? "当前站点未提供 App 更新清单"
                                         : formatExceptionMessage(e);
                                 callUpdatePage(updatePayload("error", null, -1, -1, -1, msg, true));
                             }
                         } catch (Exception e) {
-                            boolean stale;
-                            synchronized (updateLock) {
-                                stale = taskCancelled.get() || generation != updateGeneration.get();
-                                if (!stale) {
-                                    activeUpdateCancelled = null;
-                                    activeUpdateConn = null;
-                                }
-                            }
-                            if (!stale && manual) {
+                            if (updateCoordinator.finishCheckOnError(task) && manual) {
                                 callUpdatePage(updatePayload("error", null, -1, -1, -1, formatExceptionMessage(e), true));
                             }
                         }
                     });
                 } catch (RejectedExecutionException ignored) {
-                    synchronized (updateLock) {
-                        if (generation == updateGeneration.get()) {
-                            activeUpdateCancelled = null;
-                            activeUpdateConn = null;
-                        }
-                    }
+                    updateCoordinator.finishCheckOnCancel(task);
                 }
             });
         }
@@ -1677,25 +1830,11 @@ public class MainActivity extends Activity {
             main.post(() -> {
                 if (!isWebViewActive() || !isBridgeOriginAllowedOnMain()) return;
                 final String targetSiteUrl = siteUrl;
-                final AppUpdater.UpdateInfo cachedInfo;
-                final int generation;
-                final AtomicBoolean taskCancelled = new AtomicBoolean(false);
-                final AtomicReference<HttpURLConnection> taskConn = new AtomicReference<>();
-                AtomicBoolean prevCancelled;
-                AtomicReference<HttpURLConnection> prevConnRef;
-                synchronized (updateLock) {
-                    if (updateClosed || updateBusy) return;
-                    updateBusy = true;
-                    prevCancelled = activeUpdateCancelled;
-                    prevConnRef = activeUpdateConn;
-                    generation = updateGeneration.incrementAndGet();
-                    activeUpdateCancelled = taskCancelled;
-                    activeUpdateConn = taskConn;
-                    AppUpdater.UpdateInfo candidate = latestAvailableUpdate;
-                    cachedInfo = (candidate != null && isSameSite(targetSiteUrl, candidate.apkUrl)) ? candidate : null;
-                }
-                if (prevCancelled != null) prevCancelled.set(true);
-                disconnectQuietly(prevConnRef);
+                final UpdateTask task = updateCoordinator.tryBeginBusy(null, targetSiteUrl);
+                if (task == null) return;
+                if (task.prevCancelled != null) task.prevCancelled.set(true);
+                disconnectQuietly(task.prevConn);
+                final AppUpdater.UpdateInfo cachedInfo = task.cachedAvailable;
                 final String manifestUrl = AppUpdater.resolveManifestUrl(targetSiteUrl);
                 final String cookie = manifestUrl != null ? readWebCookie(manifestUrl) : "";
                 final String ua = webView.getSettings().getUserAgentString();
@@ -1707,32 +1846,19 @@ public class MainActivity extends Activity {
                     updateExecutor.execute(() -> {
                         AppUpdater.UpdateInfo target = cachedInfo;
                         try {
-                            if (taskCancelled.get() || generation != updateGeneration.get()) return;
+                            if (updateCoordinator.isStale(task)) return;
                             if (target == null) {
                                 callUpdatePage(updatePayload("checking", null, -1, -1, -1, "", true));
                                 target = AppUpdater.fetchManifest(
-                                        targetSiteUrl, flavor, pkg, cookie, ua, taskCancelled, taskConn);
+                                        targetSiteUrl, flavor, pkg, cookie, ua, task.cancelled, task.conn);
                                 if (!AppUpdater.isNewerVersionCode(target.versionCode, currentCode)) {
-                                    boolean stale;
-                                    synchronized (updateLock) {
-                                        stale = updateClosed || taskCancelled.get() || generation != updateGeneration.get();
-                                        if (!stale) {
-                                            latestAvailableUpdate = null;
-                                            updateBusy = false;
-                                            activeUpdateCancelled = null;
-                                            activeUpdateConn = null;
-                                        }
-                                    }
-                                    if (!stale) {
+                                    if (updateCoordinator.finishBusyUpToDate(task)) {
                                         callUpdatePage(updatePayload("up_to_date", null, -1, -1, -1, "", true));
                                     }
                                     return;
                                 }
-                                synchronized (updateLock) {
-                                    if (updateClosed || taskCancelled.get() || generation != updateGeneration.get()) {
-                                        return;
-                                    }
-                                    latestAvailableUpdate = target;
+                                if (!updateCoordinator.setLatestAvailableIfCurrent(task, target)) {
+                                    return;
                                 }
                             }
                             final AppUpdater.UpdateInfo finalTarget = target;
@@ -1744,80 +1870,50 @@ public class MainActivity extends Activity {
                                     targetSiteUrl,
                                     apkCookie.isEmpty() ? cookie : apkCookie,
                                     ua,
-                                    taskCancelled,
-                                    taskConn,
+                                    task.cancelled,
+                                    task.conn,
                                     new AppUpdater.ProgressListener() {
                                         @Override
                                         public void onProgress(long bytesRead, long totalBytes, int percent) {
-                                            if (taskCancelled.get() || generation != updateGeneration.get()) return;
+                                            if (updateCoordinator.isStale(task)) return;
                                             callUpdatePage(updatePayload("downloading", finalTarget, percent, bytesRead, totalBytes, "", true));
                                         }
 
                                         @Override
                                         public void onVerifying() {
-                                            if (taskCancelled.get() || generation != updateGeneration.get()) return;
+                                            if (updateCoordinator.isStale(task)) return;
                                             callUpdatePage(updatePayload("verifying", finalTarget, 100, finalTarget.size, finalTarget.size, "", true));
                                         }
                                     }
                             );
-                            synchronized (updateLock) {
-                                if (updateClosed || taskCancelled.get() || generation != updateGeneration.get()
-                                        || !targetSiteUrl.equals(siteUrl)) {
+                            if (!updateCoordinator.markVerifiedKeepingBusy(task, finalTarget, targetSiteUrl.equals(siteUrl))) {
+                                return;
+                            }
+                            Runnable launchTask = () -> {
+                                if (!updateCoordinator.finishBusyOnMain(task)) {
                                     return;
                                 }
-                                verifiedUpdateSha256 = finalTarget.sha256;
-                                verifiedUpdateSize = finalTarget.size;
-                                verifiedUpdateVersionCode = finalTarget.versionCode;
-                                updateBusy = false;
-                                activeUpdateCancelled = null;
-                                activeUpdateConn = null;
-                            }
-                            main.post(() -> {
-                                if (isFinishing() || isDestroyed()
-                                        || taskCancelled.get()
-                                        || generation != updateGeneration.get()
-                                        || !targetSiteUrl.equals(siteUrl)) {
+                                if (isFinishing() || isDestroyed() || !targetSiteUrl.equals(siteUrl)) {
                                     return;
                                 }
                                 requestInstallOrLaunch(finalTarget, targetSiteUrl);
-                            });
-                        } catch (AppUpdater.UpdateCancelledException e) {
-                            boolean current;
-                            synchronized (updateLock) {
-                                current = generation == updateGeneration.get();
-                                if (current) {
-                                    updateBusy = false;
-                                    activeUpdateCancelled = null;
-                                    activeUpdateConn = null;
-                                }
+                            };
+                            if (!main.post(launchTask)) {
+                                updateCoordinator.releaseBusyIfCurrent(task);
                             }
-                            if (current && !taskCancelled.get()) {
+                        } catch (AppUpdater.UpdateCancelledException e) {
+                            if (updateCoordinator.finishBusyOnCancelException(task)) {
                                 callUpdatePage(updatePayload("cancelled", target, -1, -1, -1, "", true));
                             }
                         } catch (Exception e) {
-                            boolean cancelledOrStale;
-                            synchronized (updateLock) {
-                                cancelledOrStale = taskCancelled.get() || generation != updateGeneration.get();
-                                if (!cancelledOrStale) {
-                                    updateBusy = false;
-                                    activeUpdateCancelled = null;
-                                    activeUpdateConn = null;
-                                }
-                            }
-                            if (cancelledOrStale) return;
+                            if (!updateCoordinator.finishBusyOnError(task)) return;
                             String msg = formatExceptionMessage(e);
                             callUpdatePage(updatePayload("error", target, -1, -1, -1, msg, true));
                             showToast("更新失败：" + msg);
                         }
                     });
                 } catch (RejectedExecutionException e) {
-                    synchronized (updateLock) {
-                        if (generation == updateGeneration.get()) {
-                            updateBusy = false;
-                            activeUpdateCancelled = null;
-                            activeUpdateConn = null;
-                        }
-                    }
+                    updateCoordinator.releaseBusyIfCurrent(task);
                 }
             });
         }
