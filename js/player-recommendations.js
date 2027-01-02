@@ -53,21 +53,28 @@
         if (signal?.aborted) return Promise.resolve('');
         const cached = readPosterCache()[id];
         if (cached) return Promise.resolve(cached);
-        if (!posterRequests.has(id)) {
+        let entry = posterRequests.get(id);
+        let isNew = false;
+        if (!entry) {
             if (posterRequests.size >= POSTER_CACHE_LIMIT) {
                 posterRequests.delete(posterRequests.keys().next().value);
             }
-            posterRequests.set(id, new Promise(resolve => {
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const sharedSignal = controller?.signal;
+            entry = { controller, callers: 0, promise: null, settled: false };
+            entry.promise = new Promise(resolve => {
                 posterQueue.push(async () => {
-                    if (signal?.aborted) {
-                        posterRequests.delete(id);
+                    if (sharedSignal?.aborted || entry.callers === 0) {
+                        entry.settled = true;
+                        if (posterRequests.get(id) === entry) posterRequests.delete(id);
                         resolve('');
                         return;
                     }
                     let url = '';
                     for (const type of kind === 'movie' ? ['movie', 'tv'] : ['tv', 'movie']) {
-                        if (signal?.aborted) break;
+                        if (sharedSignal?.aborted) break;
                         try {
+                            const signal = sharedSignal;
                             const data = await window.fetchVodApiJson(`https://m.douban.com/rexxar/api/v2/${type}/${id}`, API_CONFIG.search.headers, signal);
                             url = text(data?.pic?.large || data?.pic?.normal || data?.cover_url);
                             if (url) break;
@@ -75,13 +82,41 @@
                     }
                     if (url) writePosterCache(id, url);
                     // Remove settled entry so transient failures can retry and map stays bounded.
-                    posterRequests.delete(id);
+                    entry.settled = true;
+                    if (posterRequests.get(id) === entry) posterRequests.delete(id);
                     resolve(url);
                 });
-                runPosterQueue();
-            }));
+            });
+            posterRequests.set(id, entry);
+            isNew = true;
         }
-        return posterRequests.get(id);
+        entry.callers++;
+        if (isNew) runPosterQueue();
+        if (!signal) {
+            return entry.promise;
+        }
+        return new Promise(resolve => {
+            let done = false;
+            const release = () => {
+                if (done) return;
+                done = true;
+                signal.removeEventListener?.('abort', onAbort);
+                entry.callers = Math.max(0, entry.callers - 1);
+                if (!entry.settled && entry.callers === 0) {
+                    if (posterRequests.get(id) === entry) posterRequests.delete(id);
+                    entry.controller?.abort();
+                }
+            };
+            const onAbort = () => {
+                release();
+                resolve('');
+            };
+            signal.addEventListener?.('abort', onAbort, { once: true });
+            entry.promise.then(
+                value => { release(); resolve(value); },
+                () => { release(); resolve(''); }
+            );
+        });
     }
 
     // Poster chain: source covers → (optional) covers of the same title from other sources →

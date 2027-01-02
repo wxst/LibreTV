@@ -302,7 +302,8 @@ function initVersionCheck() {
     if (typeof window !== 'undefined' && typeof window.whenAuthReady === 'function') {
         window.whenAuthReady(state => {
             if (isStealthModeEnabled()) return;
-            if (!state?.waited) {
+            const authError = Boolean(window.getAuthState?.()?.error);
+            if (!state?.waited && !authError) {
                 if (!shouldSkipRemoteVersionCheck()) addVersionInfoToFooter();
                 return;
             }

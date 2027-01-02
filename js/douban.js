@@ -128,6 +128,7 @@ function refreshDoubanAdultTagState() {
     if (!shouldReload) return;
 
     if (doubanArea && doubanArea.classList.contains('hidden')) {
+        cancelDoubanRequests();
         clearDoubanAutoLoadTimer();
         doubanRenderSeq++;
         const resultsContainer = document.getElementById('douban-results');
@@ -333,7 +334,22 @@ function checkDoubanCardAvailability(card, item, container) {
         if (available && isDoubanDefaultPoster(item.cover)) {
             const cover = window.SourceAvailability.coverOf(request);
             const image = card.querySelector('img');
-            if (cover && image) { image.dataset.originalSrc = cover; image.src = cover; }
+            if (cover && image) {
+                if (image.dataset) {
+                    image.dataset.originalSrc = cover;
+                    delete image.dataset.proxyFallbackTried;
+                    delete image.dataset.isPlaceholder;
+                }
+                image.setAttribute?.('data-original-src', cover);
+                image.removeAttribute?.('data-proxy-fallback-tried');
+                image.removeAttribute?.('data-is-placeholder');
+                image.classList?.remove('object-contain');
+                image.classList?.add('object-cover');
+                image.onerror = function() {
+                    window.setImageProxyFallback?.(this, this.dataset?.originalSrc || cover, '暂无封面');
+                };
+                image.src = cover;
+            }
         }
         if (available !== false || !card.isConnected) return;
         card.classList.add('douban-unavailable');
@@ -346,8 +362,18 @@ function checkDoubanCardAvailability(card, item, container) {
 let doubanInitialized = false;
 // 最近一次推荐请求的序号：只有最新请求的结果会被渲染
 let doubanRenderSeq = 0;
+let adultRecommendController = null;
 // 进行中的豆瓣列表请求（按请求地址共享），重复调用不会再次请求
 const doubanInflightRequests = new Map();
+
+function cancelDoubanRequests() {
+    doubanRenderSeq++;
+    adultRecommendController?.abort?.();
+    adultRecommendController = null;
+    clearDoubanAutoLoadTimer();
+    window.SourceAvailability?.clearQueue?.();
+}
+window.cancelDoubanRequests = cancelDoubanRequests;
 
 function fetchDoubanDataShared(url) {
     if (!doubanInflightRequests.has(url)) {
@@ -589,6 +615,8 @@ function renderRecommend(tag, pageLimit, pageStart) {
     if (!container) return;
 
     clearDoubanAutoLoadTimer();
+    adultRecommendController?.abort?.();
+    adultRecommendController = null;
     window.SourceAvailability?.clearQueue?.();
 
     if (isDoubanFilterMode()) {
@@ -649,21 +677,35 @@ async function renderAdultRecommend(pageLimit, pageStart, isCurrentRequest = () 
         return;
     }
 
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    adultRecommendController?.abort?.();
+    adultRecommendController = controller;
     try {
         const page = getAdultRecommendPage(pageLimit, pageStart);
         const batches = await Promise.all(adultApiIds.map(async apiId => {
-            if (typeof fetchLatestByAPI !== 'function') return [];
-            return fetchLatestByAPI(apiId, page);
+            if (typeof fetchLatestByAPI !== 'function' || controller?.signal?.aborted) return [];
+            return fetchLatestByAPI(apiId, page, controller?.signal);
         }));
+        if (controller?.signal?.aborted || !isCurrentRequest()) return;
 
-        const adultResults = batches
-            .flat()
-            .filter(item => typeof matchesYellowContent !== 'function' || matchesYellowContent(item))
-            .slice(0, pageLimit);
+        const filteredBatches = batches.map(batch =>
+            (Array.isArray(batch) ? batch : []).filter(item =>
+                typeof matchesYellowContent !== 'function' || matchesYellowContent(item)
+            )
+        );
+        const adultResults = [];
+        const maxLen = filteredBatches.reduce((max, batch) => Math.max(max, batch.length), 0);
+        for (let i = 0; i < maxLen && adultResults.length < pageLimit; i++) {
+            for (const batch of filteredBatches) {
+                if (i < batch.length && adultResults.length < pageLimit) {
+                    adultResults.push(batch[i]);
+                }
+            }
+        }
 
         if (isCurrentRequest()) renderAdultCards(adultResults, container);
     } catch (error) {
-        if (!isCurrentRequest()) return;
+        if (controller?.signal?.aborted || !isCurrentRequest()) return;
         console.error("获取成人视频数据失败：", error);
         container.innerHTML = `
             <div class="col-span-full text-center py-8" data-douban-error="true">
@@ -674,6 +716,10 @@ async function renderAdultRecommend(pageLimit, pageStart, isCurrentRequest = () 
         container.querySelector?.('[data-douban-retry]')?.addEventListener?.('click', () => {
             renderRecommend(ADULT_RECOMMEND_TAG, pageLimit, pageStart);
         });
+    } finally {
+        if (adultRecommendController === controller) {
+            adultRecommendController = null;
+        }
     }
 }
 
@@ -899,7 +945,7 @@ function renderDoubanCards(data, container, options = {}) {
 // 重置到首页
 function resetToHome() {
     window.cancelActiveSearch?.();
-    clearDoubanAutoLoadTimer();
+    cancelDoubanRequests();
     resetSearchArea();
     window.renderHomeGuide?.();
     updateDoubanVisibility();
@@ -1198,7 +1244,8 @@ function resetTagsToDefault() {
     // 保存到本地存储
     saveUserTags();
     
-    // 重新渲染标签和内容
+    // 退出筛选模式并重新渲染标签和内容
+    setDoubanFilterOpen(false);
     renderDoubanTags();
     renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
     

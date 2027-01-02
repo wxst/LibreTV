@@ -222,6 +222,13 @@ NODE_EOF
 preserved_keys="$(cat "$tmp_keys")"
 rm -f "$tmp_keys"
 
+if [ -f "$ENV_FILE" ]; then
+  prev_host="$(sed -nE 's/^[[:space:]]*HOST[[:space:]]*=[[:space:]]*//p' "$ENV_FILE" | tail -n 1 | tr -d '\r' | sed -E "s/^[\"'](.*)[\"']$/\1/" || true)"
+  if [ -n "$prev_host" ] && [ "$prev_host" != "127.0.0.1" ]; then
+    echo "WARN: overriding previous HOST=$prev_host in $ENV_FILE with 127.0.0.1" >&2
+  fi
+fi
+
 chown root:root "$tmp_env"
 chmod 0600 "$tmp_env"
 mv "$tmp_env" "$ENV_FILE"
@@ -351,6 +358,9 @@ check_status "auth status" "/api/auth/status" "200"
 check_status "server source blocked" "/server.mjs" "404"
 check_status "proxy requires auth" "/proxy/https%3A%2F%2Fexample.com" "401"
 
+root_headers=""
+root_body=""
+trap 'rm -f "$root_headers" "$root_body"' EXIT
 root_headers="$(mktemp)"
 root_body="$(mktemp)"
 root_code="$(curl -sS -D "$root_headers" -o "$root_body" -w '%{http_code}' -m 5 "http://127.0.0.1:${PORT}/" || true)"
@@ -417,6 +427,7 @@ else
   echo "OK: GET / -> HTTP 200 (no X-Powered-By, no env/hash leak)"
 fi
 rm -f "$root_headers" "$root_body"
+trap - EXIT
 
 if [ "$failed" -ne 0 ]; then
   exit 1

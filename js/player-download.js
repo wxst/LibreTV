@@ -13,6 +13,39 @@
 
     const isM3u8 = url => window.PlayerUrlUtils.isM3u8Url(url);
 
+    const DIRECT_MEDIA_MIME = {
+        '.mp4': 'video/mp4',
+        '.m4v': 'video/mp4',
+        '.mkv': 'video/x-matroska',
+        '.webm': 'video/webm',
+        '.mov': 'video/quicktime',
+        '.avi': 'video/x-msvideo',
+        '.flv': 'video/x-flv',
+        '.ts': 'video/mp2t',
+        '.ogv': 'video/ogg',
+        '.wmv': 'video/x-ms-wmv',
+        '.mpg': 'video/mpeg',
+        '.mpeg': 'video/mpeg'
+    };
+
+    function detectDirectMediaType(rawUrl, fallbackFormat = 'mp4') {
+        const fallbackExt = fallbackFormat === 'ts' ? '.ts' : '.mp4';
+        const proxied = parseProxyUrl(rawUrl);
+        const candidate = proxied ? proxied.targetUrl : String(rawUrl || '').trim();
+        let pathname = candidate;
+        try {
+            pathname = new URL(candidate, getBaseOrigin() || 'http://libretv.local').pathname;
+        } catch {
+            pathname = candidate.split(/[?#]/)[0];
+        }
+        const match = pathname.match(/(\.[a-z0-9]{2,5})$/i);
+        const ext = match ? match[1].toLowerCase() : '';
+        if (ext && Object.prototype.hasOwnProperty.call(DIRECT_MEDIA_MIME, ext)) {
+            return { extension: ext, mime: DIRECT_MEDIA_MIME[ext] };
+        }
+        return { extension: fallbackExt, mime: DIRECT_MEDIA_MIME[fallbackExt] };
+    }
+
     function getBaseOrigin() {
         const raw = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
             ? window.location.origin
@@ -482,10 +515,13 @@
 
         async function run() {
             const isPlaylist = isM3u8(url);
-            const extension = format === 'ts' ? '.ts' : '.mp4';
+            const mediaType = isPlaylist
+                ? { extension: format === 'ts' ? '.ts' : '.mp4', mime: format === 'ts' ? 'video/mp2t' : 'video/mp4' }
+                : detectDirectMediaType(url, format);
+            const extension = mediaType.extension;
             let name = `${safeFileName(fileName)}${extension}`;
             if (!isPlaylist && typeof window.showSaveFilePicker !== 'function') {
-                // Direct anchor download avoids buffering a whole MP4 into RAM.
+                // Direct anchor download avoids buffering a whole video file into RAM.
                 let crossOrigin = false;
                 try {
                     const origin = getBaseOrigin();
@@ -504,7 +540,7 @@
                 return { name, bytes: 0, streamed: false, direct: true, crossOrigin };
             }
             // The save dialog must open while the click still counts as a user action.
-            writer = await openWriter(name, format === 'ts' ? 'video/mp2t' : 'video/mp4', extension);
+            writer = await openWriter(name, mediaType.mime, extension);
             const started = Date.now();
             let bytes = 0;
             const report = (done, total, fraction) => {

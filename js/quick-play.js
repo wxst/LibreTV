@@ -241,21 +241,32 @@
             list.replaceChildren();
             list.hidden = false;
             index = await new Promise(resolve => {
-                session.episodeResolve = resolve;
+                const finishEpisode = value => {
+                    if (session.episodeResolve === finishEpisode) {
+                        session.episodeResolve = null;
+                        session.choosingEpisode = false;
+                    }
+                    resolve(value);
+                };
+                session.episodeResolve = finishEpisode;
                 detail.episodes.forEach((url, episode) => {
                     if (!playable(url)) return;
                     const button = document.createElement('button');
                     button.textContent = detail.episodeNames?.[episode] || `第 ${episode + 1} 集`;
-                    button.onclick = () => resolve(episode);
+                    button.onclick = () => finishEpisode(episode);
                     list.appendChild(button);
                 });
             });
-            if (token !== requestToken) throw new Error('已改为手动选择');
             session.episodeResolve = null;
             session.choosingEpisode = false;
+            if (token !== requestToken) throw new Error('已改为手动选择');
             resume = null;
         }
-        if (index < 0 || !playable(detail.episodes[index])) throw new Error('无法确认对应集数，请手动选集');
+        if (index < 0 || !playable(detail.episodes[index])) {
+            const err = new Error('无法确认对应集数，请手动选集');
+            err.code = 'EPISODE_MISMATCH';
+            throw err;
+        }
         const url = new URL(location.href);
         const info = identity(item);
         url.searchParams.delete('quick');
@@ -418,7 +429,12 @@
     }
     function manual() {
         abortActiveSelection(false);
-        if (state?.episodeResolve) { state.episodeResolve(-1); state.choosingEpisode = false; }
+        if (state?.episodeResolve) {
+            const resolve = state.episodeResolve;
+            state.episodeResolve = null;
+            state.choosingEpisode = false;
+            resolve(-1);
+        }
         if (state?.preparing) { setStatus('请选择资源'); renderChoices(state); }
         else window.showSwitchResourceModal?.();
     }
@@ -441,6 +457,7 @@
             // A single movie needs no cross-source episode mapping.
             const saved = current.detail.episodes.length === 1 && state.request.kind === 'movie' ? { ...resume, singleMovie: true } : resume;
             let succeeded = false;
+            let authFailed = false;
             const version = item => Math.floor(window.LibreExperience?.versionRank(item) ?? 3);
             const options = [...state.items].sort((a,b) => version(b) - version(a) || (window.LibreExperience?.qualityScore(b.source_code) || 0) - (window.LibreExperience?.qualityScore(a.source_code) || 0));
             for (const item of options) {
@@ -448,14 +465,14 @@
                 if (state.tried.has(key) || state.retries >= 2) continue;
                 if (!matches(item, state.request)) continue;
                 const info = identity(item);
-                if (state.request.year && info.year !== state.request.year) continue;
+                if (state.request.year && info.year && info.year !== state.request.year) continue;
                 if (state.request.kind && info.kind && info.kind !== state.request.kind) continue;
                 state.tried.add(key);
-                state.retries++;
-                setStatus(`启动失败，正在尝试 ${name(item.source_code)}（${state.retries}/2）`);
+                setStatus(`启动失败，正在尝试 ${name(item.source_code)}（${Math.min(2, state.retries + 1)}/2）`);
                 try {
                     const selection = await select(item, state, saved);
                     if (token !== requestToken || state.manual) break;
+                    state.retries++;
                     state.retrying = false;
                     attachedCleanup?.();
                     attachedCleanup = null;
@@ -463,10 +480,24 @@
                     window.QuickPlay.useSelection(selection);
                     succeeded = true;
                     break;
-                } catch { /* Try the next identity-compatible candidate, within the limit. */ }
+                } catch (error) {
+                    if (error && error.status === 401) {
+                        authFailed = true;
+                        state.manual = true;
+                        state.stopped = true;
+                        state.discoverController?.abort();
+                        state.detailController?.abort();
+                        setStatus('登录已过期，请重新验证');
+                        break;
+                    }
+                    if (token !== requestToken || state.manual) break;
+                    if (error?.code !== 'EPISODE_MISMATCH') {
+                        state.retries++;
+                    }
+                }
             }
             state.retrying = false;
-            if (!succeeded && token === requestToken) { state.manual = true; setStatus('自动尝试已停止，请手动换源或选集'); window.showError?.('启动失败，请手动选择资源'); }
+            if (!succeeded && !authFailed && token === requestToken) { state.manual = true; setStatus('自动尝试已停止，请手动换源或选集'); window.showError?.('启动失败，请手动选择资源'); }
         })();
         return true;
     }
@@ -570,9 +601,9 @@
         const params = new URLSearchParams(location.search);
         const current = { sourceName: params.get('source'), vod_id: params.get('id'), episodeIndex: Number(params.get('index') || 0), episodeName: historyInfo().episodeName };
         const currentEpisodeCount = Number(options?.currentEpisodeCount || 0);
-        if ((params.get('kind') === 'movie' || currentEpisodeCount === 1) && detail.episodes.length === 1) return 0;
+        if ((params.get('kind') === 'movie' || currentEpisodeCount === 1) && detail.episodes.length === 1 && playable(detail.episodes[0])) return 0;
         const index = episodeIndex(detail, item, current);
-        if (index >= 0) return index;
+        if (index >= 0 && playable(detail.episodes[index])) return index;
         const modal = document.getElementById('modal');
         window.moveModalToFullscreenHost?.(modal);
         document.getElementById('modalTitle').textContent = '请确认要播放的集数';

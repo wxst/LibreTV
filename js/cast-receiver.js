@@ -185,7 +185,10 @@
 
         promise
             .then(() => {
-                if (isCurrent()) setCastStatus('正在投屏播放');
+                if (isCurrent()) {
+                    setCastStatus('正在投屏播放', { keepVisible: false });
+                    scheduleCastOverlayFade(video);
+                }
             })
             .catch(error => {
                 if (!isCurrent()) return;
@@ -198,7 +201,10 @@
                 video.muted = true;
                 video.play()
                     .then(() => {
-                        if (isCurrent()) setCastStatus('已静音投屏播放，可在电视端或浏览器恢复声音');
+                        if (isCurrent()) {
+                            setCastStatus('已静音投屏播放，可在电视端或浏览器恢复声音', { keepVisible: false });
+                            scheduleCastOverlayFade(video);
+                        }
                     })
                     .catch(() => {
                         if (isCurrent()) setCastStatus('投屏页面已打开，请在播放设备上点击播放');
@@ -315,6 +321,11 @@
                 if (statusCode === 401) {
                     const failedUrl = data?.context?.url || data?.networkDetails?.responseURL || data?.frag?.url || url;
                     if (isSameOriginAuthUrl(failedUrl)) {
+                        if (castRetryTimer !== null) {
+                            clearTimeout(castRetryTimer);
+                            castRetryTimer = null;
+                        }
+                        hls.stopLoad?.();
                         setCastStatus('投屏访问需要登录验证，请先在主页面重新登录后重试');
                         return;
                     }

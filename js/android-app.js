@@ -495,6 +495,7 @@
     }
 
     function triggerCheck(manual) {
+        if (manual) writeSession(AUTO_CHECK_KEY, '1');
         if (hasNativeUpdater()) {
             try {
                 app.checkAppUpdate(Boolean(manual));

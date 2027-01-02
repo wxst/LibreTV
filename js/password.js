@@ -595,9 +595,20 @@ function clearSensitiveViews(options) {
             panel.setAttribute?.('inert', '');
         };
     window.cancelActiveSearch?.();
+    if (typeof window.resetSearchState === 'function') {
+        window.resetSearchState();
+    } else {
+        const searchInput = document.getElementById('searchInput');
+        if (searchInput) searchInput.value = '';
+    }
     window.cancelPlayFromHistory?.();
     window.cancelMovieSourceSpeedChecks?.();
     window.cancelResourceSwitchSpeedChecks?.();
+    window.cancelDoubanRequests?.();
+    window.SourceHealth?.cancel?.();
+    window.SourceAutopilot?.cancel?.();
+    window.SourceBenchmark?.cancel?.();
+    window.SourceAvailability?.clearQueue?.();
     if (typeof window.closeSettingsPanel === 'function') {
         window.closeSettingsPanel();
     } else {
@@ -1055,6 +1066,7 @@ function initPasswordProtection() {
 
                 if (!status.configured) {
                     clearSessionVerified();
+                    clearSensitiveViews({ keepPasswordModal: true });
                     showPasswordModal();
                     return;
                 }
@@ -1067,6 +1079,7 @@ function initPasswordProtection() {
                     return;
                 }
                 clearSessionVerified();
+                clearSensitiveViews({ keepPasswordModal: true });
                 showPasswordModal();
                 return;
             }
@@ -1081,6 +1094,7 @@ function initPasswordProtection() {
         }
 
         if (isPasswordRequired() || !isPasswordVerified()) {
+            clearSensitiveViews({ keepPasswordModal: true });
             showPasswordModal();
         }
     })();

@@ -81,36 +81,6 @@
     animation: fadeOut 0.3s forwards;
 }
 
-/* 资源速率测试相关样式 */
-.speed-indicator {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    font-size: 10px;
-    font-weight: 500;
-    line-height: 1;
-}
-
-.speed-indicator.good {
-    color: #10b981;
-}
-
-.speed-indicator.medium {
-    color: #f59e0b;
-}
-
-.speed-indicator.poor {
-    color: #ef4444;
-}
-
-.speed-indicator.error {
-    color: #ef4444;
-}
-
-.speed-indicator.pending {
-    color: #fbbf24;
-}
-
 .source-probe-panel {
     margin-bottom: 1.25rem;
     padding: 1rem;

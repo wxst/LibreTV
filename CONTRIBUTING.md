@@ -53,7 +53,7 @@ Use patch versions for fixes, source refreshes, documentation maintenance, and d
 
 Good bug reports include:
 
-- Deployment platform and URL type, for example Cloudflare Pages, Vercel, Docker, or local Node.js.
+- Deployment platform and URL type, for example Cloudflare Pages, Docker, VPS (systemd), Standalone API, or local Node.js.
 - Browser and operating system.
 - Whether `PASSWORD` or `PASSWORD_HASH` is configured.
 - Steps to reproduce.

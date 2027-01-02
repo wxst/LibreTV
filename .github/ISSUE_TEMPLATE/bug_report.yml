@@ -25,9 +25,9 @@ body:
       description: Where does this happen?
       options:
         - Cloudflare Pages
-        - Vercel
-        - Netlify
         - Docker
+        - VPS (systemd)
+        - Standalone API
         - Local Node.js
         - Other
     validations:

@@ -604,7 +604,13 @@ document.addEventListener('DOMContentLoaded', renderHomeGuide);
 function renderWatchLater() {
     const section = document.getElementById('watchLater');
     const list = document.getElementById('watchLaterList');
-    if (!section || !list || !window.LibreExperience) return;
+    if (!section || !list) return;
+    if (isUiAuthBlocked()) {
+        section.classList.add('hidden');
+        list.replaceChildren();
+        return;
+    }
+    if (!window.LibreExperience) return;
     const entries = LibreExperience.watchLater();
     const searching = !document.getElementById('resultsArea')?.classList.contains('hidden');
     section.classList.toggle('hidden', !entries.length || searching);
@@ -633,7 +639,13 @@ window.addEventListener('storage', event => { if (event.key === null || event.ke
 function renderContinueWatching(records = getViewingHistory()) {
     const section = document.getElementById('continueWatching');
     const list = document.getElementById('continueWatchingList');
-    if (!section || !list || !window.LibreExperience) return;
+    if (!section || !list) return;
+    if (isUiAuthBlocked()) {
+        section.classList.add('hidden');
+        list.replaceChildren();
+        return;
+    }
+    if (!window.LibreExperience) return;
     const entries = LibreExperience.unfinishedHistory(records).slice(0, 5);
     const searching = !document.getElementById('resultsArea')?.classList.contains('hidden');
     section.classList.toggle('hidden', !entries.length || searching);
@@ -1012,14 +1024,25 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
             // console.log('检测到嵌套播放链接，解析真实URL');
             try {
                 const nestedParams = parsedHistoryUrl.searchParams;
-                const realVideoUrl = nestedParams.get('url') || safeHistoryUrl;
+                const rawNestedUrl = nestedParams.get('url');
+                if (normalizedHistoryPath === '/watch.html' && !rawNestedUrl) {
+                    const directWatchUrl = new URL(safeHistoryUrl, window.location.origin);
+                    directWatchUrl.searchParams.set('index', String(episodeIndex));
+                    directWatchUrl.searchParams.set('position', String(Math.floor(playbackPosition || 0)));
+                    directWatchUrl.searchParams.set('returnUrl', currentPath);
+                    if (title && !directWatchUrl.searchParams.get('title')) directWatchUrl.searchParams.set('title', title);
+                    if (sourceNameForUrl && !directWatchUrl.searchParams.get('source')) directWatchUrl.searchParams.set('source', sourceNameForUrl);
+                    if (sourceCodeForUrl && !directWatchUrl.searchParams.get('source_code')) directWatchUrl.searchParams.set('source_code', sourceCodeForUrl);
+                    if (idForUrl && !directWatchUrl.searchParams.get('id')) directWatchUrl.searchParams.set('id', idForUrl);
+                    playerUrl = `${directWatchUrl.pathname.replace(/^\//, '')}${directWatchUrl.search}${directWatchUrl.hash}`;
+                } else {
+                    const realVideoUrl = rawNestedUrl || safeHistoryUrl;
 
-                playerUrl = `player.html?url=${encodeURIComponent(realVideoUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
-                if (sourceNameForUrl) playerUrl += `&source=${encodeURIComponent(sourceNameForUrl)}`;
-                if (sourceCodeForUrl) playerUrl += `&source_code=${encodeURIComponent(sourceCodeForUrl)}`;
-                if (idForUrl) playerUrl += `&id=${encodeURIComponent(idForUrl)}`;
-
-
+                    playerUrl = `player.html?url=${encodeURIComponent(realVideoUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
+                    if (sourceNameForUrl) playerUrl += `&source=${encodeURIComponent(sourceNameForUrl)}`;
+                    if (sourceCodeForUrl) playerUrl += `&source_code=${encodeURIComponent(sourceCodeForUrl)}`;
+                    if (idForUrl) playerUrl += `&id=${encodeURIComponent(idForUrl)}`;
+                }
             } catch (e) {
                 // console.error('解析嵌套URL出错:', e);
                 playerUrl = `player.html?url=${encodeURIComponent(safeHistoryUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
@@ -1089,6 +1112,7 @@ function addToViewingHistory(videoInfo) {
         if (existingIndex !== -1) {
             // Exact match with showIdentifier: Update existing series entry
             const existingItem = history[existingIndex];
+            const episodeChanged = existingItem.episodeIndex !== videoInfo.episodeIndex;
             existingItem.episodeIndex = videoInfo.episodeIndex;
             existingItem.timestamp = Date.now();
             existingItem.sourceName = videoInfo.sourceName || existingItem.sourceName;
@@ -1096,7 +1120,10 @@ function addToViewingHistory(videoInfo) {
             existingItem.vod_id = videoInfo.vod_id || existingItem.vod_id;
             existingItem.directVideoUrl = videoInfo.directVideoUrl || existingItem.directVideoUrl;
             existingItem.url = videoInfo.url || existingItem.url;
-            existingItem.playbackPosition = videoInfo.playbackPosition > 10 ? videoInfo.playbackPosition : (existingItem.playbackPosition || 0);
+            const incomingPosition = Math.max(0, Number(videoInfo.playbackPosition) || 0);
+            existingItem.playbackPosition = episodeChanged
+                ? incomingPosition
+                : (incomingPosition > 10 ? incomingPosition : (existingItem.playbackPosition || 0));
             existingItem.duration = videoInfo.duration || existingItem.duration;
 
             if (videoInfo.episodes && Array.isArray(videoInfo.episodes) && videoInfo.episodes.length > 0) {
@@ -1179,7 +1206,7 @@ function clearLocalStorage() {
         document.body.removeChild(modal);
     }
 
-    // 创建模态框元素（clearLocalStorage 以 showModal: false 触发，z-[70] 低于 z-[80] 密码弹窗）
+    // 创建模态框元素（clearLocalStorage 以 showModal: false 触发，z-[70] 低于 z-[10010] 密码弹窗）
     modal = document.createElement('div');
     modal.id = 'messageBoxModal';
     modal.className = 'fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-[70]';

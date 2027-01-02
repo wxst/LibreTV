@@ -24,9 +24,9 @@ body:
       label: Deployment platform
       options:
         - Cloudflare Pages
-        - Vercel
-        - Netlify
         - Docker
+        - VPS (systemd)
+        - Standalone API
         - Local Node.js
         - Other
     validations:
