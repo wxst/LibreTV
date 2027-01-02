@@ -80,11 +80,10 @@ public final class DlnaClient {
         return thread;
     });
     private final Object seekLock = new Object();
-    private ScheduledFuture<?> pendingSeek;
-    private String pendingSeekDeviceId;
-    private int seekGeneration = 0;
+    private final Map<String, ScheduledFuture<?>> pendingSeeks = new HashMap<>();
+    private volatile boolean closed;
     private final Object transportLock = new Object();
-    private final Map<String, Integer> deviceGenerations = new HashMap<>();
+    private final Map<String, Long> deviceGenerations = new HashMap<>();
     private final ConcurrentHashMap<String, Object> deviceLocks = new ConcurrentHashMap<>();
     private final SoapSender soapSender;
     private final long initialSeekDelayMs;
@@ -99,8 +98,12 @@ public final class DlnaClient {
         this.initialSeekDelayMs = Math.max(1L, initialSeekDelayMs);
     }
 
+    private static String deviceKey(String deviceId) {
+        return deviceId == null ? "" : deviceId;
+    }
+
     private Object lockFor(String deviceId) {
-        return deviceLocks.computeIfAbsent(deviceId == null ? "" : deviceId, k -> new Object());
+        return deviceLocks.computeIfAbsent(deviceKey(deviceId), k -> new Object());
     }
 
     public synchronized Device find(String id) {
@@ -109,86 +112,95 @@ public final class DlnaClient {
 
     /** 取消挂起的初始跳转重试并关闭定时器。 */
     public void close() {
-        cancelPendingSeek();
+        synchronized (seekLock) {
+            closed = true;
+            for (ScheduledFuture<?> future : pendingSeeks.values()) {
+                if (future != null) future.cancel(false);
+            }
+            pendingSeeks.clear();
+        }
         seekScheduler.shutdownNow();
     }
 
-    private int nextDeviceGeneration(String deviceId) {
+    private long nextDeviceGeneration(String deviceId) {
+        String key = deviceKey(deviceId);
         synchronized (transportLock) {
-            int next = deviceGenerations.getOrDefault(deviceId, 0) + 1;
-            deviceGenerations.put(deviceId, next);
+            long next = deviceGenerations.getOrDefault(key, 0L) + 1L;
+            deviceGenerations.put(key, next);
             return next;
         }
     }
 
-    private int currentDeviceGeneration(String deviceId) {
+    private long currentDeviceGeneration(String deviceId) {
+        String key = deviceKey(deviceId);
         synchronized (transportLock) {
-            return deviceGenerations.getOrDefault(deviceId, 0);
+            return deviceGenerations.getOrDefault(key, 0L);
         }
     }
 
-    private int cancelPendingSeek() {
-        return cancelPendingSeek(null);
+    /**
+     * 在派发遥控指令前同步递增单设备代次并取消该设备挂起的初始跳转，
+     * 确保并发 stop 能立刻中止在途 play 的 Play 阶段且不影响其他设备的待执行跳转。
+     */
+    long beginControl(String deviceId) {
+        String key = deviceKey(deviceId);
+        long next = nextDeviceGeneration(key);
+        cancelPendingSeek(key);
+        return next;
     }
 
-    private int cancelPendingSeek(String deviceId) {
+    private void cancelPendingSeek(String deviceId) {
+        String key = deviceKey(deviceId);
         synchronized (seekLock) {
-            if (deviceId != null && pendingSeekDeviceId != null && !deviceId.equals(pendingSeekDeviceId)) {
-                return seekGeneration;
+            ScheduledFuture<?> future = pendingSeeks.remove(key);
+            if (future != null) {
+                future.cancel(false);
             }
-            seekGeneration++;
-            pendingSeekDeviceId = null;
-            if (pendingSeek != null) {
-                pendingSeek.cancel(false);
-                pendingSeek = null;
-            }
-            return seekGeneration;
         }
     }
 
-    private void scheduleInitialSeek(Device device, double startSeconds, int generation, int deviceGeneration, int attempt) {
+    private void scheduleInitialSeek(Device device, double startSeconds, long deviceGeneration, int attempt) {
+        String deviceId = deviceKey(device.id);
         synchronized (seekLock) {
-            if (generation != seekGeneration
-                    || deviceGeneration != currentDeviceGeneration(device.id)
+            if (closed
+                    || deviceGeneration != currentDeviceGeneration(deviceId)
                     || seekScheduler.isShutdown()) {
                 return;
             }
             if (attempt >= INITIAL_SEEK_MAX_ATTEMPTS) {
-                pendingSeekDeviceId = null;
-                pendingSeek = null;
+                pendingSeeks.remove(deviceId);
                 return;
             }
-            pendingSeekDeviceId = device.id;
+            ScheduledFuture<?> previous = pendingSeeks.remove(deviceId);
+            if (previous != null) {
+                previous.cancel(false);
+            }
+            final ScheduledFuture<?>[] scheduledRef = new ScheduledFuture<?>[1];
             try {
-                pendingSeek = seekScheduler.schedule(() -> {
+                ScheduledFuture<?> future = seekScheduler.schedule(() -> {
                     synchronized (seekLock) {
-                        if (generation != seekGeneration
-                                || deviceGeneration != currentDeviceGeneration(device.id)) {
+                        if (pendingSeeks.get(deviceId) == scheduledRef[0]) {
+                            pendingSeeks.remove(deviceId);
+                        }
+                        if (closed || deviceGeneration != currentDeviceGeneration(deviceId)) {
                             return;
                         }
-                        pendingSeek = null;
                     }
                     try {
-                        synchronized (lockFor(device.id)) {
-                            synchronized (seekLock) {
-                                if (generation != seekGeneration
-                                        || deviceGeneration != currentDeviceGeneration(device.id)) {
-                                    return;
-                                }
+                        synchronized (lockFor(deviceId)) {
+                            if (closed || deviceGeneration != currentDeviceGeneration(deviceId)) {
+                                return;
                             }
                             sendSeek(device, startSeconds);
                         }
-                        synchronized (seekLock) {
-                            if (generation == seekGeneration) {
-                                pendingSeekDeviceId = null;
-                            }
-                        }
                     } catch (IOException ignored) {
-                        scheduleInitialSeek(device, startSeconds, generation, deviceGeneration, attempt + 1);
+                        scheduleInitialSeek(device, startSeconds, deviceGeneration, attempt + 1);
                     }
                 }, initialSeekDelayMs, TimeUnit.MILLISECONDS);
+                scheduledRef[0] = future;
+                pendingSeeks.put(deviceId, future);
             } catch (RejectedExecutionException ignored) {
-                pendingSeekDeviceId = null;
+                pendingSeeks.remove(deviceId);
             }
         }
     }
@@ -440,49 +452,80 @@ public final class DlnaClient {
 
     /** 让电视播放 url；startSeconds 大于 0 时在开始播放后异步重试跳转，避免阻塞控制线程。 */
     public void play(Device device, String url, String title, double startSeconds) throws IOException {
-        int seekGen = cancelPendingSeek();
-        int generation = nextDeviceGeneration(device.id);
+        play(device, url, title, startSeconds, beginControl(device.id));
+    }
+
+    boolean play(Device device, String url, String title, double startSeconds, long generation) throws IOException {
+        String deviceId = deviceKey(device.id);
         String metadata = didl(url, title);
-        synchronized (lockFor(device.id)) {
-            if (generation != currentDeviceGeneration(device.id)) return;
+        synchronized (lockFor(deviceId)) {
+            if (generation != currentDeviceGeneration(deviceId)) return false;
             soap(device, "SetAVTransportURI",
                     "<InstanceID>0</InstanceID><CurrentURI>" + escape(url) + "</CurrentURI>"
                             + "<CurrentURIMetaData>" + escape(metadata) + "</CurrentURIMetaData>");
-            if (generation != currentDeviceGeneration(device.id)) return;
+            if (generation != currentDeviceGeneration(deviceId)) return false;
             soap(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
-            if (Double.isFinite(startSeconds) && startSeconds > 5 && generation == currentDeviceGeneration(device.id)) {
+            if (generation != currentDeviceGeneration(deviceId)) return false;
+            if (Double.isFinite(startSeconds) && startSeconds > 5) {
                 // 电视开始缓冲后才接受跳转，后台异步重试，不阻塞 pause/stop/discover
-                scheduleInitialSeek(device, startSeconds, seekGen, generation, 0);
+                scheduleInitialSeek(device, startSeconds, generation, 0);
             }
+            return true;
         }
     }
 
     public void pause(Device device) throws IOException {
-        cancelPendingSeek(device.id);
-        synchronized (lockFor(device.id)) {
+        pause(device, beginControl(device.id));
+    }
+
+    boolean pause(Device device, long generation) throws IOException {
+        String deviceId = deviceKey(device.id);
+        synchronized (lockFor(deviceId)) {
+            if (generation != currentDeviceGeneration(deviceId)) return false;
+            cancelPendingSeek(deviceId);
             soap(device, "Pause", "<InstanceID>0</InstanceID>");
+            return true;
         }
     }
 
     public void resume(Device device) throws IOException {
-        synchronized (lockFor(device.id)) {
+        resume(device, beginControl(device.id));
+    }
+
+    boolean resume(Device device, long generation) throws IOException {
+        String deviceId = deviceKey(device.id);
+        synchronized (lockFor(deviceId)) {
+            if (generation != currentDeviceGeneration(deviceId)) return false;
             soap(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
+            return true;
         }
     }
 
     public void stop(Device device) throws IOException {
-        int generation = nextDeviceGeneration(device.id);
-        cancelPendingSeek(device.id);
-        synchronized (lockFor(device.id)) {
-            if (generation != currentDeviceGeneration(device.id)) return;
+        stop(device, beginControl(device.id));
+    }
+
+    boolean stop(Device device, long generation) throws IOException {
+        String deviceId = deviceKey(device.id);
+        synchronized (lockFor(deviceId)) {
+            if (generation != currentDeviceGeneration(deviceId)) return false;
+            cancelPendingSeek(deviceId);
             soap(device, "Stop", "<InstanceID>0</InstanceID>", STOP_HTTP_TIMEOUT_MS);
+            return true;
         }
     }
 
     public void seek(Device device, double seconds) throws IOException {
-        cancelPendingSeek(device.id);
-        synchronized (lockFor(device.id)) {
+        seek(device, seconds, beginControl(device.id));
+    }
+
+    boolean seek(Device device, double seconds, long generation) throws IOException {
+        String deviceId = deviceKey(device.id);
+        synchronized (lockFor(deviceId)) {
+            if (generation != currentDeviceGeneration(deviceId)) return false;
+            cancelPendingSeek(deviceId);
             sendSeek(device, seconds);
+            return true;
         }
     }
 

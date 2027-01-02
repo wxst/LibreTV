@@ -1,6 +1,8 @@
 package io.github.wxst.libretv;
 
+import android.net.http.SslError;
 import android.view.KeyEvent;
+import android.view.ViewGroup;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -270,7 +272,8 @@ public class MainActivityBridgeTest {
         assertTrue(coord.isBusy());
 
         // 交接窗口内 WebView scheduleAutoCheck() 触发 checkAppUpdate(false)：必须被 busy 拦下，不递增代次
-        assertNull(coord.tryBeginCheck());
+        assertNull(coord.tryBeginCheck(false));
+        assertNull(coord.tryBeginCheck(true));
         assertNull(coord.tryBeginBusy(null, "https://tv.example.com/"));
         assertEquals(gen, coord.currentGeneration());
 
@@ -279,9 +282,75 @@ public class MainActivityBridgeTest {
         assertFalse(coord.isBusy());
 
         // 释放后新的检查任务可正常启动
-        MainActivity.UpdateTask nextCheck = coord.tryBeginCheck();
+        MainActivity.UpdateTask nextCheck = coord.tryBeginCheck(false);
         assertNotNull(nextCheck);
         assertEquals(gen + 1, nextCheck.generation);
+    }
+
+    @Test
+    public void updateTaskCoordinator_silentCheckDoesNotPreemptActiveManualOrSilentCheck() {
+        String validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        AppUpdater.UpdateInfo info = new AppUpdater.UpdateInfo(
+                "phone", "io.github.wxst.libretv", 13L, "1.2.8",
+                "/download/LibreTV.apk", "https://tv.example.com/download/LibreTV.apk",
+                120_000L, validSha, "notes", "2027-01-02"
+        );
+        MainActivity.UpdateTaskCoordinator coord = new MainActivity.UpdateTaskCoordinator();
+
+        // 1. 手动检查进行中，后台静默检查（manual=false）必须被拒绝，不得取消或递增值
+        MainActivity.UpdateTask manualTask = coord.tryBeginCheck(true);
+        assertNotNull(manualTask);
+        assertTrue(coord.isCheckActive());
+        assertTrue(coord.isActiveCheckManual());
+        int manualGen = manualTask.generation;
+
+        assertNull(coord.tryBeginCheck(false));
+        assertFalse("silent check must not cancel active manual check", manualTask.cancelled.get());
+        assertEquals(manualGen, coord.currentGeneration());
+        assertTrue(coord.isCheckActive());
+        assertTrue(coord.isActiveCheckManual());
+
+        // 手动检查正常结束后，静默检查可重新启动
+        assertTrue(coord.finishCheck(manualTask, info, false, true));
+        assertFalse(coord.isCheckActive());
+        assertFalse(coord.isActiveCheckManual());
+
+        // 2. 静默检查进行中：另一静默检查被拒绝，但用户手动检查可抢占静默检查
+        MainActivity.UpdateTask silentTask = coord.tryBeginCheck(false);
+        assertNotNull(silentTask);
+        assertTrue(coord.isCheckActive());
+        assertFalse(coord.isActiveCheckManual());
+        int silentGen = silentTask.generation;
+
+        assertNull(coord.tryBeginCheck(false));
+        assertEquals(silentGen, coord.currentGeneration());
+
+        MainActivity.UpdateTask preemptManual = coord.tryBeginCheck(true);
+        assertNotNull(preemptManual);
+        assertSame(silentTask.cancelled, preemptManual.prevCancelled);
+        preemptManual.prevCancelled.set(true);
+        assertEquals(silentGen + 1, preemptManual.generation);
+        assertTrue(coord.isCheckActive());
+        assertTrue(coord.isActiveCheckManual());
+        assertFalse(coord.finishCheck(silentTask, info, true, true));
+
+        // 错误结束同样释放 activeCheck
+        assertTrue(coord.finishCheckOnError(preemptManual));
+        assertFalse(coord.isCheckActive());
+
+        // 取消或升级为 busy 同样清除 activeCheck
+        MainActivity.UpdateTask checkToCancel = coord.tryBeginCheck(true);
+        assertNotNull(checkToCancel);
+        coord.finishCheckOnCancel(checkToCancel);
+        assertFalse(coord.isCheckActive());
+
+        MainActivity.UpdateTask checkBeforeBusy = coord.tryBeginCheck(true);
+        assertNotNull(checkBeforeBusy);
+        MainActivity.UpdateTask busyTask = coord.tryBeginBusy(info, null);
+        assertNotNull(busyTask);
+        assertFalse(coord.isCheckActive());
+        assertTrue(coord.isBusy());
+        assertTrue(coord.releaseBusyIfCurrent(busyTask));
     }
 
     @Test
@@ -330,7 +399,7 @@ public class MainActivityBridgeTest {
         assertFalse(coord.isBusy());
 
         // 4. 进行中的 checkAppUpdate 被 startAppUpdate 抢占后，旧 check 完成不覆写 latestAvailableUpdate
-        MainActivity.UpdateTask checkTask = coord.tryBeginCheck();
+        MainActivity.UpdateTask checkTask = coord.tryBeginCheck(false);
         assertNotNull(checkTask);
         MainActivity.UpdateTask busyTask = coord.tryBeginBusy(infoB, null);
         assertNotNull(busyTask);
@@ -351,7 +420,7 @@ public class MainActivityBridgeTest {
         MainActivity.UpdateTaskCoordinator coord = new MainActivity.UpdateTaskCoordinator();
 
         // 正常检查缓存可用更新
-        MainActivity.UpdateTask check = coord.tryBeginCheck();
+        MainActivity.UpdateTask check = coord.tryBeginCheck(false);
         assertNotNull(check);
         assertTrue(coord.finishCheck(check, info, true, true));
         assertSame(info, coord.latestAvailableUpdate());
@@ -466,6 +535,13 @@ public class MainActivityBridgeTest {
         assertTrue(MainActivity.isBackKeyCode(KeyEvent.KEYCODE_ESCAPE));
         assertFalse(MainActivity.isBackKeyCode(KeyEvent.KEYCODE_ENTER));
 
+        assertTrue(MainActivity.shouldHandleBackKeyUp(KeyEvent.KEYCODE_BACK, true, true, false));
+        assertFalse(MainActivity.shouldHandleBackKeyUp(KeyEvent.KEYCODE_BACK, true, true, true));
+        assertFalse(MainActivity.shouldHandleBackKeyUp(KeyEvent.KEYCODE_BACK, true, false, false));
+        assertFalse(MainActivity.shouldHandleBackKeyUp(KeyEvent.KEYCODE_BACK, false, true, false));
+        assertFalse(MainActivity.shouldHandleBackKeyUp(KeyEvent.KEYCODE_ESCAPE, true, true, false));
+        assertFalse(MainActivity.shouldHandleBackKeyUp(KeyEvent.KEYCODE_ENTER, true, true, false));
+
         assertTrue(MainActivity.shouldAutoRecoverRenderProcess(0L, 1_000L));
         assertFalse(MainActivity.shouldAutoRecoverRenderProcess(10_000L, 15_000L));
         assertTrue(MainActivity.shouldAutoRecoverRenderProcess(10_000L, 10_000L + MainActivity.RENDER_CRASH_LOOP_WINDOW_MS));
@@ -481,5 +557,74 @@ public class MainActivityBridgeTest {
                 new AppUpdater.HttpStatusException(401, "HTTP 401"), true);
         assertTrue(auth401.contains("401") && auth401.contains("重新登录"));
         assertEquals("disk full", MainActivity.formatUpdateErrorMessage(new IOException("disk full"), true));
+    }
+
+    @Test
+    public void hasControlChars_rejectsControlAndNullStrings() {
+        assertTrue(MainActivity.hasControlChars(null));
+        assertTrue(MainActivity.hasControlChars("https://tv.example.com/\r\nX: 1"));
+        assertTrue(MainActivity.hasControlChars("1.2.8\n"));
+        assertTrue(MainActivity.hasControlChars("bad\tvalue"));
+        assertTrue(MainActivity.hasControlChars("nul\u0000byte"));
+        assertTrue(MainActivity.hasControlChars("del\u007fchar"));
+        assertTrue(MainActivity.hasControlChars("c1\u0085ctrl"));
+
+        assertFalse(MainActivity.hasControlChars(""));
+        assertFalse(MainActivity.hasControlChars("https://tv.example.com/download/LibreTV.apk"));
+        assertFalse(MainActivity.hasControlChars("1.2.8-tv 中文"));
+    }
+
+    @Test
+    public void keepScreenOnReset_tvDirectDownloads_andTvSetupWidthHelpers() {
+        // 手机在导航/重置时应清理 FLAG_KEEP_SCREEN_ON；电视版始终保持常亮
+        assertTrue(!MainActivity.shouldKeepScreenOn(false, false));
+        assertFalse(!MainActivity.shouldKeepScreenOn(true, false));
+
+        // 电视版绕过 DocumentsUI stub 直写 Downloads；手机版保留 SAF 文档选择器
+        assertTrue(MainActivity.shouldUseDirectDownloadsSave(true));
+        assertFalse(MainActivity.shouldUseDirectDownloadsSave(false));
+
+        // 电视设置页表单宽度封顶并兼容窄屏
+        assertEquals(520, MainActivity.computeTvSetupWidthPx(1920, 520));
+        assertEquals(400, MainActivity.computeTvSetupWidthPx(400, 520));
+        assertEquals(520, MainActivity.computeTvSetupWidthPx(0, 520));
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, MainActivity.computeTvSetupWidthPx(1920, 0));
+    }
+
+    @Test
+    public void sslErrorHelpers_scopeDialogsToCurrentSiteAndFormatMessages() {
+        // 主站点自签名证书首次打开失败 -> 弹窗提示
+        assertTrue(MainActivity.shouldShowSslErrorDialog(
+                "https://nas:8443/", "https://nas:8443/", "https://nas:8443/", false));
+        // 同站点页面导航证书失败（含默认端口等价） -> 弹窗提示
+        assertTrue(MainActivity.shouldShowSslErrorDialog(
+                "https://tv.example.com/", "https://tv.example.com/", "https://tv.example.com:443/player.html", true));
+        // 已加载页面上的第三方图片/视频 CDN 证书失败 -> 静默取消，不弹窗打断观看
+        assertFalse(MainActivity.shouldShowSslErrorDialog(
+                "https://tv.example.com/", "https://tv.example.com/", "https://bad-cdn.example.net/poster.jpg", true));
+        // 首屏加载期间的第三方子资源证书失败 -> 不弹窗
+        assertFalse(MainActivity.shouldShowSslErrorDialog(
+                "https://tv.example.com/", "https://tv.example.com/", "https://bad-cdn.example.net/poster.jpg", false));
+        // errorUrl 为空时仅在首屏未完成加载且站点非空时提示
+        assertTrue(MainActivity.shouldShowSslErrorDialog("https://nas:8443/", "https://nas:8443/", null, false));
+        assertFalse(MainActivity.shouldShowSslErrorDialog("https://nas:8443/", "https://nas:8443/", null, true));
+        assertFalse(MainActivity.shouldShowSslErrorDialog("", "", null, false));
+
+        int[] codes = new int[]{
+                SslError.SSL_UNTRUSTED,
+                SslError.SSL_EXPIRED,
+                SslError.SSL_IDMISMATCH,
+                SslError.SSL_NOTYETVALID,
+                SslError.SSL_DATE_INVALID,
+                SslError.SSL_INVALID
+        };
+        for (int code : codes) {
+            String desc = MainActivity.formatSslErrorDescription(code);
+            assertTrue("expected non-bypass guidance for code " + code + ": " + desc,
+                    desc.contains("不会跳过证书校验") && desc.contains("HTTPS"));
+        }
+        assertTrue(MainActivity.formatSslErrorDescription(SslError.SSL_UNTRUSTED).contains("自签名"));
+        assertTrue(MainActivity.formatSslErrorDescription(SslError.SSL_EXPIRED).contains("已过期"));
+        assertTrue(MainActivity.formatSslErrorDescription(SslError.SSL_IDMISMATCH).contains("不匹配"));
     }
 }

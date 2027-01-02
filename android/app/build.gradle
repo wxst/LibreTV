@@ -1,5 +1,25 @@
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+
 plugins {
     id 'com.android.application'
+}
+
+abstract class TempKeystoreCleanupService implements BuildService<TempKeystoreCleanupService.Params>, AutoCloseable {
+    interface Params extends BuildServiceParameters {
+        RegularFileProperty getKeystoreFile()
+    }
+
+    @Override
+    void close() {
+        def file = parameters.keystoreFile.asFile.orNull
+        if (file != null && file.exists()) {
+            file.delete()
+        }
+    }
 }
 
 // 签名：从 keystore.properties（不进仓库）或环境变量读取；都没有时只能打调试包
@@ -12,13 +32,27 @@ def signingValue = { String key, String env -> signingProps.getProperty(key) ?: 
 def keystoreBase64 = System.getenv('LIBRETV_KEYSTORE_BASE64')
 def decodedKeystore = null
 if (!signingValue('storeFile', 'LIBRETV_KEYSTORE') && keystoreBase64) {
-    decodedKeystore = new File(rootProject.buildDir, 'signing/libretv-release.jks')
+    def tempKeystoreRegularFile = rootProject.layout.buildDirectory.file('signing/libretv-release.jks').get()
+    decodedKeystore = tempKeystoreRegularFile.asFile
     decodedKeystore.parentFile.mkdirs()
-    decodedKeystore.bytes = keystoreBase64.replaceAll('\\s', '').decodeBase64()
-    def tempKeystoreFile = decodedKeystore
-    gradle.buildFinished {
-        if (tempKeystoreFile.exists()) tempKeystoreFile.delete()
+    def keystorePath = decodedKeystore.toPath()
+    def ownerOnly = PosixFilePermissions.fromString('rw-------')
+    Files.deleteIfExists(keystorePath)
+    try {
+        Files.createFile(keystorePath, PosixFilePermissions.asFileAttribute(ownerOnly))
+    } catch (UnsupportedOperationException ignored) {
+        Files.createFile(keystorePath)
     }
+    Files.write(keystorePath, keystoreBase64.replaceAll('\\s', '').decodeBase64())
+    try {
+        Files.setPosixFilePermissions(keystorePath, ownerOnly)
+    } catch (UnsupportedOperationException ignored) {
+    }
+    decodedKeystore.deleteOnExit()
+    def cleanupService = gradle.sharedServices.registerIfAbsent('libretvTempKeystoreCleanup', TempKeystoreCleanupService) {
+        parameters.keystoreFile.set(tempKeystoreRegularFile)
+    }
+    cleanupService.get()
 }
 
 android {
@@ -29,8 +63,8 @@ android {
         applicationId 'io.github.wxst.libretv'
         minSdk 24
         targetSdk 35
-        versionCode 12
-        versionName '1.2.7'
+        versionCode 13
+        versionName '1.2.8'
         buildConfigField 'boolean', 'IS_TV', 'false'
     }
 
@@ -56,7 +90,7 @@ android {
         release {
             def store = signingValue('storeFile', 'LIBRETV_KEYSTORE')
             if (store || decodedKeystore) {
-                storeFile store ? file(store) : decodedKeystore
+                storeFile store ? rootProject.file(store) : decodedKeystore
                 def password = signingValue('storePassword', 'LIBRETV_KEYSTORE_PASSWORD')
                 storePassword password
                 keyAlias signingValue('keyAlias', 'LIBRETV_KEY_ALIAS') ?: 'libretv'

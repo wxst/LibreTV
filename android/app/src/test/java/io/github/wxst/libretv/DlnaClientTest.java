@@ -400,6 +400,178 @@ public class DlnaClientTest {
         }
     }
 
+    @Test
+    public void stopDispatchedDuringSetAvTransportUri_abortsPlayStepAndInitialSeek() throws Exception {
+        DlnaClient.Device tv = new DlnaClient.Device("uuid:tv-slow", "Slow TV", "", "http://192.168.1.20/ctl");
+        CountDownLatch setUriStarted = new CountDownLatch(1);
+        CountDownLatch releaseSetUri = new CountDownLatch(1);
+        List<String> actions = new CopyOnWriteArrayList<>();
+
+        DlnaClient client = new DlnaClient((dev, action, args, timeout) -> {
+            actions.add(action);
+            if ("SetAVTransportURI".equals(action)) {
+                setUriStarted.countDown();
+                try {
+                    releaseSetUri.await(3, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }, 30L);
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            long playGen = client.beginControl(tv.id);
+            Future<Boolean> playFuture = pool.submit(() -> client.play(tv, "http://192.168.1.2/v.m3u8", "Ep1", 90.0, playGen));
+            assertTrue(setUriStarted.await(2, TimeUnit.SECONDS));
+
+            // 模拟 MainActivity.dispatchControl 在派发 stopExecutor 前同步递增代次
+            long stopGen = client.beginControl(tv.id);
+            Future<Boolean> stopFuture = pool.submit(() -> client.stop(tv, stopGen));
+
+            releaseSetUri.countDown();
+            assertFalse("superseded play should return false", playFuture.get(2, TimeUnit.SECONDS));
+            assertTrue("latest stop should complete", stopFuture.get(2, TimeUnit.SECONDS));
+
+            Thread.sleep(120L);
+            assertEquals(Arrays.asList("SetAVTransportURI", "Stop"), actions);
+        } finally {
+            releaseSetUri.countDown();
+            pool.shutdownNow();
+            client.close();
+        }
+    }
+
+    @Test
+    public void staleQueuedControl_skippedWhenSupersededAtDispatchTime() throws Exception {
+        DlnaClient.Device tv = new DlnaClient.Device("uuid:tv-order", "TV", "", "http://192.168.1.20/ctl");
+        List<String> actions = new CopyOnWriteArrayList<>();
+        DlnaClient client = new DlnaClient((dev, action, args, timeout) -> actions.add(action), 30L);
+        try {
+            long staleStopGen = client.beginControl(tv.id);
+            long latestPlayGen = client.beginControl(tv.id);
+
+            // 旧 stop 晚于新 play 调度，必须直接跳过
+            assertFalse(client.stop(tv, staleStopGen));
+            assertTrue(client.play(tv, "http://192.168.1.2/v.m3u8", "Ep1", 0.0, latestPlayGen));
+            assertEquals(Arrays.asList("SetAVTransportURI", "Play"), actions);
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void crossDeviceStopTvA_doesNotDropTvBInitialSeek() throws Exception {
+        DlnaClient.Device tvA = new DlnaClient.Device("uuid:tv-a", "TV A", "", "http://192.168.1.20/ctl");
+        DlnaClient.Device tvB = new DlnaClient.Device("uuid:tv-b", "TV B", "", "http://192.168.1.21/ctl");
+
+        // 窗口 1：play(tvB, 90s) 正在执行 SetAVTransportURI I/O 时并发 stop(tvA)
+        CountDownLatch tvBSetUriStarted = new CountDownLatch(1);
+        CountDownLatch releaseTvBSetUri = new CountDownLatch(1);
+        CountDownLatch tvBSeekSent = new CountDownLatch(1);
+        List<String> events = new CopyOnWriteArrayList<>();
+
+        DlnaClient client = new DlnaClient((dev, action, args, timeout) -> {
+            events.add(dev.id + ":" + action + ":" + args);
+            if (dev.id.equals(tvB.id) && "SetAVTransportURI".equals(action)) {
+                tvBSetUriStarted.countDown();
+                try {
+                    releaseTvBSetUri.await(3, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (dev.id.equals(tvB.id) && "Seek".equals(action)) {
+                tvBSeekSent.countDown();
+            }
+        }, 40L);
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> playB = pool.submit(() -> {
+                try {
+                    client.play(tvB, "http://192.168.1.2/v.m3u8", "Ep1", 90.0);
+                } catch (IOException ignored) {
+                }
+            });
+            assertTrue(tvBSetUriStarted.await(2, TimeUnit.SECONDS));
+
+            // 切设备时 stop(tvA) 在 tvB 的 SetAVTransportURI 期间完成
+            client.stop(tvA);
+            releaseTvBSetUri.countDown();
+            playB.get(2, TimeUnit.SECONDS);
+
+            // 窗口 2：tvB 初始 seek 已挂起等待定时触发期间，再次 stop(tvA) 也不得取消 tvB 的跳转
+            client.stop(tvA);
+
+            assertTrue("tvB initial seek must still fire despite concurrent stop(tvA): " + events,
+                    tvBSeekSent.await(2, TimeUnit.SECONDS));
+            boolean foundSeek90 = false;
+            for (String e : events) {
+                if (e.startsWith("uuid:tv-b:Seek:") && e.contains("00:01:30")) {
+                    foundSeek90 = true;
+                    break;
+                }
+            }
+            assertTrue("expected tvB Seek to 00:01:30, got " + events, foundSeek90);
+        } finally {
+            releaseTvBSetUri.countDown();
+            pool.shutdownNow();
+            client.close();
+        }
+    }
+
+    @Test
+    public void sameDeviceSeekDuringInFlightPlay_cancelsPlayInitialSeek() throws Exception {
+        DlnaClient.Device tv = new DlnaClient.Device("uuid:tv-same", "TV", "", "http://192.168.1.20/ctl");
+        CountDownLatch playStepStarted = new CountDownLatch(1);
+        CountDownLatch releasePlayStep = new CountDownLatch(1);
+        List<String> log = new CopyOnWriteArrayList<>();
+
+        DlnaClient client = new DlnaClient((dev, action, args, timeout) -> {
+            log.add(action + ":" + args);
+            if ("Play".equals(action)) {
+                playStepStarted.countDown();
+                try {
+                    releasePlayStep.await(3, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }, 40L);
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> playFuture = pool.submit(() -> {
+                try {
+                    client.play(tv, "http://192.168.1.2/v.m3u8", "Ep1", 45.0);
+                } catch (IOException ignored) {
+                }
+            });
+            assertTrue(playStepStarted.await(2, TimeUnit.SECONDS));
+
+            // 同设备手动 seek(180) 在 Play 尚未结束时到来，应取消 45s 初始跳转
+            Future<?> seekFuture = pool.submit(() -> {
+                try {
+                    client.seek(tv, 180.0);
+                } catch (IOException ignored) {
+                }
+            });
+            Thread.sleep(20L);
+            releasePlayStep.countDown();
+            playFuture.get(2, TimeUnit.SECONDS);
+            seekFuture.get(2, TimeUnit.SECONDS);
+            Thread.sleep(150L);
+
+            assertEquals(Arrays.asList("SetAVTransportURI", "Play", "Seek"), extractActions(log));
+            assertTrue("expected only manual 00:03:00 seek, got " + log, log.get(2).contains("00:03:00"));
+        } finally {
+            releasePlayStep.countDown();
+            pool.shutdownNow();
+            client.close();
+        }
+    }
+
     private static List<String> extractActions(List<String> log) {
         List<String> actions = new ArrayList<>(log.size());
         for (String entry : log) {
