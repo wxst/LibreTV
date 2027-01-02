@@ -5,6 +5,7 @@
     <string name="setup_url_hint">例如 tv.example.com 或 http://nas:8080</string>
     <string name="setup_invalid_url">请输入正确的网址，例如 tv.example.com、https://tv.example.com 或 http://nas:8080</string>
     <string name="action_open">打开</string>
+    <string name="action_cancel">取消并返回</string>
     <string name="action_retry">重试</string>
     <string name="action_change_site">更换网址</string>
     <string name="error_open_site_title">打不开网站</string>

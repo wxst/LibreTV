@@ -100,7 +100,7 @@ public class AppUpdaterTest {
                 "https://tv.example.com/download/LibreTV.apk",
                 AppUpdater.resolveApkUrl("https://tv.example.com/", "download/LibreTV.apk")
         );
-        // 子路径站点同时兼容相对目录、显式子路径以及根路径 /download/<file>.apk
+        // 子路径站点同时兼容相对目录、显式子路径，以及清单中默认的 /download/<file>.apk（优先挂载到子路径下）
         assertEquals(
                 "https://tv.example.com/app/download/LibreTV.apk",
                 AppUpdater.resolveApkUrl("https://tv.example.com/app/", "download/LibreTV.apk")
@@ -110,9 +110,22 @@ public class AppUpdaterTest {
                 AppUpdater.resolveApkUrl("https://tv.example.com/app/", "/app/download/LibreTV.apk")
         );
         assertEquals(
-                "https://tv.example.com/download/LibreTV-TV.apk",
+                "https://tv.example.com/sub/download/LibreTV-TV.apk",
                 AppUpdater.resolveApkUrl("https://tv.example.com/sub/", "/download/LibreTV-TV.apk")
         );
+        assertEquals(
+                "https://tv.example.com/a/b/download/LibreTV.apk",
+                AppUpdater.resolveApkUrl("https://tv.example.com/a/b/", "/download/LibreTV.apk")
+        );
+        assertEquals(
+                "https://tv.example.com/sub/download/LibreTV.apk",
+                AppUpdater.resolveApkUrl("https://tv.example.com/sub/about.html", "/download/LibreTV.apk")
+        );
+        assertEquals(
+                "https://tv.example.com/sub/Download/LibreTV.apk",
+                AppUpdater.resolveApkUrl("https://tv.example.com/sub/", "/Download/LibreTV.apk")
+        );
+        assertNull(AppUpdater.resolveApkUrl("https://tv.example.com/sub/", "/download/nested/LibreTV.apk"));
         assertNull(AppUpdater.resolveApkUrl("https://tv.example.com/app/", "/other/download/LibreTV.apk"));
         assertNull(AppUpdater.resolveApkUrl("https://tv.example.com/app/", "download/nested/LibreTV.apk"));
         assertNull(AppUpdater.resolveApkUrl("https://tv.example.com/", "/download/.apk"));
@@ -372,8 +385,8 @@ public class AppUpdaterTest {
     @Test
     public void replaceFile_atomicallyOverwritesExistingDestination() throws IOException {
         File dir = temp.newFolder("replace");
-        File dest = new File(dir, "libretv-update.apk");
-        File src = new File(dir, "libretv-update.apk.part");
+        File dest = new File(dir, ApkUpdateProvider.UPDATE_FILE_NAME);
+        File src = new File(dir, ApkUpdateProvider.UPDATE_PART_FILE_NAME);
         Files.write(dest.toPath(), "old-apk".getBytes(StandardCharsets.UTF_8));
         Files.write(src.toPath(), "new-apk-payload".getBytes(StandardCharsets.UTF_8));
 
@@ -781,17 +794,62 @@ public class AppUpdaterTest {
         File dir = temp.newFolder("cache-clear");
         File apk = new File(dir, ApkUpdateProvider.UPDATE_FILE_NAME);
         File part = new File(dir, ApkUpdateProvider.UPDATE_PART_FILE_NAME);
+        File legacyPart = new File(dir, ApkUpdateProvider.LEGACY_UPDATE_PART_FILE_NAME);
         File keep = new File(dir, "other.txt");
         try (FileOutputStream a = new FileOutputStream(apk);
              FileOutputStream p = new FileOutputStream(part);
+             FileOutputStream lp = new FileOutputStream(legacyPart);
              FileOutputStream k = new FileOutputStream(keep)) {
             a.write(1);
             p.write(2);
-            k.write(3);
+            lp.write(3);
+            k.write(4);
         }
         AppUpdater.deleteUpdateCacheFilesInDir(dir);
         assertFalse(apk.exists());
         assertFalse(part.exists());
+        assertFalse(legacyPart.exists());
         assertTrue(keep.exists());
+    }
+
+    @Test
+    public void localHttp_subpathManifestWithLeadingSlashDownloadPath_downloadsFromSubpath() throws Exception {
+        byte[] apkPayload = "subpath-apk-binary".getBytes(StandardCharsets.UTF_8);
+        String apkSha = AppUpdater.sha256Hex(apkPayload);
+        AtomicInteger rootHits = new AtomicInteger();
+        AtomicInteger subHits = new AtomicInteger();
+
+        try (MiniHttpServer server = new MiniHttpServer()) {
+            int port = server.port();
+            String siteUrl = "http://127.0.0.1:" + port + "/sub/";
+            String manifestJson = sampleManifest("io.github.wxst.libretv", "/download/LibreTV.apk", apkPayload.length, apkSha);
+            server.route("/sub/download/android-update.json", (req, out) ->
+                    MiniHttpServer.writeStatus(out, 200, "OK", Collections.emptyMap(), manifestJson.getBytes(StandardCharsets.UTF_8)));
+            server.route("/download/LibreTV.apk", (req, out) -> {
+                rootHits.incrementAndGet();
+                MiniHttpServer.writeStatus(out, 404, "Not Found", Collections.emptyMap(), new byte[0]);
+            });
+            server.route("/sub/download/LibreTV.apk", (req, out) -> {
+                subHits.incrementAndGet();
+                MiniHttpServer.writeStatus(out, 200, "OK", Collections.emptyMap(), apkPayload);
+            });
+            server.start();
+
+            AppUpdater.UpdateInfo info = AppUpdater.fetchManifest(
+                    siteUrl, "phone", "io.github.wxst.libretv", "", "TestUA",
+                    new AtomicBoolean(false), new AtomicReference<>());
+            assertEquals(siteUrl + "download/LibreTV.apk", info.apkUrl);
+
+            File dir = temp.newFolder("subpath-updates");
+            File apkFile = new File(dir, ApkUpdateProvider.UPDATE_FILE_NAME);
+            File partFile = new File(dir, ApkUpdateProvider.UPDATE_PART_FILE_NAME);
+            File downloaded = AppUpdater.downloadAndVerifyApk(
+                    dir, apkFile, partFile, info, 9L, siteUrl, "", "TestUA",
+                    new AtomicBoolean(false), new AtomicReference<>(), null, (f, v) -> {}
+            );
+            assertEquals(apkFile, downloaded);
+            assertEquals(0, rootHits.get());
+            assertEquals(1, subHits.get());
+        }
     }
 }

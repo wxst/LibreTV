@@ -85,4 +85,71 @@ public class MainActivityUrlTest {
         assertFalse(MainActivity.isSameSite("https://tv.example.com/", null));
         assertFalse(MainActivity.isSameSite("https://tv.example.com/", "not a valid uri"));
     }
+
+    @Test
+    public void normalizeSiteUrl_stripsIndexHtmlAndPreservesOtherHtmlFiles() {
+        assertEquals("https://tv.example.com/", MainActivity.normalizeSiteUrl("https://tv.example.com/index.html"));
+        assertEquals("https://tv.example.com/sub/", MainActivity.normalizeSiteUrl("https://tv.example.com/sub/index.html"));
+        assertEquals("https://tv.example.com/sub/", MainActivity.normalizeSiteUrl("https://tv.example.com/sub/INDEX.HTML"));
+        assertEquals("https://tv.example.com/sub/", MainActivity.normalizeSiteUrl("https://tv.example.com/sub/index.html?x=1#top"));
+        assertEquals("https://tv.example.com/player.html", MainActivity.normalizeSiteUrl("https://tv.example.com/player.html"));
+        assertEquals("https://tv.example.com/sub/about.html", MainActivity.normalizeSiteUrl("https://tv.example.com/sub/about.html"));
+        assertEquals("https://tv.example.com/sub/myindex.html", MainActivity.normalizeSiteUrl("https://tv.example.com/sub/myindex.html"));
+    }
+
+    @Test
+    public void classifyExternalNavigation_enforcesSchemeAllowlistSubframeBlockAndRedirectPrompt() {
+        // 同源放行 WebView 内部加载
+        assertEquals("allow_in_webview", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "https://tv.example.com/player.html?id=1", true, false));
+        assertEquals("allow_in_webview", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "https://tv.example.com/embed.html", false, false));
+
+        // 主框架跨源重定向（含 http->https / www 切换 / 换域 301）应弹窗引导更新
+        assertEquals("prompt_site_redirect", MainActivity.classifyExternalNavigation(
+                "http://tv.example.com/", "https://tv.example.com/", true, true));
+        assertEquals("prompt_site_redirect", MainActivity.classifyExternalNavigation(
+                "http://tv.example.com/", "https://tv.example.com/", true, false));
+        assertEquals("prompt_site_redirect", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "https://www.tv.example.com/", true, false));
+        assertEquals("prompt_site_redirect", MainActivity.classifyExternalNavigation(
+                "https://www.tv.example.com/", "https://tv.example.com/", true, false));
+        assertEquals("prompt_site_redirect", MainActivity.classifyExternalNavigation(
+                "https://old.example.com/", "https://new.example.net/", true, true));
+
+        // 主框架外链仅放行 http/https 和非重定向 mailto
+        assertEquals("open_external", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "https://movie.douban.com/subject/123/", true, false));
+        assertEquals("open_external", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "mailto:admin@example.com", true, false));
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "mailto:admin@example.com", true, true));
+
+        // 非主框架（iframe）跨源绝不拉起外部应用
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "https://evil.example.com/", false, false));
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "https://evil.example.com/", false, true));
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "mailto:evil@example.com", false, false));
+
+        // 危险协议一律拦截
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "intent://scan/#Intent;scheme=zxing;end", true, false));
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "javascript:alert(1)", true, false));
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "file:///etc/passwd", true, false));
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "content://io.github.wxst.libretv.updateprovider/update/libretv-update.apk", true, false));
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "tel:10086", true, false));
+        assertEquals("block", MainActivity.classifyExternalNavigation(
+                "https://tv.example.com/", "https://evil.example.com/\r\nX:1", true, false));
+
+        // 非重定向 HTTPS -> HTTP 降级不当作自动升级引导
+        assertFalse(MainActivity.isRelatedSiteUpgrade("https://tv.example.com/", "http://tv.example.com/"));
+        assertTrue(MainActivity.isRelatedSiteUpgrade("http://tv.example.com/", "https://tv.example.com/"));
+        assertTrue(MainActivity.isRelatedSiteUpgrade("https://tv.example.com/", "https://www.tv.example.com/"));
+    }
 }
