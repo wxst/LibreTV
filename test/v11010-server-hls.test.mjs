@@ -484,11 +484,13 @@ test('v1.10.10 P1-03: /browse?playable=1 returns partial: true on source timeout
       if (url.includes('m.douban.com')) {
         return { url, body: JSON.stringify({ total: 3, items: makeCandidates('中止影片', 3) }) };
       }
+      if (signal?.aborted) {
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
       return new Promise((_, reject) => {
         const timer = setTimeout(() => {
           outer.abort(new Error('deadline'));
         }, 15);
-        timer.unref?.();
         signal?.addEventListener('abort', () => {
           clearTimeout(timer);
           reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
