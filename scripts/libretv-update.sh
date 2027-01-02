@@ -40,9 +40,15 @@ fi
 
 # Read PORT from ENV_FILE without sourcing secrets into the shell.
 if [ -z "${PORT:-}" ] && [ -f "$ENV_FILE" ]; then
-  PORT="$(sed -n 's/^PORT=//p' "$ENV_FILE" | head -n 1 | tr -d '\r"' | tr -d "'" || true)"
+  PORT="$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?PORT[[:space:]]*=[[:space:]]*//p' "$ENV_FILE" | head -n 1 | tr -d '\r' || true)"
+  PORT="${PORT%"${PORT##*[![:space:]]}"}"
+  if [[ "$PORT" =~ ^\"(.*)\"$ ]] || [[ "$PORT" =~ ^\'(.*)\'$ ]]; then
+    PORT="${BASH_REMATCH[1]}"
+  fi
 fi
-PORT="${PORT:-8080}"
+if ! [[ "${PORT:-}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$PORT" -gt 65535 ]; then
+  PORT="8080"
+fi
 
 git_cmd() {
   git -c safe.directory="$APP_DIR" -C "$APP_DIR" "$@"
@@ -57,7 +63,13 @@ restore_ownership() {
 
 syntax_check() {
   local file
-  for file in "$APP_DIR"/server.mjs "$APP_DIR"/server-api/*.mjs; do
+  for file in \
+    "$APP_DIR"/server.mjs \
+    "$APP_DIR"/server-api/*.mjs \
+    "$APP_DIR/js/customer_site.js" \
+    "$APP_DIR/js/hls-ad-filter.js" \
+    "$APP_DIR/js/search-filter.js" \
+    "$APP_DIR/js/douban-filter.js"; do
     [ -f "$file" ] || continue
     "$NODE_BIN" --check "$file"
   done
