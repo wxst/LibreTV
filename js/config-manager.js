@@ -49,7 +49,15 @@ function sanitizeHistoryUrl(rawUrl) {
         const parsed = new URL(trimmed, baseOrigin);
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
         if (parsed.origin !== baseOrigin || parsed.username || parsed.password) return '';
-        if (!/^\/(?:player|watch)\.html$/i.test(parsed.pathname)) return '';
+        const appBase = typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function'
+            ? window.SourceUtils.getAppBasePath()
+            : '/';
+        const normalizedPath = parsed.pathname;
+        const isRootPlayerPath = /^\/(?:player|watch)\.html$/i.test(normalizedPath);
+        const isSubpathPlayerPath = appBase !== '/'
+            && normalizedPath.toLowerCase().startsWith(appBase.toLowerCase())
+            && /^(?:player|watch)\.html$/i.test(normalizedPath.slice(appBase.length));
+        if (!isRootPlayerPath && !isSubpathPlayerPath) return '';
         if (isAbsolute) {
             return `${parsed.origin}${parsed.pathname}${parsed.search}${parsed.hash}`;
         }

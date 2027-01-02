@@ -122,7 +122,11 @@
         if (!rawUri) return '';
         const rawBase = String(base || '').trim();
         const origin = getBaseOrigin();
-        const proxyPrefix = origin ? `${origin}/proxy/` : '/proxy/';
+        const rawProxyPath = typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
+            ? window.SourceUtils.resolveAppPath('proxy/')
+            : '/proxy/';
+        const proxyPath = rawProxyPath.endsWith('/') ? rawProxyPath : `${rawProxyPath}/`;
+        const proxyPrefix = origin ? `${origin}${proxyPath}` : proxyPath;
 
         // Already a same-origin /proxy/... URL: normalize against origin and never double-wrap.
         const proxiedUri = parseProxyUrl(rawUri);
@@ -874,7 +878,11 @@
             window.showToast?.('上一项下载正在取消收尾，请稍候', 'info');
             return;
         }
-        if (job) { ensurePanel().hidden = false; return; }
+        if (job) {
+            ensurePanel().hidden = false;
+            window.showToast?.('已有下载任务正在进行中，已为你展开进度面板', 'info');
+            return;
+        }
         if (!url) { window.showToast?.('没有可下载的视频地址', 'error'); return; }
         clearCancelConfirmTimer();
         awaitingCancelConfirm = false;

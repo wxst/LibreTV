@@ -47,9 +47,49 @@ const VERSIONED_APP_ASSETS = new Set([
   '/js/douban-filter.js'
 ]);
 
+function getAppBasePath() {
+  try {
+    const scope = self.registration?.scope;
+    if (scope) {
+      const parsed = new URL(scope);
+      const pathname = parsed.pathname || '/';
+      return pathname.endsWith('/') ? pathname : `${pathname}/`;
+    }
+    const swUrl = self.location?.href;
+    if (swUrl) {
+      const parsed = new URL(swUrl);
+      const idx = parsed.pathname.lastIndexOf('/');
+      return idx >= 0 ? parsed.pathname.slice(0, idx + 1) : '/';
+    }
+  } catch {
+    // Fallback to root when running in minimal test sandboxes.
+  }
+  return '/';
+}
+
+function resolveAppAsset(relPath) {
+  const base = getAppBasePath();
+  const rel = String(relPath || '').replace(/^\/+/, '');
+  return rel ? `${base}${rel}` : base;
+}
+
+function toAppRelativePathname(pathname) {
+  const lower = String(pathname || '').toLowerCase();
+  const base = getAppBasePath().toLowerCase();
+  if (base !== '/') {
+    if (lower.startsWith(base)) {
+      return `/${lower.slice(base.length)}`;
+    }
+    if (`${lower}/` === base) {
+      return '/';
+    }
+  }
+  return lower;
+}
+
 function isNetworkOnlyRequest(request) {
   const url = new URL(request.url);
-  const pathname = url.pathname.toLowerCase();
+  const pathname = toAppRelativePathname(url.pathname);
 
   return (
     pathname === '/version.txt' ||
@@ -69,14 +109,14 @@ function isNetworkOnlyRequest(request) {
 
 // Pages carrying server-injected window.__ENV__ flags must never be served stale from cache.
 function isDynamicEnvRequest(request) {
-  const pathname = new URL(request.url).pathname.toLowerCase();
+  const pathname = toAppRelativePathname(new URL(request.url).pathname);
   return DYNAMIC_HTML_PATHS.has(pathname) || pathname.startsWith('/s=');
 }
 
 // Versioned app scripts, styles, and pages must not silently fall back to cached copies
 // from an older release when a single request hits a transient network error.
 function isVersionedAppAsset(request) {
-  const pathname = new URL(request.url).pathname.toLowerCase();
+  const pathname = toAppRelativePathname(new URL(request.url).pathname);
   return (
     pathname.startsWith('/js/') ||
     pathname.startsWith('/css/') ||
@@ -110,7 +150,7 @@ async function networkFirst(request) {
       if (cached) return cached;
     }
     if (request.mode === 'navigate') {
-      return (await cache.match(OFFLINE_URL)) || Response.error();
+      return (await cache.match(resolveAppAsset(OFFLINE_URL))) || Response.error();
     }
     return Response.error();
   }
@@ -122,8 +162,9 @@ async function networkFirst(request) {
 // must never be combined with freshly fetched HTML.
 function isLongLivedAsset(request) {
   const url = new URL(request.url);
+  const pathname = toAppRelativePathname(url.pathname);
   return url.origin === self.location.origin &&
-    (url.pathname.startsWith('/libs/') || url.pathname.startsWith('/image/'));
+    (pathname.startsWith('/libs/') || pathname.startsWith('/image/'));
 }
 
 async function cacheFirst(request) {
@@ -146,11 +187,12 @@ async function cacheFirst(request) {
 
 async function precacheAppShell() {
   const cache = await caches.open(APP_SHELL_CACHE);
+  const shellAssets = APP_SHELL_ASSETS.map(resolveAppAsset);
   try {
-    await cache.addAll(APP_SHELL_ASSETS);
+    await cache.addAll(shellAssets);
   } catch {
     // A single missing or transiently failing static asset must not block SW installation.
-    await Promise.allSettled(APP_SHELL_ASSETS.map(asset => cache.add(asset)));
+    await Promise.allSettled(shellAssets.map(asset => cache.add(asset)));
   }
 }
 

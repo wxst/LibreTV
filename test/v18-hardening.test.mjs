@@ -957,7 +957,7 @@ test('v1.8.0 frontend blocks Douban tag XSS, enforces logout/401, and keeps scri
   assert.ok(indexHtml.indexOf('js/config.js') < indexHtml.indexOf('js/password.js'));
   const passwordJs = await readProjectFile('js/password.js');
   assert.match(passwordJs, /loadJsSha256Fallback/);
-  assert.match(passwordJs, /\/libs\/sha256\.min\.js/);
+  assert.match(passwordJs, /resolvePasswordAppPath\('libs\/sha256\.min\.js'\)|\/libs\/sha256\.min\.js/);
   assert.match(indexHtml, /onclick="logoutPassword\(\)"/);
   assert.doesNotMatch(indexHtml, /js\/proxy-auth\.js/);
   assert.match(diagHtml, /id="passwordModal"/);

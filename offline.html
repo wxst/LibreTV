@@ -119,6 +119,17 @@
             color: var(--text);
             background: rgba(255, 255, 255, 0.05);
         }
+        .online-banner {
+            margin: 0 0 18px;
+            padding: 10px 14px;
+            border-radius: 12px;
+            border: 1px solid rgba(34, 211, 238, 0.38);
+            background: rgba(34, 211, 238, 0.12);
+            color: #cffafe;
+            font-size: 0.9rem;
+            line-height: 1.5;
+        }
+        .online-banner[hidden] { display: none; }
     </style>
 </head>
 <body>
@@ -131,10 +142,50 @@
         </div>
         <h2>当前网络不可用</h2>
         <p>已安装的应用壳仍可打开，但搜索、详情和播放需要联网后继续使用。</p>
+        <div id="onlineBanner" class="online-banner" role="status" aria-live="polite" hidden>网络已恢复，可点击下方按钮立即刷新继续使用。</div>
         <div class="actions">
-            <button type="button" class="btn btn-primary" onclick="location.reload()">重试</button>
+            <button type="button" id="retryBtn" class="btn btn-primary" onclick="location.reload()">重试</button>
             <a href="/" class="btn btn-ghost">返回首页</a>
         </div>
     </main>
+    <script>
+        (function () {
+            function getBasePath() {
+                try {
+                    var pathname = new URL(window.location.href).pathname || '/';
+                    var searchIdx = pathname.indexOf('/s=');
+                    if (searchIdx >= 0) return pathname.slice(0, searchIdx + 1) || '/';
+                    var match = pathname.match(/^(.*)\/(?:index|player|watch|cast|about|diagnostics|offline)\.html$/i)
+                        || pathname.match(/^(.*)\/watch\/?$/i)
+                        || pathname.match(/^(.*)\/[^/]+\.html?$/i);
+                    if (match) return (match[1] || '') + '/';
+                    if (pathname === '/') return '/';
+                    return pathname.endsWith('/') ? pathname : pathname + '/';
+                } catch (_) {
+                    return '/';
+                }
+            }
+            var basePath = getBasePath();
+            if (basePath !== '/') {
+                var homeLinks = document.querySelectorAll('a[href="/"]');
+                for (var i = 0; i < homeLinks.length; i++) {
+                    homeLinks[i].setAttribute('href', basePath);
+                }
+            }
+            var banner = document.getElementById('onlineBanner');
+            var retryBtn = document.getElementById('retryBtn');
+            window.addEventListener('online', function () {
+                if (banner) banner.hidden = false;
+                if (retryBtn) {
+                    retryBtn.textContent = '立即刷新';
+                    if (typeof retryBtn.focus === 'function') retryBtn.focus();
+                }
+            });
+            window.addEventListener('offline', function () {
+                if (banner) banner.hidden = true;
+                if (retryBtn) retryBtn.textContent = '重试';
+            });
+        })();
+    </script>
 </body>
 </html>

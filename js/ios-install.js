@@ -40,27 +40,26 @@
     }
 
     function isAuthReady() {
+        if (typeof window.isUiAuthBlocked === 'function') {
+            return !window.isUiAuthBlocked();
+        }
         if (typeof window.isAuthReady === 'function') {
             return window.isAuthReady();
         }
         if (typeof window.isAuthReadyForApp === 'function') {
             return window.isAuthReadyForApp();
         }
-        return !(
-            window.isPasswordRequired?.()
-            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
-        );
+        return true;
     }
 
     function isElementVisible(el) {
+        if (typeof window.SourceUtils?.isElementVisible === 'function') {
+            return window.SourceUtils.isElementVisible(el);
+        }
         if (typeof window.isElementVisible === 'function') {
             return window.isElementVisible(el);
         }
-        if (!el || el.hidden) return false;
-        const inlineDisplay = el.style?.display;
-        if (inlineDisplay === 'none') return false;
-        if (inlineDisplay) return true;
-        return !el.classList?.contains?.('hidden');
+        return false;
     }
 
     function hasOnboardingScript() {

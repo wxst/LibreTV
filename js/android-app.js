@@ -96,13 +96,22 @@
             || (typeof window !== 'undefined' && window.location?.href)
             || '';
         if (!rawBase) return '/';
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function') {
+            return window.SourceUtils.getAppBasePath(rawBase);
+        }
         try {
-            const parsed = new URL('download/android-update.json', rawBase);
+            const parsed = new URL(rawBase);
             if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '/';
-            const suffix = 'download/android-update.json';
-            if (!parsed.pathname.endsWith(suffix)) return '/';
-            const basePath = parsed.pathname.slice(0, -suffix.length);
-            return basePath.startsWith('/') ? basePath : `/${basePath}`;
+            let pathname = (parsed.pathname || '/').replace(/\/{2,}/g, '/');
+            if (pathname === '/') return '/';
+            const searchIdx = pathname.indexOf('/s=');
+            if (searchIdx >= 0) return pathname.slice(0, searchIdx + 1) || '/';
+            const pageMatch = pathname.match(/^(.*)\/(?:index|player|watch|cast|about|diagnostics|offline)\.html$/i)
+                || pathname.match(/^(.*)\/watch\/?$/i)
+                || pathname.match(/^(.*)\/(?:api|proxy|download|libs|image|css|js)(?:\/.*)?$/i)
+                || pathname.match(/^(.*)\/[^/]+\.html?$/i);
+            if (pageMatch) return `${pageMatch[1] || ''}/`;
+            return pathname.endsWith('/') ? pathname : `${pathname}/`;
         } catch {
             return '/';
         }
@@ -848,6 +857,7 @@
         compareSemver,
         parseCapabilities,
         safeApkPath,
+        resolveSiteBasePath,
         resolveManifestUrl,
         resolveApkHref,
         isStealthSite,

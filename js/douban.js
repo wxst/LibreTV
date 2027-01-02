@@ -384,13 +384,12 @@ function fetchDoubanDataShared(url) {
 }
 
 function isDoubanAuthBlocked() {
-    if (typeof window.isAuthReadyForApp === 'function') {
-        return !window.isAuthReadyForApp();
+    if (typeof window !== 'undefined' && typeof window.isUiAuthBlocked === 'function') {
+        return Boolean(window.isUiAuthBlocked());
     }
-    return Boolean(
-        window.isPasswordRequired?.()
-        || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
-    );
+    return typeof window !== 'undefined' && typeof window.isAuthReadyForApp === 'function'
+        ? !window.isAuthReadyForApp()
+        : false;
 }
 
 function hasRealDoubanCards(container) {
@@ -963,7 +962,13 @@ function hasActiveSearchEntryForDouban() {
     try {
         const loc = window.location;
         const pathname = String(loc?.pathname || '');
-        if (pathname.startsWith('/s=') && decodeURIComponent(pathname.slice(3)).trim()) return true;
+        const basePath = typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function'
+            ? window.SourceUtils.getAppBasePath(loc)
+            : '/';
+        const relPath = basePath !== '/' && pathname.startsWith(basePath)
+            ? `/${pathname.slice(basePath.length)}`
+            : pathname;
+        if (relPath.startsWith('/s=') && decodeURIComponent(relPath.slice(3)).trim()) return true;
         const params = new URLSearchParams(String(loc?.search || ''));
         if (String(params.get('s') || '').trim()) return true;
     } catch { /* ignore invalid URL */ }

@@ -114,7 +114,7 @@ test('player page header, layout and error overlay', async () => {
   // The compact mobile error rules must come after the base rules to take effect.
   assert.ok(css.indexOf('.error-icon { font-size: 26px') > css.indexOf('.error-icon {\n    font-size: 48px'));
   const player = await read('js/player.js');
-  assert.match(player, /window\.location\.href = `\/\?s=\$\{encodeURIComponent\(query\)\}`/);
+  assert.match(player, /window\.location\.href = `\$\{resolvePlayerAppPath\(''\)\}\?s=\$\{encodeURIComponent\(query\)\}`/);
   const index = await read('index.html');
   assert.match(index, /<script src="js\/source-availability\.js"(?:\s+defer)?><\/script>/);
   assert.match(await read('service-worker.js'), /'\/js\/source-availability\.js'/);

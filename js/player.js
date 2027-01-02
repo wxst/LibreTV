@@ -8,7 +8,24 @@ function readStoredList(key, fallback) {
     }
 }
 
-function getSourceDisplayName(sourceCode, fallback = '') {
+function resolvePlayerAppPath(relPath = '') {
+    const clean = String(relPath || '').replace(/^\/+/, '');
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function') {
+        return window.SourceUtils.resolveAppPath(clean);
+    }
+    const href = (typeof window !== 'undefined' && window.location?.href)
+        || (typeof location !== 'undefined' && location?.href)
+        || '';
+    if (href) {
+        try {
+            const url = new URL(clean || './', href);
+            return url.pathname + url.search + url.hash;
+        } catch {}
+    }
+    return `/${clean}`;
+}
+
+function getSourceDisplayName(sourceCode, fallback = '', customApis = null) {
     const code = String(sourceCode || '');
     if (!code) return fallback;
     const apiSites = (typeof window !== 'undefined' && window.API_SITES)
@@ -18,9 +35,9 @@ function getSourceDisplayName(sourceCode, fallback = '') {
     if (code.startsWith('custom_')) {
         const customIndex = parseInt(code.slice(7), 10);
         if (Number.isInteger(customIndex) && customIndex >= 0) {
-            const stored = readStoredList('customAPIs', []);
+            const stored = Array.isArray(customApis) ? customApis : readStoredList('customAPIs', []);
             if (stored[customIndex]?.name) return stored[customIndex].name;
-            const info = typeof window !== 'undefined' && typeof window.getCustomApiInfo === 'function'
+            const info = !Array.isArray(customApis) && typeof window !== 'undefined' && typeof window.getCustomApiInfo === 'function'
                 ? window.getCustomApiInfo(customIndex)
                 : null;
             if (info?.name) return info.name;
@@ -39,7 +56,7 @@ function submitPlayerSearch(event) {
         input?.focus();
         return false;
     }
-    window.location.href = `/?s=${encodeURIComponent(query)}`;
+    window.location.href = `${resolvePlayerAppPath('')}?s=${encodeURIComponent(query)}`;
     return false;
 }
 
@@ -122,7 +139,7 @@ function goBack(event) {
     
     // 4. 无法确定上一页，则返回首页
     if (!referrer || referrer === '') {
-        window.location.href = '/';
+        window.location.href = resolvePlayerAppPath('');
         return;
     }
     
@@ -218,14 +235,13 @@ const LONG_PRESS_EXCLUDED_SELECTOR = [
     window.PlayerEnhancements?.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR || '#modal, .player-fullscreen-modal, .mobile-fullscreen-header, .mobile-fullscreen-footer, .player-interrupted-notice, .player-episode-drawer, .player-next-card, .player-shortcut-help, .player-stats-panel, .danmaku-panel, .player-top-actions, .art-state, .art-controls, .art-setting, .art-settings, .art-info, [data-video-interactive="true"]'
 ].join(', ');
 const PLAYER_SURFACE_INTERACTIVE_SELECTOR = [
-    '.art-state',
+    ...(window.PlayerEnhancements?.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR
+        ? [window.PlayerEnhancements.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR]
+        : ['#modal', '.player-fullscreen-modal', '.mobile-fullscreen-header', '.mobile-fullscreen-footer', '.player-interrupted-notice', '.player-top-actions', '.danmaku-panel', '.art-state', '.art-controls', '.art-setting', '.art-settings', '[data-video-interactive="true"]']),
     '.art-mini-state',
-    '.art-controls',
     '.art-control',
     '.art-bottom',
     '.art-progress',
-    '.art-setting',
-    '.art-settings',
     '.art-setting-item',
     '.art-selector',
     '.art-selector-item',
@@ -236,16 +252,7 @@ const PLAYER_SURFACE_INTERACTIVE_SELECTOR = [
     '[class*="art-contextmenu"]',
     '.art-info',
     '.player-stats-panel',
-    '.danmaku-panel',
     '.progress-preview',
-    '.player-top-actions',
-    '#modal',
-    '.player-fullscreen-modal',
-    '.mobile-fullscreen-header',
-    '.mobile-fullscreen-footer',
-    '.player-interrupted-notice',
-    '[data-video-interactive="true"]',
-    ...(window.PlayerEnhancements?.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR ? [window.PlayerEnhancements.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR] : []),
     'button',
     'a',
     'input',
@@ -1467,23 +1474,26 @@ function buildRateOptions(activeRate = art?.playbackRate || window.PlayerEnhance
     }));
 }
 
-function updateRateControl() {
-    if (!art || !art.controls || typeof art.controls.update !== 'function') return;
-    const rate = art.playbackRate || 1;
-    art.controls.update({
+function buildPlaybackRateControl(activeRate = art?.playbackRate || window.PlayerEnhancements.readStoredRate(), { showHint = false } = {}) {
+    return {
         name: 'playback-rate',
         index: 10,
         position: 'right',
-        html: window.PlayerEnhancements.rateLabel(rate),
+        html: window.PlayerEnhancements.rateLabel(activeRate),
         tooltip: '播放速度',
-        selector: buildRateOptions(rate),
+        selector: buildRateOptions(activeRate),
         onSelect(item) {
             art.playbackRate = item.rate;
             window.PlayerEnhancements.storeRate(item.rate);
-            showShortcutHint(`${item.rate === 1 ? '正常' : item.rate + ' 倍'}速度`, 'right');
+            if (showHint) showShortcutHint(`${item.rate === 1 ? '正常' : item.rate + ' 倍'}速度`, 'right');
             return window.PlayerEnhancements.rateLabel(item.rate);
         }
-    });
+    };
+}
+
+function updateRateControl() {
+    if (!art || !art.controls || typeof art.controls.update !== 'function') return;
+    art.controls.update(buildPlaybackRateControl(art.playbackRate || 1, { showHint: true }));
 }
 
 // 每次加载视频只恢复一次全局记忆的倍速
@@ -2082,19 +2092,7 @@ function buildVideoControls() {
             tooltip: '选集',
             click: toggleEpisodeDrawer
         },
-        {
-            name: 'playback-rate',
-            index: 10,
-            position: 'right',
-            html: window.PlayerEnhancements.rateLabel(window.PlayerEnhancements.readStoredRate()),
-            tooltip: '播放速度',
-            selector: buildRateOptions(window.PlayerEnhancements.readStoredRate()),
-            onSelect(item) {
-                art.playbackRate = item.rate;
-                window.PlayerEnhancements.storeRate(item.rate);
-                return window.PlayerEnhancements.rateLabel(item.rate);
-            }
-        },
+        buildPlaybackRateControl(window.PlayerEnhancements.readStoredRate()),
         {
             name: 'switch-resource',
             index: 11,
@@ -2647,6 +2645,7 @@ async function initializePageContent() {
     window.addEventListener('beforeunload', saveCurrentProgress);
     window.addEventListener('pagehide', () => {
         saveCurrentProgress();
+        flushPendingHistorySave();
         clearDeferredRecommendationsLoad();
         window.PlayerRecommendations?.abort?.();
         window.LibreTVCast?.keepScreenOn?.(false);
@@ -2656,6 +2655,7 @@ async function initializePageContent() {
     document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'hidden') {
             saveCurrentProgress();
+            flushPendingHistorySave();
         }
     });
 }
@@ -2704,11 +2704,26 @@ function isTypingTarget(target) {
     return Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
 }
 
+function flushPendingHistorySave() {
+    const hasPendingTimer = Boolean(saveHistoryTimer);
+    if (saveHistoryTimer) {
+        clearTimeout(saveHistoryTimer);
+        saveHistoryTimer = null;
+    }
+    const ended = typeof videoHasEnded !== 'undefined' && videoHasEnded;
+    if (ended) return;
+    if ((hasPendingTimer || (art?.video?.currentTime >= 1)) && typeof saveToHistory === 'function') {
+        saveToHistory();
+    }
+}
+
 function hasVisiblePlayerModal({ includeDanmaku = false } = {}) {
     if (typeof document === 'undefined') return false;
-    const isModalVisible = typeof window !== 'undefined' && typeof window.isElementVisible === 'function'
-        ? window.isElementVisible
-        : el => Boolean(el && !el.hidden && el.style?.display !== 'none' && (el.style?.display || !el.classList?.contains?.('hidden')));
+    const isModalVisible = typeof window !== 'undefined' && typeof window.SourceUtils?.isElementVisible === 'function'
+        ? window.SourceUtils.isElementVisible
+        : (typeof window !== 'undefined' && typeof window.isElementVisible === 'function'
+            ? window.isElementVisible
+            : el => Boolean(el && !el.hidden && el.style?.display !== 'none' && (el.style?.display || !el.classList?.contains?.('hidden'))));
     const isEffectivelyVisible = el => {
         if (!el) return false;
         let node = el;
@@ -2751,10 +2766,14 @@ function stopArrowBoost() {
 function handleKeyboardShortcuts(e) {
     // 忽略输入框中的按键事件，或顶层弹窗/模态浮层可见时的穿透按键
     if (isTypingTarget(e.target)) return;
-    if (typeof document !== 'undefined') {
-        const isModalVisible = typeof window !== 'undefined' && typeof window.isElementVisible === 'function'
-            ? window.isElementVisible
-            : el => Boolean(el && !el.hidden && el.style?.display !== 'none' && (el.style?.display || !el.classList?.contains?.('hidden')));
+    if (typeof hasVisiblePlayerModal === 'function') {
+        if (hasVisiblePlayerModal()) return;
+    } else if (typeof document !== 'undefined') {
+        const isModalVisible = typeof window !== 'undefined' && typeof window.SourceUtils?.isElementVisible === 'function'
+            ? window.SourceUtils.isElementVisible
+            : (typeof window !== 'undefined' && typeof window.isElementVisible === 'function'
+                ? window.isElementVisible
+                : el => Boolean(el && !el.hidden && el.style?.display !== 'none' && (el.style?.display || !el.classList?.contains?.('hidden'))));
         const isEffectivelyVisible = el => {
             if (!el) return false;
             let node = el;
@@ -2765,13 +2784,12 @@ function handleKeyboardShortcuts(e) {
             return true;
         };
         if (typeof document.querySelectorAll === 'function') {
-            const modalNodes = document.querySelectorAll('[aria-modal="true"], .cast-panel-backdrop');
-            for (const node of modalNodes) {
+            for (const node of document.querySelectorAll('[aria-modal="true"], .cast-panel-backdrop')) {
                 if (isEffectivelyVisible(node)) return;
             }
         }
-        if (typeof document.getElementById === 'function') {
-            if (['modal', 'passwordModal', 'messageBoxModal'].some(id => isEffectivelyVisible(document.getElementById(id)))) return;
+        if (typeof document.getElementById === 'function' && ['modal', 'passwordModal', 'messageBoxModal'].some(id => isEffectivelyVisible(document.getElementById(id)))) {
+            return;
         }
     }
 
@@ -2779,8 +2797,9 @@ function handleKeyboardShortcuts(e) {
     const action = window.PlayerEnhancements.shortcutAction(e);
     if (!action || !art) return;
 
-    // 按住时浏览器会重复触发 keydown，只处理第一次
-    if (e.repeat && action.type !== 'volume' && action.type !== 'seek') {
+    // 按住时浏览器会重复触发 keydown，只处理第一次（暂停态按住 → 允许连续快进 5 秒）
+    const allowPausedSeekRepeat = action.type === 'seek-forward-hold' && Boolean(art.video?.paused);
+    if (e.repeat && action.type !== 'volume' && action.type !== 'seek' && !allowPausedSeekRepeat) {
         e.preventDefault();
         return;
     }
@@ -3516,6 +3535,14 @@ function initPlayer(videoUrl) {
 
         clearVideoProgress();
         resetCurrentHistoryProgress();
+        // 自然播完后移除地址栏里的 ?position=，避免刷新重新跳回旧进度
+        try {
+            const currentUrl = new URL(window.location.href);
+            if (currentUrl.searchParams.has('position')) {
+                currentUrl.searchParams.delete('position');
+                window.history?.replaceState?.({}, '', currentUrl.toString());
+            }
+        } catch {}
 
         // 如果自动播放下一集开启，且确实有下一集（用户在倒计时卡片上点了“取消”则不自动连播）
         if (autoplayEnabled && !nextEpisodeCard?.dismissed && currentEpisodeIndex < currentEpisodes.length - 1) {
@@ -3976,12 +4003,41 @@ function copyLinks() {
     // 尝试从URL中获取参数
     const urlParams = new URLSearchParams(window.location.search);
     const linkUrl = urlParams.get('url') || '';
-    if (linkUrl !== '') {
+    if (!linkUrl) return;
+    const fallbackCopy = () => {
+        try {
+            if (typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof document.execCommand === 'function' && document.body?.appendChild) {
+                const textarea = document.createElement('textarea');
+                textarea.value = linkUrl;
+                textarea.setAttribute?.('readonly', '');
+                if (textarea.style) {
+                    textarea.style.position = 'fixed';
+                    textarea.style.opacity = '0';
+                }
+                document.body.appendChild(textarea);
+                textarea.select?.();
+                const copied = document.execCommand('copy');
+                textarea.remove?.();
+                if (copied) {
+                    showToast('播放链接已复制', 'success');
+                    return;
+                }
+            }
+        } catch {}
+        if (typeof window !== 'undefined' && typeof window.prompt === 'function') {
+            window.prompt('复制下面的播放链接：', linkUrl);
+        } else {
+            showToast('复制失败，请检查浏览器权限', 'error');
+        }
+    };
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         navigator.clipboard.writeText(linkUrl).then(() => {
             showToast('播放链接已复制', 'success');
-        }).catch(err => {
-            showToast('复制失败，请检查浏览器权限', 'error');
+        }).catch(() => {
+            fallbackCopy();
         });
+    } else {
+        fallbackCopy();
     }
 }
 
@@ -4167,14 +4223,18 @@ function showPositionRestoreHint(position) {
     }, 100);
 }
 
-// 格式化时间为 mm:ss 格式
+// 格式化时间为 mm:ss 或 h:mm:ss 格式
 function formatTime(seconds) {
-    if (isNaN(seconds)) return '00:00';
-
-    const minutes = Math.floor(seconds / 60);
-    const remainingSeconds = Math.floor(seconds % 60);
-
-    return `${minutes.toString().padStart(2, '0')}:${remainingSeconds.toString().padStart(2, '0')}`;
+    const shared = typeof window !== 'undefined' && window.PlayerEnhancements?.formatMediaTime;
+    if (typeof shared === 'function') return shared(seconds, { padMinutes: true });
+    if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
+    const total = Math.floor(seconds);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor(total / 60) % 60;
+    const remainingSeconds = String(total % 60).padStart(2, '0');
+    return hours
+        ? `${hours}:${String(minutes).padStart(2, '0')}:${remainingSeconds}`
+        : `${String(minutes).padStart(2, '0')}:${remainingSeconds}`;
 }
 
 // 开始定期保存播放进度
@@ -4218,6 +4278,23 @@ function pruneVideoProgressStorage(maxEntries = VIDEO_PROGRESS_MAX_ENTRIES) {
     }
 }
 
+function findCurrentHistoryIndex(history) {
+    if (!Array.isArray(history)) return -1;
+    const params = new URLSearchParams(location.search);
+    const source = params.get('source') || '';
+    const id = params.get('id') || '';
+    const episodes = typeof currentEpisodes !== 'undefined' && Array.isArray(currentEpisodes) ? currentEpisodes : [];
+    const fallbackUrl = typeof currentVideoUrl !== 'undefined' ? currentVideoUrl : '';
+    const showIdentifier = source && id ? `${source}_${id}` : (episodes.length > 0 ? episodes[0] : fallbackUrl);
+    return history.findIndex(item => {
+        if (item.title !== currentVideoTitle || item.sourceName !== source) return false;
+        const showIdMatch = item.showIdentifier
+            ? item.showIdentifier === showIdentifier
+            : (source && id ? String(item.vod_id || '') === id : false);
+        return showIdMatch && (item.episodeIndex === undefined || item.episodeIndex === currentEpisodeIndex);
+    });
+}
+
 // 自然播完后同步将历史记录中的播放进度归零并标记已完成
 function resetCurrentHistoryProgress() {
     try {
@@ -4225,19 +4302,18 @@ function resetCurrentHistoryProgress() {
         if (!historyRaw) return;
         const history = JSON.parse(historyRaw);
         if (!Array.isArray(history)) return;
-        const params = new URLSearchParams(location.search);
-        const source = params.get('source') || '';
-        const id = params.get('id') || '';
-        const episodes = typeof currentEpisodes !== 'undefined' && Array.isArray(currentEpisodes) ? currentEpisodes : [];
-        const fallbackUrl = typeof currentVideoUrl !== 'undefined' ? currentVideoUrl : '';
-        const showIdentifier = source && id ? `${source}_${id}` : (episodes.length > 0 ? episodes[0] : fallbackUrl);
-        const idx = history.findIndex(item => {
-            if (item.title !== currentVideoTitle || item.sourceName !== source) return false;
-            const showIdMatch = item.showIdentifier
-                ? item.showIdentifier === showIdentifier
-                : (source && id ? String(item.vod_id || '') === id : false);
-            return showIdMatch && (item.episodeIndex === undefined || item.episodeIndex === currentEpisodeIndex);
-        });
+        const idx = typeof findCurrentHistoryIndex === 'function'
+            ? findCurrentHistoryIndex(history)
+            : (() => {
+                // Fallback for isolated VM tests extracting only this function
+                const params = new URLSearchParams(location.search);
+                const source = params.get('source') || '';
+                const id = params.get('id') || '';
+                const showId = source && id ? `${source}_${id}` : ((typeof currentEpisodes !== 'undefined' && currentEpisodes?.[0]) || (typeof currentVideoUrl !== 'undefined' ? currentVideoUrl : ''));
+                return history.findIndex(item => item.title === currentVideoTitle && item.sourceName === source
+                    && (item.showIdentifier ? item.showIdentifier === showId : Boolean(source && id && String(item.vod_id || '') === id))
+                    && (item.episodeIndex === undefined || item.episodeIndex === currentEpisodeIndex));
+            })();
         if (idx !== -1) {
             history[idx].playbackPosition = 0;
             history[idx].completed = true;
@@ -4283,19 +4359,18 @@ function saveCurrentProgress() {
             if (historyRaw) {
                 const history = JSON.parse(historyRaw);
                 // 进度属于当前来源中的作品与集数，不能更新同名影片或不同直链。
-                const params = new URLSearchParams(location.search);
-                const source = params.get('source') || '';
-                const id = params.get('id') || '';
-                const episodes = typeof currentEpisodes !== 'undefined' && Array.isArray(currentEpisodes) ? currentEpisodes : [];
-                const fallbackUrl = typeof currentVideoUrl !== 'undefined' ? currentVideoUrl : '';
-                const showIdentifier = source && id ? `${source}_${id}` : (episodes.length > 0 ? episodes[0] : fallbackUrl);
-                const idx = history.findIndex(item => {
-                    if (item.title !== currentVideoTitle || item.sourceName !== source) return false;
-                    const showIdMatch = item.showIdentifier
-                        ? item.showIdentifier === showIdentifier
-                        : (source && id ? String(item.vod_id || '') === id : false);
-                    return showIdMatch && (item.episodeIndex === undefined || item.episodeIndex === currentEpisodeIndex);
-                });
+                const idx = typeof findCurrentHistoryIndex === 'function'
+                    ? findCurrentHistoryIndex(history)
+                    : (() => {
+                        // Fallback for isolated VM tests extracting only this function
+                        const params = new URLSearchParams(location.search);
+                        const source = params.get('source') || '';
+                        const id = params.get('id') || '';
+                        const showId = source && id ? `${source}_${id}` : ((typeof currentEpisodes !== 'undefined' && currentEpisodes?.[0]) || (typeof currentVideoUrl !== 'undefined' ? currentVideoUrl : ''));
+                        return history.findIndex(item => item.title === currentVideoTitle && item.sourceName === source
+                            && (item.showIdentifier ? item.showIdentifier === showId : Boolean(source && id && String(item.vod_id || '') === id))
+                            && (item.episodeIndex === undefined || item.episodeIndex === currentEpisodeIndex));
+                    })();
                 if (idx !== -1) {
                     // 只在进度有明显变化时才更新，减少写入
                     if (
@@ -4913,18 +4988,6 @@ async function showSwitchResourceModal() {
     const apiSites = (typeof window !== 'undefined' && window.API_SITES)
         ? window.API_SITES
         : (typeof API_SITES !== 'undefined' ? API_SITES : {});
-    const resolveSourceName = code => {
-        const key = String(code || '');
-        if (!key) return '';
-        if (apiSites[key]?.name) return apiSites[key].name;
-        if (key.startsWith('custom_')) {
-            const customIndex = parseInt(key.slice(7), 10);
-            if (Number.isInteger(customIndex) && customIndex >= 0 && latestCustomAPIs[customIndex]) {
-                return latestCustomAPIs[customIndex].name || '自定义资源';
-            }
-        }
-        return '';
-    };
     const resourceOptions = latestSelectedAPIs.map((curr) => {
         if (apiSites[curr]) {
             if (yellowFilterOn && apiSites[curr].adult) return null;
@@ -5016,7 +5079,7 @@ async function showSwitchResourceModal() {
         const yearUnknown = Boolean(!isCurrent && request.year && !info.year);
         row.dataset.yearKnown = String(!yearUnknown);
         row.setAttribute('role', 'listitem');
-        const sourceName = resourceOptions.find(opt => opt.key === source)?.name || resolveSourceName(source) || '未知资源';
+        const sourceName = resourceOptions.find(opt => opt.key === source)?.name || getSourceDisplayName(source, '', latestCustomAPIs) || '未知资源';
         const version = window.LibreExperience?.versionLabel(result) || '';
         const versionClass = rank < 2 ? ' is-low' : '';
         const cachedCount = isCurrent && Array.isArray(currentEpisodes) && currentEpisodes.length > 0
@@ -5172,8 +5235,11 @@ async function switchToResource(sourceKey, vodId) {
             ? `&position=${encodeURIComponent(String(Math.floor(resumePosition)))}`
             : '';
 
-        // 构建播放页面URL（使用 URLSearchParams 安全编码所有参数）
-        const destination = new URL('/player.html', location.origin);
+        // 构建播放页面URL（使用 URLSearchParams 安全编码所有参数，兼容子路径部署）
+        const playerPath = (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function')
+            ? window.SourceUtils.resolveAppPath('player.html')
+            : new URL('player.html', (typeof location !== 'undefined' && location?.href) || 'http://localhost/').pathname;
+        const destination = new URL(playerPath, location.origin);
         const searchParams = new URLSearchParams(resumePositionParam);
         searchParams.set('id', String(vodId ?? ''));
         searchParams.set('source', String(sourceKey ?? ''));

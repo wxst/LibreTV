@@ -199,7 +199,11 @@
             // 手机上每行横向滚动：让已选项露出来
             const active = options.querySelector('.is-active');
             if (active && options.scrollWidth > options.clientWidth) {
-                options.scrollLeft = Math.max(0, active.offsetLeft - options.offsetLeft - 12);
+                if (typeof active.scrollIntoView === 'function') {
+                    active.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
+                } else {
+                    options.scrollLeft = Math.max(0, active.offsetLeft - options.offsetLeft - 12);
+                }
             }
         }
     }

@@ -39,6 +39,8 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
     let seeking = false;
 
     function formatTime(seconds) {
+        const shared = typeof window !== 'undefined' && window.PlayerEnhancements?.formatMediaTime;
+        if (typeof shared === 'function') return shared(seconds);
         if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
         const total = Math.floor(seconds);
         const hours = Math.floor(total / 3600);
@@ -55,7 +57,8 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
         const duration = Number.isFinite(video.duration) ? video.duration : 0;
         if (!seeking) seek.value = duration ? String(video.currentTime / duration * 100) : '0';
         seek.disabled = !duration;
-        time.textContent = `${formatTime(video.currentTime)} / ${formatTime(duration)}`;
+        const displayTime = seeking ? getSeekTarget(duration) : video.currentTime;
+        time.textContent = `${formatTime(displayTime)} / ${formatTime(duration)}`;
     }
 
     function hideChrome() {
@@ -112,9 +115,8 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
     function isExcludedTouchTarget(target) {
         if (!target?.closest) return false;
         const shared = window.PlayerEnhancements?.PLAYER_INTERACTIVE_EXCLUDED_SELECTOR;
-        if (shared && target.closest(shared)) return true;
-        if (target.closest('#modal, .player-fullscreen-modal, .mobile-fullscreen-header, .mobile-fullscreen-footer, .player-interrupted-notice, [data-video-interactive="true"]')) return true;
-        return Boolean(target.closest('button, input, .art-controls, .art-setting, .art-settings, .player-top-actions, .player-episode-drawer, .player-next-card, .player-shortcut-help, .player-stats-panel, .danmaku-panel'));
+        if (shared) return Boolean(target.closest(shared) || target.closest('button, input'));
+        return Boolean(target.closest('#modal, .player-fullscreen-modal, .mobile-fullscreen-header, .mobile-fullscreen-footer, .player-interrupted-notice, [data-video-interactive="true"], button, input, .art-controls, .art-setting, .art-settings, .player-top-actions, .player-episode-drawer, .player-next-card, .player-shortcut-help, .player-stats-panel, .danmaku-panel'));
     }
 
     function onStart(event) {
@@ -211,13 +213,34 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
         gesture = null;
     }
 
-    function onSeek() {
+    function getSeekTarget(duration) {
+        if (!duration) return 0;
+        const pct = Math.max(0, Math.min(100, Number(seek.value) || 0));
+        return duration * pct / 100;
+    }
+
+    function onSeekInput() {
         seeking = true;
         const duration = Number.isFinite(video.duration) ? video.duration : 0;
-        if (duration) video.currentTime = duration * Number(seek.value) / 100;
+        const target = getSeekTarget(duration);
+        time.textContent = `${formatTime(target)} / ${formatTime(duration)}`;
+        player.classList.add('mobile-fullscreen-chrome-visible');
+        clearTimeout(chromeTimer);
+        chromeTimer = setTimeout(hideChrome, 6500);
+    }
+
+    function onSeekCommit() {
+        const duration = Number.isFinite(video.duration) ? video.duration : 0;
+        if (duration) video.currentTime = getSeekTarget(duration);
         seeking = false;
         update();
         showChrome();
+    }
+
+    function onSeekCancel() {
+        if (!seeking) return;
+        seeking = false;
+        update();
     }
 
     function onFullscreenControl(event) {
@@ -253,7 +276,10 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
         moreTimer = setTimeout(() => { moreTimer = null; art.setting.show = open; }, 0);
         showChrome();
     });
-    seek.addEventListener('input', onSeek);
+    seek.addEventListener('input', onSeekInput);
+    seek.addEventListener('change', onSeekCommit);
+    seek.addEventListener('touchcancel', onSeekCancel);
+    seek.addEventListener('pointercancel', onSeekCancel);
     player.addEventListener('click', onFullscreenControl, true);
     player.addEventListener('touchstart', onStart, {passive: true, capture: true});
     player.addEventListener('touchmove', onMove, {passive: false, capture: true});
@@ -276,6 +302,10 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
             clearTimeout(moreTimer);
             video.style.filter = '';
             player.classList.remove('mobile-fullscreen-interaction', 'mobile-fullscreen-chrome-visible');
+            seek.removeEventListener('input', onSeekInput);
+            seek.removeEventListener('change', onSeekCommit);
+            seek.removeEventListener('touchcancel', onSeekCancel);
+            seek.removeEventListener('pointercancel', onSeekCancel);
             player.removeEventListener('touchstart', onStart, true);
             player.removeEventListener('click', onFullscreenControl, true);
             player.removeEventListener('touchmove', onMove, true);

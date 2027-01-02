@@ -43,6 +43,18 @@ function isAuthReady() {
     return isAuthReadyForApp();
 }
 
+function isUiAuthBlocked() {
+    return !isAuthReadyForApp();
+}
+
+function resolvePasswordAppPath(relPath) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function') {
+        return window.SourceUtils.resolveAppPath(relPath);
+    }
+    const rel = String(relPath ?? '').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    return rel ? `/${rel}` : '/';
+}
+
 function whenAuthReady(callback) {
     if (typeof callback !== 'function') return;
     let called = false;
@@ -91,7 +103,7 @@ function emitAuthReady() {
 
 async function checkSession() {
     try {
-        const response = await fetch('/api/auth/status', {
+        const response = await fetch(resolvePasswordAppPath('api/auth/status'), {
             method: 'GET',
             credentials: 'same-origin',
             cache: 'no-store'
@@ -524,7 +536,7 @@ function requireAuth(options = {}) {
  */
 async function verifyPassword(password, { emitEvent = true } = {}) {
     try {
-        const response = await fetch('/api/auth/login', {
+        const response = await fetch(resolvePasswordAppPath('api/auth/login'), {
             method: 'POST',
             credentials: 'same-origin',
             headers: {
@@ -698,7 +710,7 @@ function clearSensitiveViews(options) {
 async function logoutPassword(options = {}) {
     const showModal = options?.showModal !== false;
     try {
-        await fetch('/api/auth/logout', {
+        await fetch(resolvePasswordAppPath('api/auth/logout'), {
             method: 'POST',
             credentials: 'same-origin'
         });
@@ -740,6 +752,7 @@ window.waitForPasswordReady = waitForPasswordReady;
 window.getAuthState = getAuthState;
 window.isAuthReadyForApp = isAuthReadyForApp;
 window.isAuthReady = isAuthReady;
+window.isUiAuthBlocked = isUiAuthBlocked;
 window.clearSensitiveViews = clearSensitiveViews;
 window.handleAuthExpired = handleAuthExpired;
 
@@ -767,7 +780,7 @@ function loadJsSha256Fallback() {
         }
         const prevSha256 = window.sha256;
         const script = document.createElement('script');
-        script.src = '/libs/sha256.min.js';
+        script.src = resolvePasswordAppPath('libs/sha256.min.js');
         script.async = true;
         const cleanup = () => {
             script.onload = null;
@@ -928,7 +941,13 @@ function hasActiveSearchForDoubanSuppress() {
     try {
         const loc = window.location;
         const pathname = String(loc?.pathname || '');
-        if (pathname.startsWith('/s=') && decodeURIComponent(pathname.slice(3)).trim()) {
+        const basePath = typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function'
+            ? window.SourceUtils.getAppBasePath(loc)
+            : '/';
+        const relPath = basePath !== '/' && pathname.startsWith(basePath)
+            ? `/${pathname.slice(basePath.length)}`
+            : pathname;
+        if (relPath.startsWith('/s=') && decodeURIComponent(relPath.slice(3)).trim()) {
             return true;
         }
         const searchStr = String(loc?.search || '');

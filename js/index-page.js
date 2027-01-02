@@ -1,13 +1,12 @@
 // 页面加载后显示弹窗脚本
 document.addEventListener('DOMContentLoaded', function() {
     const isAuthReady = () => {
-        if (typeof window.isAuthReadyForApp === 'function') {
-            return window.isAuthReadyForApp();
+        if (typeof window.isUiAuthBlocked === 'function') {
+            return !window.isUiAuthBlocked();
         }
-        return !(
-            window.isPasswordRequired?.()
-            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
-        );
+        return typeof window.isAuthReadyForApp === 'function'
+            ? window.isAuthReadyForApp()
+            : true;
     };
 
     const runAfterAuthReady = (callback) => {
@@ -43,14 +42,13 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // 鉴权完成前不弹出使用声明，避免覆盖登录弹窗；关闭后再通知新手引导/iOS 提示串行展示
     const isDisclaimerVisible = (modal) => {
+        if (typeof window.SourceUtils?.isElementVisible === 'function') {
+            return window.SourceUtils.isElementVisible(modal);
+        }
         if (typeof window.isElementVisible === 'function') {
             return window.isElementVisible(modal);
         }
-        if (!modal || modal.hidden) return false;
-        const inlineDisplay = modal.style?.display;
-        if (inlineDisplay === 'none') return false;
-        if (inlineDisplay) return true;
-        return !modal.classList?.contains?.('hidden');
+        return false;
     };
 
     let disclaimerFlowFinished = false;
@@ -101,8 +99,23 @@ document.addEventListener('DOMContentLoaded', function() {
     runAfterAuthReady(showDisclaimerIfNeeded);
 
     // URL搜索参数处理脚本
+    const resolveIndexAppPath = relPath => {
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function') {
+            return window.SourceUtils.resolveAppPath(relPath);
+        }
+        const rel = String(relPath ?? '').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+        return rel ? `/${rel}` : '/';
+    };
+    const rawPath = String(window.location.pathname || '');
+    const appBase = typeof window !== 'undefined' && typeof window.SourceUtils?.getAppBasePath === 'function'
+        ? window.SourceUtils.getAppBasePath(window.location)
+        : '/';
+    const path = appBase !== '/' && rawPath.startsWith(appBase)
+        ? `/${rawPath.slice(appBase.length)}`
+        : (appBase !== '/' && `${rawPath}/` === appBase ? '/' : rawPath);
+
     // 首先检查是否是播放URL格式 (/watch 开头的路径)
-    if (window.location.pathname.startsWith('/watch')) {
+    if (path.startsWith('/watch')) {
         // 播放URL，不做额外处理，watch.html会处理重定向
         return;
     }
@@ -166,7 +179,6 @@ document.addEventListener('DOMContentLoaded', function() {
     };
     
     // 检查页面路径中的搜索参数 (格式: /s=keyword)
-    const path = window.location.pathname;
     const searchPrefix = '/s=';
     
     if (path.startsWith(searchPrefix)) {
@@ -205,7 +217,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 window.history.replaceState(
                     { search: searchQuery }, 
                     `搜索: ${searchQuery} - LibreTV`, 
-                    `/s=${encodeURIComponent(searchQuery)}`
+                    resolveIndexAppPath(`s=${encodeURIComponent(searchQuery)}`)
                 );
             } catch (e) {
                 console.error('更新浏览器历史失败:', e);

@@ -205,10 +205,14 @@
 
     function isFocusTargetVisible(element) {
         if (!element || element.isConnected === false) return false;
-        if (typeof window !== 'undefined' && typeof window.isElementVisible === 'function') {
+        const checker = typeof window !== 'undefined'
+            && (typeof window.SourceUtils?.isElementVisible === 'function'
+                ? window.SourceUtils.isElementVisible
+                : (typeof window.isElementVisible === 'function' ? window.isElementVisible : null));
+        if (checker) {
             let node = element;
             while (node && node.nodeType !== 9) {
-                if (!window.isElementVisible(node)) return false;
+                if (!checker(node)) return false;
                 node = node.parentElement;
             }
             return true;
@@ -446,10 +450,19 @@
         return null;
     }
 
+    function formatMediaTime(seconds, { padMinutes = false, round = false } = {}) {
+        const numeric = Number(seconds);
+        if (!Number.isFinite(numeric) || numeric < 0) return padMinutes ? '00:00' : '0:00';
+        const total = Math.max(0, round ? Math.round(numeric) : Math.floor(numeric));
+        const hours = Math.floor(total / 3600);
+        const minutes = Math.floor(total / 60) % 60;
+        const remainder = String(total % 60).padStart(2, '0');
+        const minuteText = (hours || padMinutes) ? String(minutes).padStart(2, '0') : String(minutes);
+        return hours ? `${hours}:${minuteText}:${remainder}` : `${minuteText}:${remainder}`;
+    }
+
     function formatClock(seconds) {
-        const total = Math.max(0, Math.round(Number(seconds) || 0));
-        const minutes = Math.floor(total / 60);
-        return `${minutes}:${String(total % 60).padStart(2, '0')}`;
+        return formatMediaTime(seconds, { round: true });
     }
 
     // ---- Next-episode preload: warm the HTTP cache with the playlist and first segment ----
@@ -457,13 +470,17 @@
         const lines = String(text || '').split(/\r?\n/).map(line => line.trim());
         const baseOrigin = getBaseOrigin();
         const proxiedBase = parseProxyUrl(baseUrl);
+        const rawProxyPrefix = typeof window !== 'undefined' && typeof window.SourceUtils?.resolveAppPath === 'function'
+            ? window.SourceUtils.resolveAppPath('proxy/')
+            : '/proxy/';
+        const proxyPrefix = rawProxyPrefix.endsWith('/') ? rawProxyPrefix : `${rawProxyPrefix}/`;
         const resolve = uri => {
             try {
                 const rawUri = String(uri || '').trim();
                 if (!rawUri) return '';
-                if (proxiedBase && !rawUri.startsWith('/proxy/') && !/^https?:\/\//i.test(rawUri)) {
+                if (proxiedBase && !parseProxyUrl(rawUri) && !rawUri.startsWith(proxyPrefix) && !rawUri.startsWith('/proxy/') && !/^https?:\/\//i.test(rawUri)) {
                     const absoluteTarget = new URL(rawUri, proxiedBase.targetUrl).toString();
-                    return `/proxy/${encodeURIComponent(absoluteTarget)}`;
+                    return `${proxyPrefix}${encodeURIComponent(absoluteTarget)}`;
                 }
                 const resolvedBase = new URL(baseUrl, baseOrigin);
                 return new URL(rawUri, resolvedBase).toString();
@@ -861,6 +878,7 @@
         writeSkipMarks,
         effectiveEndTime,
         skipAction,
+        formatMediaTime,
         formatClock,
         preloadTargets,
         preloadEpisode,
