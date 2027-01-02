@@ -3,7 +3,7 @@ import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
+import { launchSmokeBrowser, loginSmokeContext } from './smoke-helpers.mjs';
 const configSource = await readFile(new URL('../js/config.js', import.meta.url), 'utf8');
 const migrationVersionMatch = configSource.match(/const\s+DEFAULT_API_MIGRATION_VERSION\s*=\s*['"]([^'"]+)['"]/);
 if (!migrationVersionMatch) {
@@ -14,11 +14,10 @@ const mediaDir = await mkdtemp(join(tmpdir(), 'libretv-media-'));
 execFileSync('ffmpeg', ['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=size=640x360:rate=25','-f','lavfi','-i','sine=frequency=440:sample_rate=44100','-t','40','-c:v','libx264','-preset','ultrafast','-g','50','-c:a','aac','-f','hls','-hls_time','2','-hls_list_size','0',join(mediaDir,'index.m3u8')]);
 const base = process.env.LIBRETV_BASE_URL || 'http://127.0.0.1:8080';
 const password = process.env.LIBRETV_TEST_PASSWORD || 'browser-test-only';
-const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless:true,args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
+const browser = await launchSmokeBrowser({args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
 async function scenario({mobile=false, series=false, history=false, ambiguous=false, failure=false, unmapped=false, adult=false, historyEntry=false, manualSwitch=false, allfail=false, slowCategory=false}) {
  const context=await browser.newContext({serviceWorkers:'block',viewport:mobile?{width:390,height:844}:{width:1280,height:900},isMobile:mobile,hasTouch:mobile,userAgent:mobile?'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36':undefined});
- const loginRes=await context.request.post(new URL('/api/auth/login',base).toString(),{data:{password}});
- assert.equal(loginRes.ok(),true,`login failed with HTTP ${loginRes.status()}`);
+ await loginSmokeContext(context,base,password);
  const title=ambiguous?'同名测试':series?'体验测试剧集':'体验测试电影';
  await context.addInitScript(({history,title,series,unmapped,allfail,migrationVersion})=>{
   localStorage.setItem('hasSeenDisclaimer','true');localStorage.setItem('firstRunGuideSeen','true');localStorage.setItem('doubanEnabled','false');
