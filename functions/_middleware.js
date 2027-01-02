@@ -56,13 +56,20 @@ function isEnvInjectedHtmlPath(pathname, decodedPath) {
   return ENV_INJECTED_HTML_PATH_SET.has(pathname) || isSearchRoute(pathname, decodedPath);
 }
 
-function isAllowedApiPath(pathname, decodedPath) {
+const ALLOWED_STEALTH_AUTH_PATHS = Object.freeze(new Set([
+  '/api/auth/status',
+  '/api/auth/login',
+  '/api/auth/logout'
+]));
+
+function isAllowedApiPath(pathname, decodedPath, { stealthMode = false } = {}) {
   if (hasUnsafePathSequence(pathname, decodedPath)) {
     return false;
   }
   const matches = value => (
-    value === '/api/auth' ||
-    value.startsWith('/api/auth/') ||
+    (stealthMode
+      ? ALLOWED_STEALTH_AUTH_PATHS.has(value)
+      : (value === '/api/auth' || value.startsWith('/api/auth/'))) ||
     value === '/api/v1' ||
     value.startsWith('/api/v1/')
   );
@@ -113,7 +120,7 @@ export async function onRequest(context) {
       } catch {
         return notFoundResponse(request, parsedUrl);
       }
-      if (!isAllowedApiPath(pathname, apiDecoded)) {
+      if (!isAllowedApiPath(pathname, apiDecoded, { stealthMode })) {
         return notFoundResponse(request, parsedUrl);
       }
       return next();

@@ -22,10 +22,10 @@ import {
 import { loadPoster } from './poster.mjs';
 import { M3U8_CONTENT_TYPE } from './hls-rewrite.mjs';
 import { buildQueryPath, combineSignal } from './http-utils.mjs';
+import { MIN_API_KEY_LENGTH, isStealthApiHidden } from './runtime-policy.mjs';
 import { PLAYLIST_TOTAL_TIMEOUT_MS, loadPlaylist } from './stream.mjs';
 import { guide, openapi } from './docs.mjs';
 
-const MIN_KEY_LENGTH = 16;
 const MAX_EXCLUDE_LENGTH = 400;
 const FIRST_PLAYABLE_BUDGET_MS = 6000;
 const isHlsUrl = url => /\.m3u8(\?|$)/i.test(String(url || ''));
@@ -386,20 +386,28 @@ async function play(params, { fetchText, signal }) {
 
     let ownTooHigh = null;
     let ownFailed = false;
+    let probeBudgetMs = FIRST_PLAYABLE_BUDGET_MS;
     // 自己这条线路可用且满足 max_height 时直接返回，切下一集更快；
     // 显式 id 为直链视频文件（如 .mp4）且未被 exclude 时直接快路径返回，不再触发跨站 12s 搜索；
     // 超出 max_height 时记为备选并继续查其他线路，避免提前返回高码率版本；
-    // 失败时不塞回 lines，避免对同一条失效 m3u8 二次抓取。
+    // 失败时不塞回 lines，避免对同一条失效 m3u8 二次抓取；并与备选线路探测共享单份总预算。
     if (!excluded.has(params.id)) {
       if (!isHlsUrl(episodes[at].url)) {
         return playback({ item: own, episodes, at, verified: false, stream: null }, params, excluded);
       }
-      const ready = await firstPlayable([{ item: own, episodes, at }], params, fetchText, signal);
+      const ownProbeStartedAt = Date.now();
+      const ready = await firstPlayable([{ item: own, episodes, at }], params, fetchText, signal, {
+        budgetMs: probeBudgetMs
+      });
+      probeBudgetMs = Math.max(0, probeBudgetMs - Math.max(0, Date.now() - ownProbeStartedAt));
       if (ready?.verified) {
         if (fitsHeight(ready, params.max_height)) return playback(ready, params, excluded);
         ownTooHigh = ready;
       } else {
         ownFailed = true;
+      }
+      if (ownFailed && probeBudgetMs <= 0) {
+        return playback({ item: own, episodes, at, verified: false, stream: null }, params, excluded);
       }
     }
 
@@ -433,7 +441,9 @@ async function play(params, { fetchText, signal }) {
     const lines = extractAlternativeLines(found);
 
     if (lines.length) {
-      const chosen = await firstPlayable(lines, params, fetchText, signal);
+      const chosen = probeBudgetMs > 0
+        ? await firstPlayable(lines, params, fetchText, signal, { budgetMs: probeBudgetMs })
+        : { ...lines[0], verified: false, stream: null };
       if (chosen?.verified && fitsHeight(chosen, params.max_height)) {
         return playback(chosen, params, excluded);
       }
@@ -504,7 +514,11 @@ function isTimeoutFailure(error, budgetSignal, outerSignal) {
 async function firstPlayable(lines, params, fetchText, outerSignal, { budgetMs = FIRST_PLAYABLE_BUDGET_MS } = {}) {
   const tooHigh = [];
   const startedAt = Date.now();
-  const effectiveBudgetMs = Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : FIRST_PLAYABLE_BUDGET_MS;
+  const effectiveBudgetMs = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : FIRST_PLAYABLE_BUDGET_MS;
+  if (effectiveBudgetMs <= 0) {
+    if (outerSignal?.aborted) throw outerSignal.reason || new DOMException('Aborted', 'AbortError');
+    return { ...lines[0], verified: false, stream: null };
+  }
   const budget = combineSignal(effectiveBudgetMs, outerSignal);
   try {
     for (let start = 0; start < Math.min(lines.length, 8); start += 4) {
@@ -598,7 +612,7 @@ function buildSwitchLinePath(itemId, info, episodes, at, extra, nextExclude) {
 function playback({ item, episodes, at, stream, verified }, params, excluded) {
   const itemId = catalog.idOf(item);
   const { url } = episodes[at];
-  const hls = /\.m3u8(\?|$)/i.test(url);
+  const hls = isHlsUrl(url);
   const extra = { max_height: params.max_height };
   const episode = index => episodes[index] && { index: index + 1, name: episodes[index].name || `第${index + 1}集` };
   const link = index => episodes[index] ? { ...episode(index), play_path: buildQueryPath('/play', { id: itemId, index: index + 1, ...extra }) } : null;
@@ -714,6 +728,15 @@ async function similar(params, { fetchText, signal }) {
         : '检查片名或带上 year 重试，也可以先用 browse 或 charts 拿到 douban_id';
       throw new ApiError(404, 'not_found', msg, hint);
     }
+    if (result?.ambiguous) {
+      throw new ApiError(
+        409,
+        'needs_choice',
+        `豆瓣上找到 ${result.candidates.length} 部同名《${params.title}》`,
+        '把候选念给用户确认，再请求选中候选的 similar_path 或传 douban_id',
+        { candidates: result.candidates }
+      );
+    }
     return result;
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -761,6 +784,15 @@ async function info(params, { fetchText, signal }) {
         : '检查片名或带上 year 重试，也可以传 douban_id';
       throw new ApiError(404, 'not_found', msg, hint);
     }
+    if (result?.ambiguous) {
+      throw new ApiError(
+        409,
+        'needs_choice',
+        `豆瓣上找到 ${result.candidates.length} 部同名《${params.title}》`,
+        '把候选念给用户确认，再请求选中候选的 info_path 或传 douban_id',
+        { candidates: result.candidates }
+      );
+    }
     return result;
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -777,8 +809,8 @@ async function digest(value) {
 }
 
 async function authorize(request, url, apiKey, stealthMode = false) {
-  if (apiKey.length < MIN_KEY_LENGTH) {
-    throw new ApiError(503, 'api_disabled', 'API 没有开启', `在服务器上把环境变量 API_KEY 设为至少 ${MIN_KEY_LENGTH} 位的随机字符串`);
+  if (apiKey.length < MIN_API_KEY_LENGTH) {
+    throw new ApiError(503, 'api_disabled', 'API 没有开启', `在服务器上把环境变量 API_KEY 设为至少 ${MIN_API_KEY_LENGTH} 位的随机字符串`);
   }
   // 网址会留在日志和历史记录里：key 出现在网址里就拒绝，即使请求头也是对的
   for (const [name, value] of url.searchParams) {
@@ -802,7 +834,7 @@ async function authorize(request, url, apiKey, stealthMode = false) {
 export async function handleApi(request, { apiKey = '', fetchText, fetchBinary, signal, stealthMode = false } = {}) {
   const reqSignal = signal ?? request.signal;
   const trimmedKey = String(apiKey).trim();
-  if (stealthMode && trimmedKey.length < MIN_KEY_LENGTH) {
+  if (isStealthApiHidden(stealthMode, trimmedKey)) {
     return new Response('Not Found', {
       status: 404,
       headers: {

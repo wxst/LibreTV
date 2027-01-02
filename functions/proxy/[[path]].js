@@ -7,7 +7,10 @@ import {
 import {
     applyProxyCorsHeaders,
     combineSignal,
-    isHttpsWebRequest
+    isHttpsWebRequest,
+    isValidProbeRange,
+    sanitizeUrlForLog,
+    waitRetryBackoff
 } from '../../server-api/http-utils.mjs';
 import {
     DROPPED_PROXY_HEADERS,
@@ -69,25 +72,6 @@ const RETRY_BACKOFF_MAX_MS = 300;
 const MAX_TRANSIENT_RETRIES = 1;
 const ENCODER = new TextEncoder();
 
-function waitRetryBackoff(signal, minMs = RETRY_BACKOFF_MIN_MS, maxMs = RETRY_BACKOFF_MAX_MS) {
-    if (signal?.aborted) {
-        return Promise.reject(Object.assign(new Error('请求已取消'), { name: 'AbortError' }));
-    }
-    const span = Math.max(0, maxMs - minMs);
-    const delayMs = minMs + Math.floor(Math.random() * (span + 1));
-    return new Promise((resolve, reject) => {
-        const onAbort = () => {
-            clearTimeout(timer);
-            reject(Object.assign(new Error('请求已取消'), { name: 'AbortError' }));
-        };
-        const timer = setTimeout(() => {
-            signal?.removeEventListener('abort', onAbort);
-            resolve();
-        }, delayMs);
-        signal?.addEventListener('abort', onAbort, { once: true });
-    });
-}
-
 function applyProxySecurityHeaders(headers, request, { includeNoStore = false, includeCsp = true } = {}) {
     return applyBaselineSecurityHeaders(headers, {
         isHttps: isHttpsWebRequest(request),
@@ -101,10 +85,8 @@ function isWithinKvLimit(text) {
     return typeof text === 'string' && ENCODER.encode(text).byteLength <= MAX_KV_BYTES;
 }
 
-function isUncacheableInKv(upstreamHeaders, contentType, finalUrl = '') {
-    if (isNoStoreContentType(contentType) || isLikelyApiUrl(finalUrl)) return true;
-    const cacheControl = upstreamHeaders?.get?.('cache-control') || '';
-    return resolveKvCacheTtl(cacheControl, { maxTtl: DEFAULT_CACHE_TTL, minTtl: MIN_CACHE_TTL }) < MIN_CACHE_TTL;
+function isUncacheableInKv(contentType, finalUrl = '') {
+    return isNoStoreContentType(contentType) || isLikelyApiUrl(finalUrl);
 }
 
 function once(fn) {
@@ -496,7 +478,7 @@ export async function onRequest(context) {
         };
 
         try {
-            logDebug(`开始直接请求: ${targetUrl}`);
+            logDebug(`开始直接请求: ${sanitizeUrlForLog(targetUrl)}`);
             let fetched = null;
             for (let attempt = 0; ; attempt++) {
                 const result = await safeFetch(targetUrl, buildUpstreamHeaders(), method);
@@ -508,8 +490,8 @@ export async function onRequest(context) {
                 ) {
                     result.cleanup();
                     await result.response.body?.cancel?.().catch(() => {});
-                    logDebug(`上游返回瞬态 ${result.response.status}，退避后重试 (${attempt + 1}/${MAX_TRANSIENT_RETRIES}): ${result.finalUrl}`);
-                    await waitRetryBackoff(request.signal);
+                    logDebug(`上游返回瞬态 ${result.response.status}，退避后重试 (${attempt + 1}/${MAX_TRANSIENT_RETRIES}): ${sanitizeUrlForLog(result.finalUrl)}`);
+                    await waitRetryBackoff(request.signal, RETRY_BACKOFF_MIN_MS, RETRY_BACKOFF_MAX_MS);
                     continue;
                 }
                 fetched = result;
@@ -521,7 +503,7 @@ export async function onRequest(context) {
                 cleanup();
                 await response.body?.cancel?.().catch(() => {});
                 const contentType = response.headers.get('Content-Type') || '';
-                logDebug(`空体状态码响应: ${response.status} - ${finalUrl}`);
+                logDebug(`空体状态码响应: ${response.status} - ${sanitizeUrlForLog(finalUrl)}`);
                 return { content: null, contentType, responseHeaders: response.headers, isBinary: false, streamDirectly: true, status: response.status, finalUrl };
             }
 
@@ -529,7 +511,7 @@ export async function onRequest(context) {
             if (isUpstreamAuthStatus(response.status)) {
                 cleanup();
                 await response.body?.cancel?.().catch(() => {});
-                logDebug(`上游鉴权响应 ${response.status} 映射为 502 - ${finalUrl}`);
+                logDebug(`上游鉴权响应 ${response.status} 映射为 502 - ${sanitizeUrlForLog(finalUrl)}`);
                 const err = new Error(`上游返回 HTTP ${response.status}`);
                 err.status = 502;
                 throw err;
@@ -539,7 +521,7 @@ export async function onRequest(context) {
 
             // 对齐 server.mjs：非 401/407 的 4xx 透传状态码（由 createResponse 补齐 no-store、内容类型净化与安全头）
             if (response.status >= 400 && response.status < 500) {
-                logDebug(`透传上游 4xx 状态码: ${response.status} ${response.statusText} - ${finalUrl}`);
+                logDebug(`透传上游 4xx 状态码: ${response.status} ${response.statusText} - ${sanitizeUrlForLog(finalUrl)}`);
                 if (method === 'HEAD') {
                     cleanup();
                     await response.body?.cancel?.().catch(() => {});
@@ -552,7 +534,7 @@ export async function onRequest(context) {
             if (!response.ok) {
                 cleanup();
                 await response.body?.cancel?.().catch(() => {});
-                logDebug(`请求失败: ${response.status} ${response.statusText} - ${finalUrl}`);
+                logDebug(`请求失败: ${response.status} ${response.statusText} - ${sanitizeUrlForLog(finalUrl)}`);
                 const err = new Error(`上游返回 HTTP ${response.status}`);
                 err.status = 502;
                 throw err;
@@ -562,14 +544,14 @@ export async function onRequest(context) {
             if (method === 'HEAD') {
                 cleanup();
                 await response.body?.cancel?.().catch(() => {});
-                logDebug(`HEAD 请求成功: ${finalUrl}, Content-Type: ${contentType}`);
+                logDebug(`HEAD 请求成功: ${sanitizeUrlForLog(finalUrl)}, Content-Type: ${contentType}`);
                 return { content: null, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
 
             // Range 或非 200 响应直接流式透传 response.body，避免 128 MB Worker OOM，并在流完成/取消时释放 signal 监听。
             if (Boolean(rangeHeader) || response.status !== 200) {
                 const content = wrapStreamWithCleanup(response.body, cleanup);
-                logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=true`);
+                logDebug(`请求成功: ${sanitizeUrlForLog(finalUrl)}, Content-Type: ${contentType}, stream=true`);
                 return { content, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
 
@@ -580,7 +562,7 @@ export async function onRequest(context) {
                     err.status = 502;
                     throw err;
                 }
-                logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=true`);
+                logDebug(`请求成功: ${sanitizeUrlForLog(finalUrl)}, Content-Type: ${contentType}, stream=true`);
                 return { content: response.body, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
 
@@ -711,7 +693,7 @@ export async function onRequest(context) {
                         }
                     }
                     content += decoder.decode();
-                    logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=false (sniffed M3U8)`);
+                    logDebug(`请求成功: ${sanitizeUrlForLog(finalUrl)}, Content-Type: ${contentType}, stream=false (sniffed M3U8)`);
                     return { content, contentType, responseHeaders: response.headers, isBinary: false, streamDirectly: false, status: response.status, finalUrl };
                 } finally {
                     stopBodyGuard();
@@ -725,7 +707,7 @@ export async function onRequest(context) {
                 if (!reachedEof) await reader.cancel('invalid m3u8').catch(() => {});
                 try { reader.releaseLock(); } catch {}
                 cleanup();
-                logDebug(`上游声明为 M3U8 但前缀嗅探非 #EXTM3U: ${finalUrl}`);
+                logDebug(`上游声明为 M3U8 但前缀嗅探非 #EXTM3U: ${sanitizeUrlForLog(finalUrl)}`);
                 const err = new Error('上游响应不是有效的 M3U8 播放列表');
                 err.status = 502;
                 throw err;
@@ -733,13 +715,13 @@ export async function onRequest(context) {
 
             stopBodyGuard();
             const passthrough = createPrefixPassthroughStream(prefixChunks, reader, reachedEof, cleanup);
-            logDebug(`请求成功: ${finalUrl}, Content-Type: ${contentType}, stream=true`);
+            logDebug(`请求成功: ${sanitizeUrlForLog(finalUrl)}, Content-Type: ${contentType}, stream=true`);
             return { content: passthrough, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
         } catch (error) {
             if (error?.status === 403 || error?.status === 413 || error?.status === 502) {
                 throw error;
             }
-            logDebug(`请求彻底失败: ${targetUrl}: ${error.message}`);
+            logDebug(`请求彻底失败: ${sanitizeUrlForLog(targetUrl)}: ${error.message}`);
             const err = new Error('上游资源请求失败');
             err.status = 502;
             throw err;
@@ -755,7 +737,7 @@ export async function onRequest(context) {
             preserveDataUriAttributes: true,
             requireHeader: true,
             onRewrite: DEBUG_ENABLED
-                ? ({ kind, original, resolved }) => logDebug(`处理 ${kind} URI: 原始='${original}', 绝对='${resolved}'`)
+                ? ({ kind, original, resolved }) => logDebug(`处理 ${kind} URI: 原始='${original.includes('://') ? sanitizeUrlForLog(original) : original.split('?')[0]}', 绝对='${sanitizeUrlForLog(resolved)}'`)
                 : null
         });
     }
@@ -763,7 +745,7 @@ export async function onRequest(context) {
     try {
         const parsedTarget = parseProxyTargetPath(url.pathname);
         if (!parsedTarget.ok) {
-            logDebug(`无效的代理请求路径: ${url.pathname}`);
+            logDebug(`无效的代理请求路径: ${parsedTarget.rawUrl ? sanitizeUrlForLog(parsedTarget.rawUrl) : '[invalid-path]'}`);
             if (parsedTarget.reason === 'not_found') {
                 return createResponse(errorText('页面未找到', 'Not Found'), 404, { 'Cache-Control': 'no-store' });
             }
@@ -782,8 +764,7 @@ export async function onRequest(context) {
         // 测速探针最多读取 2 MiB，不进入常规缓存，流式硬限字节数透传上游响应。
         if (url.searchParams.get('probe') === '1') {
             const range = request.headers.get('Range') || '';
-            const rangeEnd = /^bytes=0-(\d+)$/.exec(range);
-            if (!rangeEnd || Number(rangeEnd[1]) >= PROBE_MAX_BYTES) {
+            if (!isValidProbeRange(range, PROBE_MAX_BYTES)) {
                 return createResponse(errorText('无效的测速范围', 'Bad Request'), 400, { 'Cache-Control': 'no-store' });
             }
             const probeHeaders = new Headers({
@@ -799,7 +780,7 @@ export async function onRequest(context) {
                 if (error?.status === 403 || error?.status === 413 || error?.status === 502) {
                     throw error;
                 }
-                logDebug(`测速探针请求失败: ${targetUrl}: ${error.message}`);
+                logDebug(`测速探针请求失败: ${sanitizeUrlForLog(targetUrl)}: ${error.message}`);
                 const err = new Error('上游资源请求失败');
                 err.status = 502;
                 throw err;
@@ -808,7 +789,7 @@ export async function onRequest(context) {
             if (isUpstreamAuthStatus(upstream.status)) {
                 cleanup();
                 await upstream.body?.cancel?.().catch(() => {});
-                logDebug(`测速探针上游返回 ${upstream.status}，映射为 502: ${targetUrl}`);
+                logDebug(`测速探针上游返回 ${upstream.status}，映射为 502: ${sanitizeUrlForLog(targetUrl)}`);
                 return createResponse(errorText('上游资源请求失败', 'Bad Gateway'), 502, { 'Cache-Control': 'no-store' });
             }
             const responseHeaders = new Headers({
@@ -827,7 +808,7 @@ export async function onRequest(context) {
         }
 
         const rangeHeader = request.headers.get('Range') || '';
-        logDebug(`收到代理请求: ${targetUrl}`);
+        logDebug(`收到代理请求: ${sanitizeUrlForLog(targetUrl)}`);
 
         const cacheKey = await kvCacheKey('proxy_raw', targetUrl);
         const kvNamespace = !rangeHeader && !isHead && !isLikelyApiUrl(targetUrl) ? (env.LIBRETV_PROXY_KV || null) : null;
@@ -837,7 +818,7 @@ export async function onRequest(context) {
             try {
                 const cachedDataJson = await kvNamespace.get(cacheKey);
                 if (cachedDataJson) {
-                    logDebug(`[缓存命中] 原始内容: ${targetUrl}`);
+                    logDebug(`[缓存命中] 原始内容: ${sanitizeUrlForLog(targetUrl)}`);
                     cachedData = JSON.parse(cachedDataJson);
                 }
             } catch (kvError) {
@@ -869,7 +850,7 @@ export async function onRequest(context) {
         const textM3u8Candidate = !isHead && !isBinary && !streamDirectly && !rangeHeader;
         const payloadIsM3u8 = textM3u8Candidate && isM3u8Payload(content);
         if (textM3u8Candidate && isM3u8ContentType(contentType) && !payloadIsM3u8) {
-            logDebug(`上游声明为 M3U8 但内容非 #EXTM3U: ${finalUrl}`);
+            logDebug(`上游声明为 M3U8 但内容非 #EXTM3U: ${sanitizeUrlForLog(finalUrl)}`);
             return createResponse(errorText('上游资源请求失败', 'Bad Gateway'), 502, { 'Cache-Control': 'no-store' });
         }
 
@@ -878,7 +859,7 @@ export async function onRequest(context) {
             payloadIsM3u8 &&
             status === 200 &&
             !isBinary && kvNamespace &&
-            !isUncacheableInKv(responseHeaders, contentType, finalUrl) &&
+            !isUncacheableInKv(contentType, finalUrl) &&
             kvTtl >= MIN_CACHE_TTL
         ) {
             const headersToCache = {};
@@ -899,18 +880,18 @@ export async function onRequest(context) {
                     kvNamespace.put(cacheKey, serialized, { expirationTtl: kvTtl }),
                     cacheKey
                 );
-                logDebug(`已将原始内容写入缓存 (TTL=${kvTtl}s): ${targetUrl}`);
+                logDebug(`已将原始内容写入缓存 (TTL=${kvTtl}s): ${sanitizeUrlForLog(targetUrl)}`);
             } else {
-                logDebug(`响应体超过 KV 缓存上限，跳过写入: ${targetUrl}`);
+                logDebug(`响应体超过 KV 缓存上限，跳过写入: ${sanitizeUrlForLog(targetUrl)}`);
             }
         }
 
         if (payloadIsM3u8) {
-            logDebug(`内容是 M3U8，开始处理: ${finalUrl}`);
+            logDebug(`内容是 M3U8，开始处理: ${sanitizeUrlForLog(finalUrl)}`);
             return createM3u8Response(rewriteProxyM3u8(finalUrl, content), upstreamCacheControl, finalUrl);
         }
 
-        logDebug(`内容不是 M3U8 (类型: ${contentType})，直接返回: ${finalUrl}`);
+        logDebug(`内容不是 M3U8 (类型: ${contentType})，直接返回: ${sanitizeUrlForLog(finalUrl)}`);
         const finalHeaders = new Headers(responseHeaders);
         const hasEncoding = hasNonIdentityEncoding(finalHeaders.get('content-encoding'));
         finalHeaders.delete('Content-Encoding');

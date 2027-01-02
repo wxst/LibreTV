@@ -116,10 +116,19 @@ export function getEnvProxyUrl(targetUrl) {
   }
 }
 
-function buildProxyAuthHeader(proxyUrl) {
-  if (!proxyUrl.username && !proxyUrl.password) return null;
-  const user = decodeURIComponent(proxyUrl.username || '');
-  const pass = decodeURIComponent(proxyUrl.password || '');
+function safeDecodeProxyCredential(value) {
+  if (!value) return '';
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function buildProxyAuthHeader(proxyUrl) {
+  if (!proxyUrl?.username && !proxyUrl?.password) return null;
+  const user = safeDecodeProxyCredential(proxyUrl.username || '');
+  const pass = safeDecodeProxyCredential(proxyUrl.password || '');
   return `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
 }
 

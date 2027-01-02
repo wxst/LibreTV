@@ -69,11 +69,25 @@ export function episodesOf(item) {
 }
 
 const RESOLUTION_TAG_RE = /(?<!\d)(?:(?:360|480|720|1080|1440|2160)[pi]|[248]k|(?:60|120)fps)(?![a-z0-9])/gi;
+const PART_QUALIFIER_PAREN_RE = /[(\[【]\s*([上中下前后])(?:[篇集部半卷期])?\s*[)\]】]/;
+const PART_QUALIFIER_SUFFIX_RE = /(?:第\s*\d+\s*[集期话回章节幕辑]?|\d+\s*[集期话回章节幕辑]?|[\s\-_])([上中下前后])(?:[篇集部半卷期])?(?=$|[\s(\[【])/;
 
 export function episodeNumber(name) {
   const value = String(name || '').normalize('NFKC').replace(RESOLUTION_TAG_RE, ' ');
   const match = /第\s*(\d+)/.exec(value) || /^\D*(\d+)\D*$/.exec(value);
   return match ? Number(match[1]) : null;
+}
+
+function episodePartQualifier(name) {
+  const value = String(name || '')
+    .normalize('NFKC')
+    .replace(RESOLUTION_TAG_RE, ' ')
+    .replace(/[(\[【]\s*[)\]】]/g, ' ')
+    .trim();
+  const parenMatch = PART_QUALIFIER_PAREN_RE.exec(value);
+  if (parenMatch) return parenMatch[1];
+  const suffixMatch = PART_QUALIFIER_SUFFIX_RE.exec(value);
+  return suffixMatch ? suffixMatch[1] : null;
 }
 
 // 返回下标，找不到返回 -1。各资源站的分集命名不同（"01"、"第1集"、"第5期上"、"20261112"）
@@ -85,9 +99,27 @@ export function findEpisode(episodes, wanted) {
   const key = name => String(name).normalize('NFKC').replace(/\s+/g, '').toLowerCase();
   const exact = episodes.findIndex(entry => key(entry.name) === key(value));
   if (exact >= 0) return exact;
+  // 归一化前导零与括号，处理 "第1期下" <-> "第01期下" / "第1期(下)" 跨源对齐
+  const looseKey = name => key(name).replace(/[()[\]【】]/g, '').replace(/(?<!\d)0+(\d)/g, '$1');
+  const normalizedExact = episodes.findIndex(entry => looseKey(entry.name) === looseKey(value));
+  if (normalizedExact >= 0) return normalizedExact;
+
   const number = episodeNumber(value);
   if (number === null) return -1;
+  const wantedQualifier = episodePartQualifier(value);
   const numbers = episodes.map(entry => episodeNumber(entry.name));
+
+  if (wantedQualifier) {
+    return episodes.findIndex(
+      (entry, idx) => numbers[idx] === number && episodePartQualifier(entry.name) === wantedQualifier
+    );
+  }
+
+  // 请求未带分部限定词时，优先匹配无分部限定词的同集号，否则回退首个同集号
+  const plainMatch = episodes.findIndex(
+    (entry, idx) => numbers[idx] === number && episodePartQualifier(entry.name) === null
+  );
+  if (plainMatch >= 0) return plainMatch;
   const found = numbers.indexOf(number);
   if (found >= 0) return found;
   // 名字里是正常集数却没有这一集：确实没有。名字是日期、画质之类时才按顺序数
@@ -227,9 +259,18 @@ export function getCachedItem(id) {
   });
 }
 
-export async function getItem(id, fetchText, signal) {
-  const { source, vodId } = parseId(id);
-  const list = await querySource(source, { ids: vodId }, fetchText, signal);
+export async function getItem(id, fetchText, signal, { bypassCache = false } = {}) {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+  const parsed = parseId(id);
+  if (!parsed) return null;
+  if (!bypassCache) {
+    const cached = getCachedItem(id);
+    if (cached) return cached;
+  }
+  const { source, vodId } = parsed;
+  const list = await querySource(source, { ids: vodId }, fetchText, signal, { bypassCache });
   return list.find(item => String(item.vod_id) === vodId) || null;
 }
 
@@ -245,7 +286,9 @@ function toExcludedSet(excluded) {
 async function queryAll(codes, title, fetchText, outerSignal, options = {}) {
   const wanted = normalizeTitle(title);
   const excludedSet = toExcludedSet(options?.excluded);
+  const targetKind = options?.kind || null;
   const targetYear = Number(options?.year) || 0;
+  const yearSlack = Number(options?.yearSlack) || 0;
   const resolvedGraceMs = typeof options?.graceMs === 'number' && Number.isFinite(options.graceMs) && options.graceMs >= 0
     ? options.graceMs
     : GRACE;
@@ -259,10 +302,10 @@ async function queryAll(codes, title, fetchText, outerSignal, options = {}) {
         || String(item.vod_sub || '').split(/[,，/]/).some(sub => normalizeTitle(sub) === wanted)
       ));
     if (!nameOk) return false;
-    if (resolvedGraceMs === 0 && targetYear) {
+    if (targetKind && SearchFilter.kindOf(item) !== targetKind) return false;
+    if (targetYear) {
       const entryYear = Number(SearchFilter.yearOf(item));
-      const slack = options.yearSlack || 0;
-      if (!entryYear || Math.abs(entryYear - targetYear) > slack) return false;
+      if (!entryYear || Math.abs(entryYear - targetYear) > yearSlack) return false;
     }
     return true;
   };
