@@ -657,6 +657,107 @@ test('v1.10.10 P1-09: manual() aborts discovery only for candidate clicks and fa
   assert.equal(fetchCalled, 0);
 });
 
+test('v1.10.10 P1-09: manual() during an in-flight stuck select() keeps prepare() alive for candidate click and stop() exits', async () => {
+  const [configSrc, apiSrc, qpSrc] = await Promise.all([
+    read('js/config.js'),
+    read('js/api.js'),
+    read('js/quick-play.js')
+  ]);
+
+  function makeInFlightEnv(initialSearch) {
+    const statusText = makeEl('statusText');
+    const statusPanel = makeEl('quickPlayStatus', { hidden: true });
+    statusPanel.registerChild('[data-quick-status]', statusText);
+    const choices = makeEl('quickPlayChoices', { hidden: true });
+    const titleEl = makeEl('videoTitle');
+    let location = new URL(`https://example.com/player.html${initialSearch}`);
+    const detailCalls = [];
+    const sandbox = {
+      window: {},
+      URL,
+      URLSearchParams,
+      Response,
+      Headers,
+      Request,
+      console: { log() {}, warn() {}, error() {} },
+      AbortController,
+      location,
+      history: { replaceState(_s, _t, u) { location = new URL(u); sandbox.location = location; } },
+      localStorage: makeStorage({ selectedAPIs: JSON.stringify(['a', 'b']) }),
+      document: {
+        getElementById(id) {
+          if (id === 'quickPlayStatus') return statusPanel;
+          if (id === 'quickPlayChoices') return choices;
+          if (id === 'videoTitle') return titleEl;
+          return null;
+        },
+        createElement: tag => makeEl(tag)
+      },
+      getApiSearchContext: source => ({ apiBaseUrl: `https://${source}.example/api` }),
+      setTimeout,
+      clearTimeout,
+      fetch: async (url, init = {}) => {
+        const decoded = decodeURIComponent(String(url));
+        if (decoded.includes('ids=')) {
+          const id = decoded.includes('ids=1') ? '1' : '2';
+          detailCalls.push({ id, abortedAtStart: Boolean(init.signal?.aborted) });
+          if (id === '1') {
+            return await new Promise((_resolve, reject) => {
+              init.signal?.addEventListener('abort', () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                reject(err);
+              }, { once: true });
+            });
+          }
+          return makeResponse(JSON.stringify({
+            list: [{ vod_id: '2', vod_name: '潜伏', vod_year: '2009', type_name: '国产剧', vod_play_from: 'hls', vod_play_url: '第1集$https://cdn.example/b.m3u8' }]
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        const isA = decoded.includes('a.example');
+        return makeResponse(JSON.stringify({
+          list: isA
+            ? [{ vod_id: '1', vod_name: '潜伏', vod_year: '2009', type_name: '国产剧' }]
+            : [{ vod_id: '2', vod_name: '潜伏', vod_year: '2009', type_name: '国产剧' }]
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+    };
+    sandbox.window = sandbox;
+    sandbox.window.ProxyAuth = { addAuthToProxyUrl: async u => u };
+    vm.createContext(sandbox);
+    vm.runInContext(configSrc, sandbox);
+    sandbox.window.extendAPISites({ a: { name: 'A', api: 'https://a.example/api' }, b: { name: 'B', api: 'https://b.example/api' } });
+    vm.runInContext(apiSrc, sandbox);
+    vm.runInContext(qpSrc, sandbox);
+    return { sandbox, choices, detailCalls };
+  }
+
+  // In-flight stuck select(id=1) -> manual() -> click candidate B (id=2) -> second detail request succeeds & prepare() returns true
+  const env = makeInFlightEnv('?quick=1&title=潜伏&year=2009&kind=tv&source=a&id=1');
+  const prepPromise = env.sandbox.window.QuickPlay.prepare();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(env.detailCalls, [{ id: '1', abortedAtStart: false }]);
+
+  env.sandbox.window.QuickPlay.manual();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const candB = env.choices.children.find(btn => btn.textContent.includes('B'));
+  assert.ok(candB, 'expected candidate B button in #quickPlayChoices');
+  candB.click();
+  const ok = await prepPromise;
+  assert.equal(ok, true, 'prepare() must stay alive after manual() interrupts stuck select() and succeed on candidate click');
+  assert.deepEqual(env.detailCalls, [
+    { id: '1', abortedAtStart: false },
+    { id: '2', abortedAtStart: false }
+  ]);
+
+  // External stop() during stuck select(id=1) terminates prepare() with false
+  const stoppedEnv = makeInFlightEnv('?quick=1&title=潜伏&year=2009&kind=tv&source=a&id=1');
+  const stoppedPromise = stoppedEnv.sandbox.window.QuickPlay.prepare();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  stoppedEnv.sandbox.window.QuickPlay.stop();
+  assert.equal(await stoppedPromise, false);
+});
+
 // ---------------------------------------------------------------------------
 // P2-08: diagnostics.js queues reruns and validates first 512B of proxy probe
 // ---------------------------------------------------------------------------
@@ -680,7 +781,7 @@ test('v1.10.10 P2-08: renderDiagnostics queues passwordVerified/force and getPro
     TextDecoder,
     setTimeout,
     clearTimeout,
-    navigator: {},
+    navigator: { serviceWorker: {} },
     location: { search: '' },
     escapeHtmlAttr: s => String(s),
     document: {
@@ -732,9 +833,74 @@ test('v1.10.10 P2-08: renderDiagnostics queues passwordVerified/force and getPro
     assert.equal(els['proxy-status'].className, `diagnostic-item ${expectedClass}`, label);
   }
 
-  // Concurrent queue: passwordVerified arrives while first proxy probe is stuck
+  // Concurrent queue: passwordVerified (WITHOUT force) arrives while first proxy probe is stuck
   authed = true;
   proxyCall = 0;
+  abortSeen = 0;
+  els['proxy-status'].className = 'diagnostic-item diagnostic-warn';
+  els['pwa-status'].className = 'diagnostic-item diagnostic-warn';
+  els['source-status'].className = 'diagnostic-item diagnostic-warn';
+  const freshSandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    URL,
+    URLSearchParams,
+    AbortController,
+    TextDecoder,
+    setTimeout,
+    clearTimeout,
+    navigator: { serviceWorker: {} },
+    location: { search: '' },
+    escapeHtmlAttr: s => String(s),
+    document: {
+      addEventListener() {},
+      getElementById: id => els[id] || null
+    },
+    fetch: async (url, init = {}) => {
+      if (String(url).startsWith('/proxy/')) {
+        const idx = proxyCall++;
+        const spec = proxyResponses[idx] || proxyResponses.at(-1);
+        if (spec.waitForAbort) {
+          return await new Promise((resolve, reject) => {
+            init.signal?.addEventListener('abort', () => {
+              abortSeen++;
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            }, { once: true });
+            spec.resolve = () => resolve(makeResponse(spec.body, spec));
+          });
+        }
+        return makeResponse(spec.body, spec);
+      }
+      return makeResponse('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+  };
+  freshSandbox.window = freshSandbox;
+  freshSandbox.checkSession = async () => ({ configured: true, authenticated: authed });
+  freshSandbox.waitForPasswordReady = async () => {};
+  freshSandbox.API_SITES = { s1: { name: 'S1', api: 'https://s1.example/api' } };
+  freshSandbox.loadSourceHealthReport = () => null;
+  vm.createContext(freshSandbox);
+  vm.runInContext(diagSrc, freshSandbox);
+
+  proxyResponses = [
+    { waitForAbort: true, body: '{"code":1,"list":[]}', headers: { 'Content-Type': 'application/json' } },
+    { body: '{"code":1,"list":[]}', headers: { 'Content-Type': 'application/json' } }
+  ];
+  const np1 = freshSandbox.renderDiagnostics({ fromEvent: 'DOMContentLoaded' });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const np2 = freshSandbox.renderDiagnostics({ fromEvent: 'passwordVerified' });
+  await Promise.all([np1, np2]);
+  assert.equal(abortSeen, 1, 'non-force passwordVerified interrupts stale proxy probe');
+  assert.equal(proxyCall, 2, 'non-force passwordVerified must NOT skip after interrupted pass 1');
+  assert.equal(els['proxy-status'].className, 'diagnostic-item diagnostic-ok');
+  assert.equal(els['pwa-status'].className, 'diagnostic-item diagnostic-warn');
+  assert.match(els['pwa-status'].innerHTML, /PWA 元数据正常/);
+  assert.match(els['source-status'].innerHTML, /尚未生成源健康报告/);
+
+  // Concurrent queue: force refresh also re-runs
+  proxyCall = 0;
+  abortSeen = 0;
   const firstProbe = { waitForAbort: true, body: '{"code":1,"list":[]}', headers: { 'Content-Type': 'application/json' } };
   proxyResponses = [firstProbe, { body: '{"code":1,"list":[]}', headers: { 'Content-Type': 'application/json' } }];
   const p1 = sandbox.renderDiagnostics({ fromEvent: 'DOMContentLoaded' });

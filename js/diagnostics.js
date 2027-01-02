@@ -224,7 +224,6 @@ async function runDiagnosticsPass(options, seq) {
     if (!force && options?.fromEvent === 'passwordVerified' && lastDiagnosticsAuthKey === authKey) {
         return;
     }
-    lastDiagnosticsAuthKey = authKey;
     setDiagnosticStatus('password-status', '密码保护', password.state, password.detail);
 
     const proxy = await getProxyDiagnostic(password.state === 'ok');
@@ -237,6 +236,7 @@ async function runDiagnosticsPass(options, seq) {
 
     const source = getSourceDiagnostic();
     setDiagnosticStatus('source-status', '源健康', source.state, source.detail);
+    lastDiagnosticsAuthKey = authKey;
     window.renderSourceHealthSummary?.();
 }
 

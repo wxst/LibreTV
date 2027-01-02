@@ -1218,7 +1218,7 @@
             event.stopPropagation();
             if (undo()) window.showToast?.('已恢复到调整前的资源站选择', 'info');
         });
-        if (outcome?.changed && mode !== 'manual') window.showToast?.(text, 'success');
+        if (outcome?.changed && mode !== 'manual' && text) window.showToast?.(text, 'success');
     }
 
     async function runBenchmarkFromButton(button) {
