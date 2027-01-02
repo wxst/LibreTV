@@ -314,18 +314,18 @@ function createMiniDocument(byId = new Map()) {
 }
 
 // ---------------------------------------------------------------------------
-// V22: passwordModal z-[80], CSS fallback, TV activeLayer ordering, logout cancel
+// V22: passwordModal z-[10010], CSS fallback, TV activeLayer ordering, logout cancel
 // ---------------------------------------------------------------------------
 test('V22: passwordModal sits above z-70 dialogs, tv-mode orders dialogs before #modal, logout cancels speed checks', async () => {
   const indexHtml = await readProjectFile('index.html');
   const diagHtml = await readProjectFile('diagnostics.html');
   const stylesCss = await readProjectFile('css/styles.css');
 
-  assert.match(indexHtml, /id="passwordModal"[^>]*z-\[80\]/);
+  assert.match(indexHtml, /id="passwordModal"[^>]*z-\[10010\]/);
   assert.doesNotMatch(indexHtml, /id="passwordModal"[^>]*z-\[65\]/);
-  assert.match(diagHtml, /id="passwordModal"[^>]*z-\[80\]/);
+  assert.match(diagHtml, /id="passwordModal"[^>]*z-\[10010\]/);
   assert.doesNotMatch(diagHtml, /id="passwordModal"[^>]*z-\[65\]/);
-  assert.match(stylesCss, /#passwordModal\s*\{[^}]*z-index:\s*80\s*;/);
+  assert.match(stylesCss, /#passwordModal\s*\{[^}]*z-index:\s*10010\s*;/);
 
   const modal = createMiniElement('div', 'modal');
   const firstRunGuide = createMiniElement('div', 'firstRunGuideModal', { classes: ['first-run-guide'] });

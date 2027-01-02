@@ -119,8 +119,22 @@
             outerSignal?.removeEventListener?.('abort', onOuterAbort);
         }
     }
+    function createAbortError() {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        return err;
+    }
+
+    function resetDetailController(session) {
+        if (!session) return null;
+        session.detailController?.abort?.();
+        const controller = new AbortController();
+        session.detailController = controller;
+        return controller;
+    }
+
     async function discover(session) {
-        const signal = session.abortController?.signal;
+        const signal = session.discoverController?.signal;
         const selected = read('selectedAPIs', DEFAULT_SELECTED_APIS);
         const protectedContent = typeof window.isYellowFilterEnabled === 'function'
             ? window.isYellowFilterEnabled()
@@ -179,6 +193,7 @@
         if (typeof window.fetchVodDetail === 'function') {
             detail = await window.fetchVodDetail(item.source_code, item.vod_id, { signal: outerSignal, timeoutMs: 8000 });
         } else {
+            if (outerSignal?.aborted) throw createAbortError();
             const params = getDetailApiParamsForSource(item.source_code);
             if (!params) throw new Error('API配置无效');
             const controller = new AbortController();
@@ -213,7 +228,8 @@
     }
     async function select(item, session, resume = session.history) {
         const token = requestToken;
-        const detail = await detailFor(item, session.abortController?.signal);
+        const detailController = resetDetailController(session);
+        const detail = await detailFor(item, detailController?.signal);
         if (token !== requestToken) throw new Error('已改为手动选择');
         let index = resume?.singleMovie && detail.episodes.length === 1 ? 0 : episodeIndex(detail, item, resume);
         if (index < 0 && session.preparing) {
@@ -267,7 +283,7 @@
         if (params.get('quick') !== '1') return true;
         if (state?.preparing) return false;
         const request = Object.fromEntries(['title', 'year', 'kind', 'id', 'source'].map(key => [key, params.get(key) || '']));
-        const session = { request, items: [], history: findHistory(read('viewingHistory', []), request), preparing: true, manual: false, played: false, retries: 0, tried: new Set(), abortController: new AbortController() };
+        const session = { request, items: [], history: findHistory(read('viewingHistory', []), request), preparing: true, manual: false, played: false, retries: 0, tried: new Set(), discoverController: new AbortController(), detailController: null };
         state = session;
         setStatus('正在寻找播放资源…');
         const videoTitleEl = document.getElementById('videoTitle');
@@ -327,11 +343,12 @@
                 if (error?.status === 401) {
                     session.manual = true;
                     session.preparing = false;
-                    session.abortController?.abort();
+                    session.discoverController?.abort();
+                    session.detailController?.abort();
                     setStatus('登录已过期，请重新验证');
                     return false;
                 }
-                if (error?.name === 'AbortError' || session.abortController?.signal?.aborted) {
+                if (error?.name === 'AbortError' || session.detailController?.signal?.aborted) {
                     if (!session.manual) {
                         session.manual = true;
                         setStatus('已取消自动选择，请选择资源或返回首页');
@@ -340,7 +357,7 @@
                     return false;
                 }
                 await session.discovery;
-                if (session.abortController?.signal?.aborted) {
+                if (session.detailController?.signal?.aborted) {
                     session.preparing = false;
                     return false;
                 }
@@ -357,7 +374,8 @@
         requestToken++;
         if (state) {
             state.manual = true;
-            state.abortController?.abort();
+            state.discoverController?.abort();
+            state.detailController?.abort();
         }
     }
     function manual() {
@@ -438,7 +456,7 @@
             hasPlayed = true;
             if (state) {
                 state.played = true;
-                state.abortController?.abort();
+                state.discoverController?.abort();
             }
             clearTimeout(startupTimer);
             setStatus('播放中');
