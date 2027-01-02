@@ -474,9 +474,30 @@ function buildVodApiUrl(baseUrl, params = {}) {
     const hashIdx = rawBase.indexOf('#');
     const withoutHash = hashIdx >= 0 ? rawBase.slice(0, hashIdx) : rawBase;
     const hash = hashIdx >= 0 ? rawBase.slice(hashIdx) : '';
-    const sep = withoutHash.includes('?') ? (/[?&]$/.test(withoutHash) ? '' : '&') : '?';
-    const qs = entries.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
-    return `${withoutHash}${sep}${qs}${hash}`;
+    const qIdx = withoutHash.indexOf('?');
+    const pathPart = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+    const existing = qIdx >= 0 ? parseVodQueryEntries(withoutHash.slice(qIdx + 1)) : [];
+    const overrideMap = new Map(entries);
+    const appliedKeys = new Set();
+    const merged = [];
+    for (const [key, value] of existing) {
+        if (!overrideMap.has(key)) {
+            merged.push([key, value]);
+        } else if (!appliedKeys.has(key)) {
+            appliedKeys.add(key);
+            merged.push([key, overrideMap.get(key)]);
+        }
+    }
+    for (const [key, value] of overrideMap.entries()) {
+        if (!appliedKeys.has(key)) {
+            appliedKeys.add(key);
+            merged.push([key, value]);
+        }
+    }
+    const qs = merged
+        .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+        .join('&');
+    return `${pathPart}?${qs}${hash}`;
 }
 
 const SourceUtils = {

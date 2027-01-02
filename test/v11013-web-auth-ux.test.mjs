@@ -100,7 +100,17 @@ function extractFunction(src, name) {
   const marker = src.indexOf(`function ${name}(`);
   assert.ok(marker >= 0, `Could not find function ${name}`);
   const asyncPrefix = src.slice(Math.max(0, marker - 6), marker) === 'async ' ? marker - 6 : marker;
-  let i = src.indexOf('{', marker);
+  const parenOpen = src.indexOf('(', marker);
+  let pDepth = 0;
+  let parenClose = parenOpen;
+  for (; parenClose < src.length; parenClose++) {
+    if (src[parenClose] === '(') pDepth++;
+    else if (src[parenClose] === ')') {
+      pDepth--;
+      if (pDepth === 0) break;
+    }
+  }
+  let i = src.indexOf('{', parenClose);
   let depth = 0;
   for (; i < src.length; i++) {
     if (src[i] === '{') depth++;
@@ -885,4 +895,120 @@ test('v1.10.13 P2 #16: tv-mode back() delegates to AppCast.closePanel, shortcutH
   assert.equal(runBack({ byId: { disclaimerModal: discEl }, notifyDisclaimer: () => { disclaimerClosed++; } }), true);
   assert.equal(discEl.style.display, 'none');
   assert.equal(disclaimerClosed, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 10. Verifier #461 regressions: benchmark catch authExpired, aborted toast,
+//     and buildVodApiUrl relative-URL query merging
+// ---------------------------------------------------------------------------
+test('v1.10.13 verifier #461: benchmark catch rethrows authExpired, aborted skips toast, buildVodApiUrl merges relative query params', async () => {
+  const [configSrc, healthSrc] = await Promise.all([read('js/config.js'), read('js/source-health.js')]);
+
+  // 1) Relative URL & no-URL fallback replace overlapping query params and preserve #hash
+  for (const withUrl of [true, false]) {
+    const cfgSandbox = {
+      console: { log() {}, warn() {}, error() {} },
+      URL: withUrl ? URL : undefined,
+      URLSearchParams: withUrl ? URLSearchParams : undefined
+    };
+    cfgSandbox.window = cfgSandbox;
+    vm.createContext(cfgSandbox);
+    vm.runInContext(configSrc, cfgSandbox);
+    const merged = cfgSandbox.window.SourceUtils.buildVodApiUrl(
+      '/api/vod?token=1&ac=list&tag=a&tag=b#top',
+      { ac: 'videolist', wd: '三体' }
+    );
+    assert.equal(merged, `/api/vod?token=1&ac=videolist&tag=a&tag=b&wd=${encodeURIComponent('三体')}#top`);
+  }
+
+  // 2) probeBenchmarkSource search-loop catch rethrows authExpired even with null signal,
+  //    and manual benchmark button suppresses "测速完成" toast when aborted/auth-blocked
+  let authed = true;
+  let fetchCalls = 0;
+  const toasts = [];
+  const benchBtn = makeEl('sourceBenchmarkButton');
+  benchBtn.textContent = '开始测速';
+  const healthSandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    URL, URLSearchParams, AbortController, TextDecoder, TextEncoder,
+    performance: { now: () => 5 },
+    localStorage: makeStorage({ selectedAPIs: JSON.stringify(['s1', 's2']) }),
+    navigator: { onLine: true, connection: { saveData: true } },
+    location: { origin: 'https://tv.example' },
+    document: {
+      readyState: 'complete',
+      addEventListener() {},
+      getElementById: id => (id === 'sourceBenchmarkButton' ? benchBtn : null),
+      querySelectorAll: () => []
+    },
+    setTimeout, clearTimeout,
+    isAuthReadyForApp: () => authed,
+    showToast: (msg, type) => toasts.push({ msg, type }),
+    getApiSearchContext: id => ({ apiBaseUrl: `https://${id}.example/api` }),
+    fetchVodApiJson: async () => {
+      fetchCalls++;
+      authed = false;
+      throw new Error('HTTP 401');
+    }
+  };
+  healthSandbox.window = healthSandbox;
+  vm.createContext(healthSandbox);
+  vm.runInContext(configSrc, healthSandbox);
+  healthSandbox.window.extendAPISites({
+    s1: { name: 'S1', api: 'https://s1.example/api' },
+    s2: { name: 'S2', api: 'https://s2.example/api' }
+  });
+  vm.runInContext(healthSrc, healthSandbox);
+
+  const probeSandbox = {
+    performance: { now: () => 5 },
+    Date, Error, String, Array,
+    API_CONFIG: { search: { path: '?ac=videolist&wd=', headers: {} } },
+    BENCHMARK_PROBE_QUERIES: ['繁花'],
+    BENCHMARK_PROBE_TIMEOUT_MS: 8000,
+    FORBIDDEN: /forbid/i,
+    UNREACHABLE: '无法访问',
+    benchmarkAbortController: { abort() { abortedByProbe++; } },
+    isAdultSource: () => false,
+    isAuthBlocked: () => !authed,
+    buildVodApiUrl: cfgUrl => cfgUrl,
+    linkBenchmarkSignal: () => ({ signal: null, dispose() {} }),
+    firstEpisodeUrl: () => '',
+    window: {
+      getApiSearchContext: id => ({ apiBaseUrl: `https://${id}.example/api` }),
+      fetchVodApiJson: async () => {
+        fetchCalls++;
+        authed = false;
+        throw new Error('HTTP 401');
+      }
+    }
+  };
+  let abortedByProbe = 0;
+  vm.createContext(probeSandbox);
+  vm.runInContext(extractFunction(healthSrc, 'probeBenchmarkSource'), probeSandbox);
+  await assert.rejects(
+    () => probeSandbox.probeBenchmarkSource('s1', { signal: null, light: true }),
+    err => err?.authExpired === true
+  );
+  assert.equal(fetchCalls, 1);
+  assert.equal(abortedByProbe, 1);
+
+  // Manual benchmark button click when aborted by auth expiry emits zero "测速完成" toast
+  authed = true;
+  fetchCalls = 0;
+  toasts.length = 0;
+  benchBtn.click();
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(toasts.length, 0, `expected no toast on auth-aborted benchmark, got ${JSON.stringify(toasts)}`);
+  assert.equal(fetchCalls, 1, 'benchmark should stop after first 401 throw without hitting s2');
+  assert.equal(vm.runInContext('Boolean(window.SourceBenchmark)', healthSandbox), true);
+  // Also confirm summaryText returns '' when outcome.aborted is true
+  const sumSandbox = {
+    sites: () => ({}),
+    isYellowFilterOn: () => true,
+    sourceName: id => id
+  };
+  vm.createContext(sumSandbox);
+  vm.runInContext(extractFunction(healthSrc, 'summaryText'), sumSandbox);
+  assert.equal(sumSandbox.summaryText({ aborted: true, changed: false }, 'manual'), '');
 });

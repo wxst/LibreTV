@@ -1094,6 +1094,13 @@
                 lastForbidden = FORBIDDEN.test(String(data?.msg || ''));
             }
         } catch (error) {
+            if (error?.authExpired || isAuthBlocked()) {
+                benchmarkAbortController?.abort();
+                if (error?.authExpired) throw error;
+                const authErr = new Error('auth_expired');
+                authErr.authExpired = true;
+                throw authErr;
+            }
             if (signal?.aborted) throw error;
             return { ok: false, reason: UNREACHABLE, at: Date.now() };
         }
@@ -1266,7 +1273,7 @@
     }
 
     function summaryText(outcome, mode) {
-        if (!outcome) return '';
+        if (!outcome || outcome.aborted) return '';
         if (outcome.outage) return mode === 'weekly' ? '' : '当前网络异常，未覆盖原有测速记录。';
         const siteMap = sites();
         const yellowFiltered = isYellowFilterOn();
@@ -1329,7 +1336,9 @@
                 mode: 'manual',
                 onProgress: ({ done, total }) => { button.textContent = `正在测速 ${done}/${total}…`; }
             });
-            window.showToast?.(summaryText(outcome, 'manual') || '测速完成', outcome?.changed ? 'success' : 'info');
+            if (!outcome?.aborted && !isAuthBlocked()) {
+                window.showToast?.(summaryText(outcome, 'manual') || '测速完成', outcome?.changed ? 'success' : 'info');
+            }
         } catch (error) {
             window.showToast?.(`测速失败：${error.message}`, 'error');
         } finally {
