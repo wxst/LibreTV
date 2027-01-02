@@ -727,7 +727,10 @@ test('v1.10.13 P2 #4: filterPlayableWithBudget aborts unneeded slow stragglers w
     checkedTitles.push(wd);
     if (wd === '超时单项') {
       return new Promise((_resolve, reject) => {
+        // Keep the event loop alive like a real in-flight socket until the 2.5s item timeout aborts it
+        const timer = setTimeout(() => reject(new Error('item timeout did not abort')), 3000);
         signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
           reject(Object.assign(new Error('item timeout'), { name: 'TimeoutError' }));
         }, { once: true });
       });
