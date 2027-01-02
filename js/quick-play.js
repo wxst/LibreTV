@@ -157,7 +157,14 @@
             button.type = 'button';
             const version = versions ? '' : window.LibreExperience?.versionLabel(item) || '';
             button.textContent = `${info.title} · ${info.year || '年份未知'} · ${info.kind === 'tv' ? '剧集' : info.kind === 'movie' ? '电影' : '类型待确认'}${versions ? '' : ' · ' + name(item.source_code)}${version ? ' · ' + version : ''}`;
-            button.onclick = () => { session.forced = item; session.choiceResolve?.(item); };
+            button.onclick = () => {
+                if (session.choiceResolve) {
+                    session.forced = item;
+                    session.choiceResolve(item);
+                } else {
+                    open({ title: info.title || session.request.title, year: info.year, kind: info.kind, source: item.source_code, id: item.vod_id });
+                }
+            };
             list.appendChild(button);
         }
         if (!items.length) list.textContent = session.done ? '没有找到匹配资源，可返回首页手动搜索。' : '正在搜索候选资源…';
@@ -182,7 +189,9 @@
                 const response = await fetch(`/api/detail?id=${encodeURIComponent(item.vod_id)}${params}`, { signal: controller.signal });
                 if (response.status === 401) {
                     window.handleAuthExpired?.();
-                    throw new Error('登录已过期，请重新验证');
+                    const err = new Error('登录已过期，请重新验证');
+                    err.status = 401;
+                    throw err;
                 }
                 if (!response.ok) throw new Error('详情获取失败');
                 detail = await response.json();
@@ -307,7 +316,26 @@
                 session.preparing = false;
                 return Boolean(selection);
             } catch (error) {
+                if (error?.status === 401) {
+                    session.manual = true;
+                    session.preparing = false;
+                    session.abortController?.abort();
+                    setStatus('登录已过期，请重新验证');
+                    return false;
+                }
+                if (error?.name === 'AbortError' || session.manual) {
+                    if (!session.manual) {
+                        session.manual = true;
+                        setStatus('已取消自动选择，请选择资源或返回首页');
+                    }
+                    session.preparing = false;
+                    return false;
+                }
                 await session.discovery;
+                if (session.manual || session.abortController?.signal?.aborted) {
+                    session.preparing = false;
+                    return false;
+                }
                 const untried = session.items.filter(candidate => !session.tried.has(`${candidate.source_code}:${candidate.vod_id}`));
                 item = window.LibreExperience?.chooseCandidate(untried, session.request, read('viewingHistory', [])) || untried[0];
                 if (session.retries >= 2 || session.manual) item = null;

@@ -153,18 +153,15 @@
         if (!item.source_code && window.SourceAvailability) {
             const request = { title, year, kind, isWanted: () => button.isConnected };
             window.SourceAvailability.check(request).then(available => {
+                if (signal?.aborted || !button.isConnected) return;
                 if (available === false) button.remove();
                 // Douban's generic "no poster yet" picture: show the playable copy's cover instead.
                 else if (available && /doubanio\.com\/f\/|\/pics\/subject\//.test(cover)) {
                     const sourceCover = window.SourceAvailability.coverOf(request);
                     if (sourceCover) {
-                        const prevOnError = image.onerror;
                         image.onerror = () => {
-                            if (typeof prevOnError === 'function') prevOnError();
-                            else {
-                                image.onerror = null;
-                                window.setImagePlaceholder(image, title);
-                            }
+                            image.onerror = null;
+                            window.setImagePlaceholder(image, title);
                         };
                         image.src = sourceCover;
                     }
@@ -531,5 +528,16 @@
         return activeRequest;
     }
 
-    window.PlayerRecommendations = {load, logic: {doubanId, doubanScore, relatedList, fallbackFilter}};
+    function abort() {
+        activeRequestId++;
+        activeKey = '';
+        if (activeRequestGuard) {
+            activeRequestGuard.abort();
+            activeRequestGuard.dispose();
+            activeRequestGuard = null;
+        }
+        activeRequest = null;
+    }
+
+    window.PlayerRecommendations = {load, abort, logic: {doubanId, doubanScore, relatedList, fallbackFilter}};
 })();
