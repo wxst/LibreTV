@@ -1,21 +1,21 @@
 {
   "schema": 1,
   "updatedAt": "2027-01-02",
-  "notes": "修复 Android 9/10 签名校验与 Android 11 权限恢复流程、取消竞态、旧壳隐身站引导、旧 WebView 按钮显隐、TV 焦点与 DLNA 发现阻塞",
+  "notes": "修复子路径更新与下载链接、过期元数据重试死循环、后台/授权超时卡死、WebView 外链/重定向与渲染进程崩溃恢复、Android 15 双倍安全区、预测返回与 DLNA 并发，优化配站滚动/取消与 TV 焦点及导出体验",
   "phone": {
     "applicationId": "io.github.wxst.libretv",
-    "versionCode": 11,
-    "versionName": "1.2.6",
+    "versionCode": 12,
+    "versionName": "1.2.7",
     "path": "/download/LibreTV.apk",
-    "size": 120460,
-    "sha256": "5374a2a6a3a82df1ce8d486ceb5b56a34a6dd25e895d04ce31d8938553c2a83b"
+    "size": 128920,
+    "sha256": "e49ff4f69854f68a74256e95b19ee904f4963d3750747305af272d32db177824"
   },
   "tv": {
     "applicationId": "io.github.wxst.libretv.tv",
-    "versionCode": 11,
-    "versionName": "1.2.6-tv",
+    "versionCode": 12,
+    "versionName": "1.2.7-tv",
     "path": "/download/LibreTV-TV.apk",
-    "size": 129340,
-    "sha256": "497e0d33bb31ef0ceda1fadf60b4e825a32cd4e11c8e127c296994980e13fb8a"
+    "size": 137512,
+    "sha256": "4d6221dab83803e939e657f0482970097f11e5c39bdd1e1dcea15f647113b2cc"
   }
 }

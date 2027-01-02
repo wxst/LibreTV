@@ -619,27 +619,36 @@ test('v1.10.8 theme.css, index.html, ci.yml and README.md include required guard
 
 test('v1.10.8 sync-android-update.mjs validates embedded APK AXML metadata and CLI option values', async t => {
   const gradle = await read('android/app/build.gradle');
-  assert.match(gradle, /\bversionCode\s+11\b/);
-  assert.match(gradle, /\bversionName\s+'1\.2\.6'/);
+  const codeMatch = gradle.match(/\bversionCode\s+(\d+)\b/);
+  const nameMatch = gradle.match(/\bversionName\s+'([^']+)'/);
+  assert.ok(codeMatch && nameMatch, 'android/app/build.gradle should declare versionCode and versionName');
+  const expectedCode = Number(codeMatch[1]);
+  const expectedVersion = nameMatch[1];
+  const manifest = JSON.parse(await read('download/android-update.json'));
+  assert.equal(manifest.phone.versionCode, expectedCode);
+  assert.equal(manifest.phone.versionName, expectedVersion);
+  assert.equal(manifest.tv.versionCode, expectedCode);
+  assert.equal(manifest.tv.versionName, `${expectedVersion}-tv`);
 
   // Real repository APKs (DEFLATE + UTF-16LE AXML)
   const phoneMeta = readApkManifestMetadata(path.join(REPO_ROOT, 'download/LibreTV.apk'));
   const tvMeta = readApkManifestMetadata(path.join(REPO_ROOT, 'download/LibreTV-TV.apk'));
   assert.deepEqual(phoneMeta, {
     packageName: 'io.github.wxst.libretv',
-    versionCode: 11,
-    versionName: '1.2.6'
+    versionCode: expectedCode,
+    versionName: expectedVersion
   });
   assert.deepEqual(tvMeta, {
     packageName: 'io.github.wxst.libretv.tv',
-    versionCode: 11,
-    versionName: '1.2.6-tv'
+    versionCode: expectedCode,
+    versionName: `${expectedVersion}-tv`
   });
 
   const { stdout } = await execFileAsync('node', ['scripts/sync-android-update.mjs', '--check'], {
     cwd: REPO_ROOT
   });
-  assert.match(stdout, /Android update manifest OK: 1\.2\.6 \(versionCode 11,/);
+  const escapedVersion = expectedVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  assert.match(stdout, new RegExp(`Android update manifest OK: ${escapedVersion} \\(versionCode ${expectedCode},`));
 
   // Synthetic valid repo (STORE + UTF-16 phone, DEFLATE + UTF-8 TV)
   const validDir = makeTempRepo({
