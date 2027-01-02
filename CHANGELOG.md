@@ -2,6 +2,19 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.9 - 2027-01-02
+
+### 修复与优化
+
+- **弹幕懒加载增量缓存与防失败/中止污染（`js/danmaku.js`）**：保留 `streamState` 闭包并在芒果/爱奇艺 `loadAround()` 追加分片时为新 `result.raw` 重绑 `incrementalRawMeta`，恢复增量 `thin()` 的 `WeakMap` 缓存；`mgtvEpisodes()`、`fetchQiyiChunks()`（含 404 分支）、`fetchMgtvMinutes()` 与 `pool()` `onEach` 补充 `!signal?.aborted` 与完整成功校验，防止失败或中止请求污染缓存；`parseIqiyiXml()` 复用 `decodeEntities()`。
+- **投屏接收端非 HLS 重试、防误静音与精确 Seek（`js/cast-receiver.js`）**：移除 `onLoadedMetadata` 内过早的 `recovery.progress()`，改为仅在非 HLS 收到 `playing` 且 `timeupdate` 相对恢复点/起播基线实际推进 `>0.5s` 后清零重试计数（`applyNonHlsSeek` 同步更新基线，`error`/`retryNonHls` 重置追踪）；`tryStartCastPlayback()` 复用 `PlayerEnhancements.shouldMuteAfterPlayRejection`（保留独立回退 `NotAllowedError` 判断）；`applyNonHlsSeek()` 移除过早 `applied > 0` 标记，保留 `<= 2s` 容差与 `canplay` 兜底。
+- **下载器 ByteRange 校验、直链流超时重试与面板内取消确认（`js/player-download.js`）**：`parseByteRange()` 拒绝 `length <= 0` 或非法 `start`；`fetchBytes()` 校验范围参数、`Content-Range` 精确匹配、返回字节长度及预检 `signal?.aborted`；`showSaveFilePicker` 直链 MP4 流写补充 15s 连接超时重试、分块读空闲超时、`finally` 安全 `reader.cancel()` 与中止后跳过 `writer.close()`；移除原生 `confirm()` 改为面板内 `继续下载` / `确认取消？` 二次确认按钮，并在无 `showSaveFilePicker` 的 HLS 内存缓冲下载时提示内存占用风险。
+- **源健康请求路由、自定义源隔离与显式空源列表（`js/api.js`、`js/source-health.js`、`js/source-availability.js`）**：`api.js` 标记 `window.__libretvApiFetchInstalled` 且 `handleApiRequest()` 仅在 `source === 'custom'` 时读取自定义源参数；`source-health.js` `fetchApiJson()` 优先经 `fetch()` + 12s `linkSignals` 超时走拦截器（保留旧桩回退），`fetchVodDetail()` 在 `!response.ok` 时解析 JSON `msg` 错误文案；`source-availability.js` `selectedSources()` 保留显式空数组 `[]` 不再回落默认源。
+- **播放器手势、快捷键、`QuickPlay` 与画质增强加固（`js/mobile-fullscreen.js`、`js/player.js`、`js/quick-play.js`、`js/video-enhance.js`）**：移动端全屏长按 3x 的 `touchend`/`touchcancel` 改挂 `playerElement` 与 `window` 捕获阶段并与滑动手势互锁防卡死；顶层模态框可见时屏蔽 `handleKeyboardShortcuts()`，`Escape` 补关弹幕面板，`keyup`/`blur` 无条件复位 `arrowBoostRate` 并清理输入框 `arrowHoldTimer`；`QuickPlay` `detailFor()` 透传 `401` 且回退分支将内部 8s 超时转为 `504`（不与外部中止混淆），`prepare()` 遇 `401`/中止/`manual` 即时退出重试同时保留多版本手选失败后展示报错与展开单源按钮继续选源；`setupVideoEnhance()` 同步 ArtPlayer `setting` 勾选状态，`VideoEnhance.isSupported()` 缓存结果并立即调用 `WEBGL_lose_context.loseContext()` 释放探测上下文。
+- **播放页历史、换源、性能、统计面板与推荐收敛（`js/player.js`、`js/player-stats.js`、`js/player-recommendations.js`、`player.html`）**：`resetCurrentHistoryProgress()` 对齐 `showIdentifier` 匹配，播放结束先清 `saveHistoryTimer` 且非连播时退出 `fullscreenWeb`，`resolvePlayableEpisodeFromDetail()` 透传 `401`；换源弹窗按 `versionRank` 从同源批次择优并过滤已删 `custom_*` 与未知源；节流 `pruneVideoProgressStorage()`，触屏与低配设备跳过第二套 HLS 进度预览实例，清理死函数 `isLandscapeVideo()`；推荐模块补 `signal?.aborted` / `isConnected` 守卫、封面失败直回占位图并暴露 `abort()`（`pagehide` 触发）；统计面板改进焦点归还可见性检测并复用 DOM 行与 `<canvas>`，`player.html` `#modal` 补点击遮罩调用 `closeModal()`。
+- **Web 过滤排序、TV 返回键/抽屉无障碍、首屏就绪与运维脚本（`js/app.js`、`js/password.js`、`js/tv-mode.js`、`js/index-page.js`、`scripts/libretv-update.sh`）**：抽取无副作用 `sortSearchResultsStably()` 在 `search()` 与 `yellowFilterToggle` 切换时统一稳定排序，`saveStringAsFile()` 非原生回退延迟 `1000ms` 调用 `revokeObjectURL()`；`LibreTVBack()` 补关 `.player-stats-panel` 与 `.player-shortcut-help`，`password.js` 与 `tv-mode.js` 抽屉关闭回退分支补齐 `inert`；`index-page.js` `runWhenReady()` 移除固定 `300ms` 延迟改为就绪即执行并短轮询兜底；`scripts/libretv-update.sh` `syntax_check()` 补充校验 `js/customer_site.js`、`js/hls-ad-filter.js`、`js/search-filter.js`、`js/douban-filter.js`，`PORT` 解析对齐 `install-api.sh`（支持前导空白、`export`、引号与端口范围校验）。
+- **回归测试**：新增 `test/v1109-danmaku-stream.test.mjs`、`test/v1109-player-ux.test.mjs`、`test/v1109-web-ops.test.mjs`，并同步 `test/v1103-download-cast.test.mjs`（非 HLS 未实际播放推进时第 2 次重试 `2000ms` 退避）与 `test/v1105-android-bridge.test.mjs`（延迟 `revokeObjectURL`）。
+
 ## 1.10.8 - 2027-01-02
 
 ### 修复与优化
