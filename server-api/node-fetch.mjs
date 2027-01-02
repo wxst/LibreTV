@@ -662,64 +662,15 @@ function readUpstreamBufferBody({ response, destroyTransport, releaseTransport, 
   });
 }
 
-async function readUpstreamTextBody(upstream, options) {
-  const { buffer, url } = await readUpstreamBufferBody(upstream, options);
-  return { body: buffer.toString('utf8'), url };
-}
-
-export async function fetchBinary(url, {
-  timeout = 6000,
-  accept = 'image/webp,image/jpeg,image/png,*/*',
-  referer,
-  signal: outerSignal,
-  maxBytes = 2 * 1024 * 1024,
-  userAgent = USER_AGENT
-} = {}) {
-  const { signal, cleanup: cleanupSignal } = combineSignal(timeout, outerSignal);
-  const cleanups = [];
-  const registerCleanup = fn => cleanups.push(fn);
-  let succeeded = false;
-
-  try {
-    const { buffer, contentType, url: finalUrl, status } = await fetchUpstreamWithRedirects(url, {
-      method: 'GET',
-      headersBuilder: () => ({
-        'User-Agent': userAgent,
-        Accept: accept,
-        ...(referer ? { Referer: referer } : {})
-      }),
-      timeout,
-      signal,
-      registerCleanup,
-      onFinalResponse: upstream => readUpstreamBufferBody(upstream, { signal, maxBytes })
-    });
-    succeeded = true;
-    return {
-      bytes: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
-      contentType,
-      url: finalUrl,
-      status
-    };
-  } finally {
-    cleanupSignal();
-    if (!succeeded) {
-      for (const fn of cleanups.splice(0)) {
-        fn();
-      }
-    } else {
-      cleanups.length = 0;
-    }
-  }
-}
-
-export async function fetchText(url, {
+async function fetchBufferedUpstream(url, {
   timeout,
-  accept = '*/*',
+  accept,
+  acceptEncoding,
   referer,
   signal: outerSignal,
-  maxBytes = MAX_BYTES,
+  maxBytes,
   userAgent = USER_AGENT
-} = {}) {
+}) {
   const { signal, cleanup: cleanupSignal } = combineSignal(timeout, outerSignal);
   const cleanups = [];
   const registerCleanup = fn => cleanups.push(fn);
@@ -731,13 +682,13 @@ export async function fetchText(url, {
       headersBuilder: () => ({
         'User-Agent': userAgent,
         Accept: accept,
-        'Accept-Encoding': 'gzip, deflate, br',
+        ...(acceptEncoding ? { 'Accept-Encoding': acceptEncoding } : {}),
         ...(referer ? { Referer: referer } : {})
       }),
       timeout,
       signal,
       registerCleanup,
-      onFinalResponse: upstream => readUpstreamTextBody(upstream, { signal, maxBytes })
+      onFinalResponse: upstream => readUpstreamBufferBody(upstream, { signal, maxBytes })
     });
     succeeded = true;
     return result;
@@ -751,4 +702,51 @@ export async function fetchText(url, {
       cleanups.length = 0;
     }
   }
+}
+
+export async function fetchBinary(url, {
+  timeout = 6000,
+  accept = 'image/webp,image/jpeg,image/png,*/*',
+  referer,
+  signal,
+  maxBytes = 2 * 1024 * 1024,
+  userAgent = USER_AGENT
+} = {}) {
+  const { buffer, contentType, url: finalUrl, status } = await fetchBufferedUpstream(url, {
+    timeout,
+    accept,
+    referer,
+    signal,
+    maxBytes,
+    userAgent
+  });
+  return {
+    bytes: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
+    contentType,
+    url: finalUrl,
+    status
+  };
+}
+
+export async function fetchText(url, {
+  timeout,
+  accept = '*/*',
+  referer,
+  signal,
+  maxBytes = MAX_BYTES,
+  userAgent = USER_AGENT
+} = {}) {
+  const { buffer, url: finalUrl } = await fetchBufferedUpstream(url, {
+    timeout,
+    accept,
+    acceptEncoding: 'gzip, deflate, br',
+    referer,
+    signal,
+    maxBytes,
+    userAgent
+  });
+  return {
+    body: buffer.toString('utf8'),
+    url: finalUrl
+  };
 }

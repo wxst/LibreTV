@@ -22,9 +22,12 @@
     const FRAME_TOLERANCE = 0.0015; // seconds; playlists round lengths to the microsecond or so
     const MIN_GRID_SHARE = 0.97; // the episode's own segments that must be whole frames
 
-    // Tags that describe only the following segment (or an ad block's init section) and go away with it.
-    const SEGMENT_TAG = /^#(?:EXTINF|EXT-X-BYTERANGE|EXT-X-PROGRAM-DATE-TIME|EXT-X-GAP|EXT-X-MAP)\b/;
+    // Tags that describe only the immediately following segment and go away with it.
+    const SEGMENT_TAG = /^#(?:EXTINF|EXT-X-BYTERANGE|EXT-X-PROGRAM-DATE-TIME|EXT-X-GAP)\b/;
+    // Playlist-level or persistent state tags that must never be absorbed into a single segment's pending list.
+    const PLAYLIST_STATE_TAG = /^#(?:EXTM3U|EXT-X-VERSION|EXT-X-TARGETDURATION|EXT-X-MEDIA-SEQUENCE|EXT-X-DISCONTINUITY-SEQUENCE|EXT-X-PLAYLIST-TYPE|EXT-X-KEY|EXT-X-MAP|EXT-X-INDEPENDENT-SEGMENTS|EXT-X-START|EXT-X-I-FRAMES-ONLY|EXT-X-ENDLIST|EXT-X-BITRATE|EXT-X-DATERANGE)\b/;
     const KEY_TAG = /^#EXT-X-KEY:/;
+    const MAP_TAG = /^#EXT-X-MAP:/;
     const MEDIA_SEQUENCE_TAG = /^#EXT-X-MEDIA-SEQUENCE:\s*(\d+)\s*$/;
     const DISCONTINUITY = /^#EXT-X-DISCONTINUITY\s*$/;
     const IV_MASK_128 = (1n << 128n) - 1n;
@@ -50,6 +53,16 @@
         return { line, method, uri, hasIv, keyFormat, needsExplicitIv };
     }
 
+    function parseMapTag(line) {
+        const attrs = Object.create(null);
+        const raw = line.slice('#EXT-X-MAP:'.length);
+        for (const match of raw.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)) {
+            attrs[match[1]] = match[2];
+        }
+        const uri = attrs.URI !== undefined ? attrs.URI.replace(/^"|"$/g, '') : '';
+        return { line, uri };
+    }
+
     function withExplicitIv(keyLine, seq) {
         return `${keyLine.replace(/,\s*$/, '')},IV=${formatIvHex(seq)}`;
     }
@@ -70,9 +83,20 @@
         return false;
     }
 
-    function isMainHeaderKeyCandidate(key, dominantDir, adDir, baseUrl) {
-        if (!key || key.method === 'NONE' || !key.uri) return false;
-        const rawUri = unwrapProxy(key.uri);
+    function hasMapApplicableEncryption(stateMap) {
+        for (const key of stateMap.values()) {
+            if (!key.method || key.method === 'NONE') continue;
+            // Per RFC 8216 §4.3.2.5, AES-128 on EXT-X-MAP requires an explicit IV;
+            // never expose a fabricated per-segment sequence IV to an init section.
+            if (key.needsExplicitIv) continue;
+            return true;
+        }
+        return false;
+    }
+
+    function isMainHeaderUriCandidate(uri, dominantDir, adDir, baseUrl) {
+        if (!uri) return false;
+        const rawUri = unwrapProxy(uri);
         const rawBase = baseUrl ? unwrapProxy(baseUrl) : undefined;
         let resolved;
         try {
@@ -85,10 +109,10 @@
             return true;
         }
         const slash = resolved.pathname.lastIndexOf('/');
-        const keyDir = resolved.origin + resolved.pathname.slice(0, slash + 1);
-        if (keyDir === dominantDir) return true;
+        const uriDir = resolved.origin + resolved.pathname.slice(0, slash + 1);
+        if (uriDir === dominantDir) return true;
         if (adDir) {
-            if (keyDir === adDir) return false;
+            if (uriDir === adDir) return false;
             try {
                 const adOrigin = new URL(adDir).origin;
                 const dominantOrigin = new URL(dominantDir).origin;
@@ -98,6 +122,16 @@
             } catch {}
         }
         return true;
+    }
+
+    function isMainHeaderKeyCandidate(key, dominantDir, adDir, baseUrl) {
+        if (!key || key.method === 'NONE' || !key.uri) return false;
+        return isMainHeaderUriCandidate(key.uri, dominantDir, adDir, baseUrl);
+    }
+
+    function isMainHeaderMapCandidate(map, dominantDir, adDir, baseUrl) {
+        if (!map || !map.uri) return false;
+        return isMainHeaderUriCandidate(map.uri, dominantDir, adDir, baseUrl);
     }
 
     function parse(text) {
@@ -118,8 +152,13 @@
                 if (line.startsWith('#EXTINF')) {
                     duration = parseFloat(line.slice(line.indexOf(':') + 1)) || 0;
                 }
-                if (pending.length || SEGMENT_TAG.test(line)) pending.push(line);
-                else items.push({ kind: 'tag', line });
+                if (SEGMENT_TAG.test(line)) {
+                    pending.push(line);
+                } else if (pending.length && !PLAYLIST_STATE_TAG.test(line)) {
+                    pending.push(line);
+                } else {
+                    items.push({ kind: 'tag', line });
+                }
                 continue;
             }
             items.push({ kind: 'seg', lines: [...pending, line], uri: line, duration, block });
@@ -132,20 +171,33 @@
 
     function unwrapProxy(value) {
         const raw = String(value || '').trim();
+        if (!raw) return raw;
         const sharedParse = typeof window !== 'undefined' ? window.SourceUtils?.parseProxyUrl : null;
         if (typeof sharedParse === 'function') {
             return sharedParse(raw)?.targetUrl || raw;
         }
+        const decodeProxyTarget = encoded => {
+            if (!encoded) return '';
+            try {
+                const decoded = decodeURIComponent(encoded);
+                return /^https?:\/\//i.test(decoded) ? decoded : '';
+            } catch {
+                return '';
+            }
+        };
         const match = /^\/proxy\/([^?#]+)/.exec(raw);
         if (match) {
-            try { return decodeURIComponent(match[1]); } catch { return raw; }
+            return decodeProxyTarget(match[1]) || raw;
         }
+        const runtimeOrigin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
+            ? location.origin
+            : '';
+        if (!runtimeOrigin) return raw;
         try {
-            const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null') ? location.origin : 'http://localhost';
-            const parsed = new URL(raw, origin);
-            if (parsed.pathname.startsWith('/proxy/') && (typeof location === 'undefined' || !location?.origin || location.origin === 'null' || parsed.origin === location.origin)) {
-                const encoded = parsed.pathname.slice('/proxy/'.length);
-                if (encoded) return decodeURIComponent(encoded);
+            const parsed = new URL(raw, runtimeOrigin);
+            if (parsed.origin === runtimeOrigin && parsed.pathname.startsWith('/proxy/')) {
+                const target = decodeProxyTarget(parsed.pathname.slice('/proxy/'.length));
+                if (target) return target;
             }
         } catch {}
         return raw;
@@ -298,26 +350,74 @@
             const output = [];
             const mainKeys = new Map();
             const emittedKeys = new Map();
-            const pendingKeys = [];
-            const headerFallbackKeys = [];
+            const pendingState = [];
+            const headerFallback = [];
+            let mainMap = null;
+            let emittedMap = null;
+            let emittedMapKeySig = '';
+            let emittedEncrypted = false;
             let emittedSegment = false;
             let pendingDiscontinuity = false;
             let seenAnySegment = false;
             let seenDiscontinuity = false;
             let adDroppedKey = false;
+            let adClearedKey = false;
             let removedSegments = 0;
             let keptSegments = 0;
             let insertedMediaSeq = false;
 
+            const emitNoneKey = (noneLine = '#EXT-X-KEY:METHOD=NONE') => {
+                if (emittedEncrypted || (emittedKeys.size && !(emittedKeys.size === 1 && emittedKeys.get('identity') === noneLine))) {
+                    output.push(noneLine);
+                    emittedKeys.clear();
+                    emittedKeys.set('identity', noneLine);
+                    emittedEncrypted = false;
+                }
+            };
+
+            const emitMapEntry = (map, mapEncrypted) => {
+                const desiredMapKeys = [];
+                if (mapEncrypted) {
+                    for (const [fmt, key] of mainKeys) {
+                        if (!key.method || key.method === 'NONE' || key.needsExplicitIv) continue;
+                        desiredMapKeys.push([fmt, key.line]);
+                    }
+                }
+                const mapKeySig = desiredMapKeys.map(([fmt, line]) => `${fmt}=${line}`).sort().join('\n');
+                if (emittedMap !== map.line || emittedMapKeySig !== mapKeySig) {
+                    if (!desiredMapKeys.length) {
+                        if (emittedEncrypted) emitNoneKey();
+                    } else {
+                        const desiredFmts = new Set(desiredMapKeys.map(([fmt]) => fmt));
+                        let hasStaleActiveFmt = false;
+                        if (emittedEncrypted) {
+                            for (const fmt of emittedKeys.keys()) {
+                                if (!desiredFmts.has(fmt)) {
+                                    hasStaleActiveFmt = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (hasStaleActiveFmt) emitNoneKey();
+                        if (!emittedEncrypted) emittedKeys.clear();
+                        for (const [fmt, line] of desiredMapKeys) {
+                            if (emittedKeys.get(fmt) !== line) {
+                                output.push(line);
+                                emittedKeys.set(fmt, line);
+                                emittedEncrypted = true;
+                            }
+                        }
+                    }
+                    output.push(map.line);
+                    emittedMap = map.line;
+                    emittedMapKeySig = mapKeySig;
+                }
+            };
+
             const emitKeysForSegment = (origSeq, newSeq) => {
                 if (!mainKeys.size) return;
                 if (mainKeys.size === 1 && mainKeys.get('identity')?.method === 'NONE') {
-                    const noneLine = mainKeys.get('identity').line;
-                    if (emittedKeys.size && !(emittedKeys.size === 1 && emittedKeys.get('identity') === noneLine)) {
-                        output.push(noneLine);
-                        emittedKeys.clear();
-                        emittedKeys.set('identity', noneLine);
-                    }
+                    emitNoneKey(mainKeys.get('identity').line);
                     adDroppedKey = false;
                     return;
                 }
@@ -327,8 +427,10 @@
                         ? withExplicitIv(key.line, origSeq)
                         : key.line;
                     if (emittedKeys.get(fmt) !== desired || adDroppedKey) {
+                        if (!emittedEncrypted) emittedKeys.clear();
                         output.push(desired);
                         emittedKeys.set(fmt, desired);
+                        emittedEncrypted = true;
                     }
                 }
                 adDroppedKey = false;
@@ -337,7 +439,11 @@
             for (const item of items) {
                 if (item.kind === 'tag') {
                     if (KEY_TAG.test(item.line)) {
-                        pendingKeys.push(parseKeyTag(item.line));
+                        pendingState.push({ type: 'key', key: parseKeyTag(item.line) });
+                        continue;
+                    }
+                    if (MAP_TAG.test(item.line)) {
+                        pendingState.push({ type: 'map', map: parseMapTag(item.line), origClearedByAd: adClearedKey });
                         continue;
                     }
                     if (MEDIA_SEQUENCE_TAG.test(item.line)) {
@@ -354,23 +460,35 @@
                     pendingDiscontinuity = true;
                 } else if (found.adBlocks.has(item.block)) {
                     const isPreRollHeader = !seenAnySegment && !seenDiscontinuity && item.block === 0;
-                    if (pendingKeys.length) {
-                        if (isPreRollHeader) {
-                            for (const pk of pendingKeys) {
-                                if (isMainHeaderKeyCandidate(pk, found.dominantDir, item.where?.dir, baseUrl)) {
-                                    headerFallbackKeys.push(pk);
+                    if (pendingState.length) {
+                        for (const entry of pendingState) {
+                            if (entry.type === 'key') {
+                                if (isPreRollHeader) {
+                                    if (isMainHeaderKeyCandidate(entry.key, found.dominantDir, item.where?.dir, baseUrl)) {
+                                        headerFallback.push({ ...entry, fromFallback: true });
+                                    }
+                                } else if (hasActiveEncryption(mainKeys)) {
+                                    adDroppedKey = true;
+                                }
+                                adClearedKey = entry.key.method === 'NONE';
+                            } else if (entry.type === 'map') {
+                                if (isPreRollHeader && isMainHeaderMapCandidate(entry.map, found.dominantDir, item.where?.dir, baseUrl)) {
+                                    for (let idx = headerFallback.length - 1; idx >= 0; idx--) {
+                                        if (headerFallback[idx].type === 'map') headerFallback.splice(idx, 1);
+                                    }
+                                    headerFallback.push({ ...entry, fromFallback: true });
                                 }
                             }
-                        } else if (hasActiveEncryption(mainKeys)) {
-                            adDroppedKey = true;
                         }
-                        pendingKeys.length = 0;
+                        pendingState.length = 0;
                     }
-                    // Drop ad-segment tags and ad-private #EXT-X-KEY tags; keep only rare non-segment/non-key tags.
+                    // Drop ad-segment tags and ad-private state tags; keep only rare custom non-segment tags.
                     for (const line of item.lines.slice(0, -1)) {
                         if (KEY_TAG.test(line)) {
+                            const parsedKey = parseKeyTag(line);
                             if (hasActiveEncryption(mainKeys)) adDroppedKey = true;
-                        } else if (!SEGMENT_TAG.test(line)) {
+                            adClearedKey = parsedKey.method === 'NONE';
+                        } else if (!SEGMENT_TAG.test(line) && !MAP_TAG.test(line) && !MEDIA_SEQUENCE_TAG.test(line)) {
                             output.push(line);
                         }
                     }
@@ -381,41 +499,54 @@
                     if (pendingDiscontinuity && emittedSegment) output.push('#EXT-X-DISCONTINUITY');
                     pendingDiscontinuity = false;
 
-                    if (pendingKeys.length) {
-                        for (const pk of pendingKeys) applyKeyToState(mainKeys, pk);
-                        pendingKeys.length = 0;
-                        headerFallbackKeys.length = 0;
-                        adDroppedKey = false;
-                    } else if (!mainKeys.size && headerFallbackKeys.length) {
-                        for (const hk of headerFallbackKeys) applyKeyToState(mainKeys, hk);
-                        headerFallbackKeys.length = 0;
-                    }
-
-                    const segTags = item.lines.slice(0, -1);
-                    const segUri = item.lines[item.lines.length - 1];
-                    const firstInlineKeyIdx = segTags.findIndex(line => KEY_TAG.test(line));
-                    if (firstInlineKeyIdx === -1) {
-                        emitKeysForSegment(item.origSeq, newSeq);
-                        output.push(...item.lines);
-                    } else {
-                        const beforeKey = segTags.slice(0, firstInlineKeyIdx);
-                        if (beforeKey.length) {
-                            emitKeysForSegment(item.origSeq, newSeq);
-                            output.push(...beforeKey);
-                        }
-                        const afterKey = [];
-                        for (const line of segTags.slice(firstInlineKeyIdx)) {
-                            if (KEY_TAG.test(line)) {
-                                applyKeyToState(mainKeys, parseKeyTag(line));
-                                headerFallbackKeys.length = 0;
-                                adDroppedKey = false;
-                            } else {
-                                afterKey.push(line);
+                    const hasPendingKey = pendingState.some(entry => entry.type === 'key');
+                    const hasPendingMap = pendingState.some(entry => entry.type === 'map');
+                    const effectiveOps = [];
+                    if (headerFallback.length) {
+                        for (const entry of headerFallback) {
+                            if (entry.type === 'key' && !mainKeys.size && !hasPendingKey) {
+                                effectiveOps.push(entry);
+                            } else if (entry.type === 'map' && !mainMap && !hasPendingMap) {
+                                effectiveOps.push(entry);
                             }
                         }
-                        emitKeysForSegment(item.origSeq, newSeq);
-                        output.push(...afterKey, segUri);
+                        headerFallback.length = 0;
                     }
+                    if (pendingState.length) {
+                        effectiveOps.push(...pendingState);
+                        pendingState.length = 0;
+                    }
+
+                    let nonFallbackKeySeen = false;
+                    let fallbackKeySeen = false;
+                    for (let idx = 0; idx < effectiveOps.length; idx++) {
+                        const entry = effectiveOps[idx];
+                        if (entry.type === 'key') {
+                            applyKeyToState(mainKeys, entry.key);
+                            adDroppedKey = false;
+                            adClearedKey = false;
+                            if (entry.fromFallback) fallbackKeySeen = true;
+                            else nonFallbackKeySeen = true;
+                        } else if (entry.type === 'map') {
+                            const hasLaterKey = effectiveOps.slice(idx + 1).some(next => next.type === 'key');
+                            let mapEncrypted;
+                            if (nonFallbackKeySeen) {
+                                mapEncrypted = hasMapApplicableEncryption(mainKeys);
+                            } else if (entry.origClearedByAd) {
+                                mapEncrypted = false;
+                            } else if (fallbackKeySeen) {
+                                mapEncrypted = hasMapApplicableEncryption(mainKeys);
+                            } else {
+                                mapEncrypted = (adDroppedKey && hasLaterKey) ? false : hasMapApplicableEncryption(mainKeys);
+                            }
+                            emitMapEntry(entry.map, mapEncrypted);
+                            mainMap = entry.map;
+                        }
+                    }
+                    adClearedKey = false;
+
+                    emitKeysForSegment(item.origSeq, newSeq);
+                    output.push(...item.lines);
                     seenAnySegment = true;
                     emittedSegment = true;
                     keptSegments++;
