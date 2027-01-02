@@ -234,12 +234,21 @@ export async function getItem(id, fetchText, signal) {
 // 去掉「第X季」再搜：资源站的写法是「庆余年第二季」还是「庆余年 第二季」不一定
 const searchTerm = title => String(title).normalize('NFKC').replace(/\s*第\s*[\d零一二三四五六七八九十]+\s*[季部].*$/, '').trim() || String(title).trim();
 
+function toExcludedSet(excluded) {
+  if (excluded instanceof Set) return excluded.size > 0 ? excluded : null;
+  if (Array.isArray(excluded) && excluded.length > 0) return new Set(excluded);
+  return null;
+}
+
 async function queryAll(codes, title, fetchText, outerSignal, options = {}) {
   const wanted = normalizeTitle(title);
+  const excludedSet = toExcludedSet(options?.excluded);
+  const targetYear = Number(options?.year) || 0;
   const resolvedGraceMs = typeof options?.graceMs === 'number' && Number.isFinite(options.graceMs) && options.graceMs >= 0
     ? options.graceMs
     : GRACE;
   const matchesEarlyHit = item => {
+    if (excludedSet && excludedSet.has(idOf(item))) return false;
     if (episodesOf(item).length === 0) return false;
     const entryNorm = normalizeTitle(item.vod_name);
     const nameOk = entryNorm === wanted
@@ -248,10 +257,10 @@ async function queryAll(codes, title, fetchText, outerSignal, options = {}) {
         || String(item.vod_sub || '').split(/[,，/]/).some(sub => normalizeTitle(sub) === wanted)
       ));
     if (!nameOk) return false;
-    if (resolvedGraceMs === 0 && options?.year) {
+    if (resolvedGraceMs === 0 && targetYear) {
       const entryYear = Number(SearchFilter.yearOf(item));
       const slack = options.yearSlack || 0;
-      if (entryYear && Math.abs(entryYear - options.year) > slack) return false;
+      if (!entryYear || Math.abs(entryYear - targetYear) > slack) return false;
     }
     return true;
   };
@@ -299,9 +308,7 @@ async function queryAll(codes, title, fetchText, outerSignal, options = {}) {
 }
 
 function matchesSearchCriteria(groups, { kind = null, year = null, yearSlack = 0, excluded = null, hasCandidate = null } = {}) {
-  const excludedSet = excluded instanceof Set
-    ? excluded
-    : (Array.isArray(excluded) ? new Set(excluded) : null);
+  const excludedSet = toExcludedSet(excluded);
 
   let candidates = groups.map(group => ({ group, info: summarize(group) }));
   if (kind) {
@@ -315,7 +322,7 @@ function matchesSearchCriteria(groups, { kind = null, year = null, yearSlack = 0
     const same = within(0);
     candidates = same.length || !yearSlack ? same : within(yearSlack);
   }
-  if (excludedSet && excludedSet.size > 0) {
+  if (excludedSet) {
     candidates = candidates.filter(({ group }) => group.some(item => !excludedSet.has(idOf(item))));
   }
   if (!candidates.length) return false;

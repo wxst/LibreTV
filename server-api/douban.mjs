@@ -72,6 +72,7 @@ const DETAIL_JSON_TTL_MS = 30 * 60 * 1000;
 const DOUBAN_TIMEOUT_MS = 8000;
 const SUGGEST_TIMEOUT_MS = 1500;
 const MAX_BROWSE_PAGES = 5;
+const SINGLE_FRACTIONAL_SCORE_WINDOW_PAGES = 4;
 const MAX_CHART_PAGES = 4;
 const PLAYABLE_CONCURRENCY = 3;
 const PLAYABLE_DEADLINE_MS = 6500;
@@ -658,7 +659,8 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
 
   // 豆瓣 sort=score 按最高分降序，max_rating=9.2 这类小数区间会被前 120+ 条 9.3–9.8 高分片挡住。
   // - 跨整数档（如 8.5..9.2）：并发抓取 [floor(min), floor(max)]（sort=S）与 [floor(max), ceil(max)]（sort=U），去重合并按评分降序；
-  // - 同整数档小数区间（如 8.5..8.8）：避免退化为 score_range=8,8 死扫，直接分页扫 [floor(max), ceil(max)]（sort=U）再按评分排序。
+  // - 同整数档小数区间（如 8.5..8.8）：避免退化为 score_range=8,8 死扫，
+  //   非 playable 时固定扫描 4 页窗口（96 条，复用 10 分钟 doubanJsonCache 使翻页零额外请求）后再按评分降序切片，消除跨页漂移重复。
   const isFractionalMaxScore = (
     filterState.sort === 'score' &&
     maxRating !== null &&
@@ -670,7 +672,11 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
   const highCeil = maxRating !== null ? Math.min(10, Math.ceil(maxRating)) : 10;
   const splitHighScoreBand = isFractionalMaxScore && highFloor > lowFloor;
   const singleFractionalScoreBand = isFractionalMaxScore && highFloor <= lowFloor;
-  const maxScanItems = splitHighScoreBand ? (MAX_BROWSE_PAGES + 2) * pageSize : MAX_BROWSE_PAGES * pageSize;
+  const fixedFractionalWindow = singleFractionalScoreBand && !playable;
+  const maxScanPages = fixedFractionalWindow ? SINGLE_FRACTIONAL_SCORE_WINDOW_PAGES : MAX_BROWSE_PAGES;
+  const maxScanItems = splitHighScoreBand
+    ? (MAX_BROWSE_PAGES + 2) * pageSize
+    : maxScanPages * pageSize;
 
   if (offset >= maxScanItems) {
     return {
@@ -725,7 +731,7 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
     }
   }
 
-  for (let i = 0; i < MAX_BROWSE_PAGES; i++) {
+  for (let i = 0; i < maxScanPages; i++) {
     if (signal?.aborted) break;
     if (playable && Date.now() >= deadlineMs) {
       partial = true;
@@ -767,7 +773,7 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
       exhausted = true;
       break;
     }
-    if (matched.length >= targetCount || partial) {
+    if (partial || (!fixedFractionalWindow && matched.length >= targetCount)) {
       break;
     }
   }
@@ -808,7 +814,7 @@ function hasExplicitSeason(title) {
   return /第\s*[\d零一二三四五六七八九十]+\s*[季部]/.test(String(title || '').normalize('NFKC'));
 }
 
-export async function resolveDoubanSubjectByTitleYear(title, year, kind, fetchText, signal) {
+export async function resolveDoubanSubjectByTitleYear(title, year, kind, fetchText, signal, { failOpen = false } = {}) {
   const cleanTitle = cleanText(title);
   const wanted = catalog.normalizeTitle(cleanTitle);
   if (!wanted) return null;
@@ -817,8 +823,9 @@ export async function resolveDoubanSubjectByTitleYear(title, year, kind, fetchTe
   let data;
   try {
     data = await fetchDoubanJson(url, fetchText, signal, { timeout: 4000 });
-  } catch {
-    return null;
+  } catch (error) {
+    if (failOpen || error?.status === 404) return null;
+    throw error;
   }
 
   const items = Array.isArray(data?.items) ? data.items : [];
