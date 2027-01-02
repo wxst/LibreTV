@@ -405,9 +405,9 @@ test('v1.10.11 manifest check enforces real calendar date, notes type/length, an
   t.after(() => fs.rmSync(badNotesTypeDir, { recursive: true, force: true }));
   assert.throws(() => checkManifest(badNotesTypeDir), /notes: expected string/);
 
-  const longNotesDir = makeTempRepo({ notes: 'a'.repeat(2001) });
+  const longNotesDir = makeTempRepo({ notes: 'a'.repeat(501) });
   t.after(() => fs.rmSync(longNotesDir, { recursive: true, force: true }));
-  assert.throws(() => checkManifest(longNotesDir), /notes: exceeds max length/);
+  assert.throws(() => checkManifest(longNotesDir), /notes: exceeds max length 500/);
 });
 
 test('v1.10.11 android-app.js protects TV focus from landing on destructive changeSite button during check', async () => {
