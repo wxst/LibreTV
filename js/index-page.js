@@ -142,9 +142,27 @@ document.addEventListener('DOMContentLoaded', function() {
             updateHistory();
         };
 
-        setTimeout(() => {
-            runAfterAuthReady(execute);
-        }, 300);
+        const isSearchReady = () => {
+            const domReady = typeof document === 'undefined' || !document.readyState || document.readyState !== 'loading';
+            return domReady && (typeof window.search === 'function' || typeof search === 'function');
+        };
+        const WAIT_INTERVAL_MS = 20;
+        const MAX_WAIT_MS = 3000;
+        const startTime = Date.now();
+        const waitUntilReady = () => {
+            if (cancelled) {
+                if (searchInput?.removeEventListener) {
+                    searchInput.removeEventListener('input', onInputChange);
+                }
+                return;
+            }
+            if (isSearchReady() || Date.now() - startTime >= MAX_WAIT_MS) {
+                runAfterAuthReady(execute);
+                return;
+            }
+            setTimeout(waitUntilReady, WAIT_INTERVAL_MS);
+        };
+        waitUntilReady();
     };
     
     // 检查页面路径中的搜索参数 (格式: /s=keyword)

@@ -101,6 +101,14 @@ function matchesYellowContent(item) {
     return YELLOW_TITLE_KEYWORDS.some(keyword => title.includes(keyword));
 }
 
+function sortSearchResultsStably(results) {
+    // 先按片名、来源排好，保证分组和组内来源顺序稳定；展示顺序由 SearchFilter 的排序决定
+    return [...(Array.isArray(results) ? results : [])].sort((a, b) =>
+        (a.vod_name || '').localeCompare(b.vod_name || '') ||
+        (a.source_name || '').localeCompare(b.source_name || '')
+    );
+}
+
 function filterYellowContentResults(results) {
     const list = Array.isArray(results) ? results : [];
     if (!isYellowContentFilterEnabled()) return list;
@@ -994,7 +1002,7 @@ function setupEventListeners() {
             // 切换黄色过滤开关后立即重新筛选并渲染当前搜索结果
             const sourceResults = rawSearchResults.length ? rawSearchResults : currentSearchResults;
             if (sourceResults.length) {
-                currentSearchResults = filterYellowContentResults(sourceResults);
+                currentSearchResults = sortSearchResultsStably(filterYellowContentResults(sourceResults));
                 currentSearchGroups = typeof LibreExperience !== 'undefined' && LibreExperience?.groupResults
                     ? LibreExperience.groupResults(currentSearchResults)
                     : currentSearchResults.map(item => [item]);
@@ -1142,9 +1150,7 @@ async function search(options = {}) {
         pendingRender = false;
         if (request !== activeSearchRequest) return;
         rawSearchResults = [...allResults];
-        const visibleResults = filterYellowContentResults(allResults);
-        // 先按片名、来源排好，保证分组和组内来源顺序稳定；展示顺序由 SearchFilter 的排序决定
-        visibleResults.sort((a,b) => (a.vod_name || '').localeCompare(b.vod_name || '') || (a.source_name || '').localeCompare(b.source_name || ''));
+        const visibleResults = sortSearchResultsStably(filterYellowContentResults(allResults));
         currentSearchResults = visibleResults;
         currentSearchGroups = LibreExperience.groupResults(visibleResults);
         renderSearchResults(query, currentSearchGroups, completed, searchableApiIds.length);
@@ -2582,9 +2588,9 @@ function saveStringAsFile(content, fileName) {
     a.download = fileName;
     document.body.appendChild(a);
     a.click();
-    // 清理临时对象
+    // 清理临时对象（延迟释放，防止 Safari/Firefox 提前取消大配置下载）
     document.body.removeChild(a);
-    window.URL.revokeObjectURL(url);
+    setTimeout(() => window.URL.revokeObjectURL(url), 1000);
 }
 
 window.getSearchableApiIds = getSearchableApiIds;

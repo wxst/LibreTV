@@ -121,15 +121,23 @@ function handleAuthExpired() {
             window.closeSettingsPanel();
         } else {
             const settingsPanel = document.getElementById('settingsPanel');
-            settingsPanel?.classList?.remove('show');
-            settingsPanel?.setAttribute?.('aria-hidden', 'true');
+            if (settingsPanel) {
+                settingsPanel.classList?.remove('show');
+                settingsPanel.setAttribute?.('aria-hidden', 'true');
+                settingsPanel.inert = true;
+                settingsPanel.setAttribute?.('inert', '');
+            }
         }
         if (typeof window.closeHistoryPanel === 'function') {
             window.closeHistoryPanel();
         } else {
             const historyPanel = document.getElementById('historyPanel');
-            historyPanel?.classList?.remove('show');
-            historyPanel?.setAttribute?.('aria-hidden', 'true');
+            if (historyPanel) {
+                historyPanel.classList?.remove('show');
+                historyPanel.setAttribute?.('aria-hidden', 'true');
+                historyPanel.inert = true;
+                historyPanel.setAttribute?.('inert', '');
+            }
         }
         closeSettingsPasswordForm();
         showPasswordModal();
