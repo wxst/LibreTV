@@ -8,6 +8,7 @@
     const PROTECTED_PROXY_WARNING = '当前视频走受密码保护的 /proxy/ 地址，电视端无登录 Cookie 无法直接拉取，请改用直链资源或关闭访问密码';
     const state = { devices: [], searching: false, device: null, source: null, paused: false, busy: false, error: '' };
     let panel = null;
+    let panelPreviousFocus = null;
     let bar = null;
     let onStarted = null;
     let pendingFollow = null;
@@ -35,7 +36,7 @@
 
     function isControlSignatureError(error) {
         const msg = String(error?.message || error || '');
-        return /method not found|no matching method|wrong number of arguments|invalid argument|signature|overload|can't be invoked|error invoking|java method|argument|parameter/i.test(msg);
+        return /method not found|no matching method|wrong number of arguments|incompatible parameter count|parameter count|argument count|signature|overload|can't be invoked/i.test(msg);
     }
 
     function resetInFlight() {
@@ -114,8 +115,33 @@
         panel.querySelector('.cast-panel-retry').disabled = state.searching;
     }
 
+    function focusCastElement(element) {
+        if (!element || typeof element.focus !== 'function') return;
+        try { element.focus({ preventScroll: true }); } catch {
+            try { element.focus(); } catch { /* ignore focus errors */ }
+        }
+    }
+
+    function isCastFocusTargetVisible(element) {
+        if (!element || element.isConnected === false) return false;
+        if (typeof window !== 'undefined' && typeof window.isElementVisible === 'function') {
+            let node = element;
+            while (node && node.nodeType !== 9) {
+                if (!window.isElementVisible(node)) return false;
+                node = node.parentElement;
+            }
+            return true;
+        }
+        return !element.hidden && !element.closest?.('[hidden]');
+    }
+
     function openPanel(source, started) {
         if (!isApp) return;
+        const wasHidden = !panel || panel.hidden;
+        if (wasHidden && typeof document !== 'undefined') {
+            const active = document.activeElement;
+            panelPreviousFocus = active && (!panel || !panel.contains?.(active)) && typeof active.focus === 'function' ? active : null;
+        }
         state.source = source;
         onStarted = started || null;
         if (!panel) {
@@ -142,15 +168,55 @@
                     if (item) castTo(state.devices[Number(item.dataset.index)]);
                 }
             });
+            panel.addEventListener('keydown', event => {
+                if (!panel || panel.hidden) return;
+                if (event.key === 'Escape') {
+                    event.preventDefault?.();
+                    event.stopPropagation?.();
+                    closePanel();
+                    return;
+                }
+                if (event.key === 'Tab' && typeof panel.querySelectorAll === 'function') {
+                    const focusable = Array.from(panel.querySelectorAll('button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'))
+                        .filter(el => el && !el.hidden);
+                    if (focusable.length) {
+                        const first = focusable[0];
+                        const last = focusable[focusable.length - 1];
+                        const active = document.activeElement;
+                        if (event.shiftKey && (active === first || !panel.contains?.(active))) {
+                            event.preventDefault?.();
+                            focusCastElement(last);
+                        } else if (!event.shiftKey && active === last) {
+                            event.preventDefault?.();
+                            focusCastElement(first);
+                        }
+                    }
+                    event.stopPropagation?.();
+                    return;
+                }
+                if (!event.ctrlKey && !event.metaKey) {
+                    event.stopPropagation?.();
+                }
+            });
             document.body.appendChild(panel);
         }
         panel.hidden = false;
         renderPanel();
+        if (wasHidden) {
+            const firstTarget = panel.querySelector?.('.cast-device') || panel.querySelector?.('.cast-panel-close');
+            focusCastElement(firstTarget);
+        }
         discover();
     }
 
     function closePanel() {
+        const wasOpen = Boolean(panel && !panel.hidden);
         if (panel) panel.hidden = true;
+        const target = panelPreviousFocus;
+        panelPreviousFocus = null;
+        if (wasOpen && isCastFocusTargetVisible(target)) {
+            focusCastElement(target);
+        }
     }
 
     function discover() {
@@ -341,7 +407,7 @@
                     openPanel(state.source, onStarted);
                 }
             });
-            const anchor = document.getElementById('playerContainer');
+            const anchor = document.getElementById('playerStage') || document.getElementById('playerContainer');
             if (anchor?.parentNode) anchor.parentNode.insertBefore(bar, anchor.nextSibling);
             else document.body.appendChild(bar);
         }

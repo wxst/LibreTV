@@ -355,7 +355,18 @@
             stop(event);
             if (event.target.closest('.player-stats-close')) hide();
         };
-        const onKey = event => { if (event.key === 'Escape' && !panel.hidden) { event.stopPropagation(); event.preventDefault?.(); hide(); } };
+        const onKey = event => {
+            if (panel.hidden) return;
+            if (event.key === 'Escape') {
+                event.stopPropagation();
+                event.preventDefault?.();
+                hide();
+                return;
+            }
+            if (!event.ctrlKey && !event.metaKey) {
+                event.stopPropagation();
+            }
+        };
         panel.addEventListener('click', onClick);
         panel.addEventListener('dblclick', stop);
         panel.addEventListener('keydown', onKey);

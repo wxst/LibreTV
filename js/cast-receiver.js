@@ -1,7 +1,9 @@
 (function () {
     const HEAD_PROBE_TIMEOUT_MS = 5000;
+    const OVERLAY_FADE_DELAY_MS = 3000;
     let castHls = null;
     let castRetryTimer = null;
+    let castOverlayTimer = null;
     let castMetadataCleanup = null;
     let castSourceCleanup = null;
     let castSourceGeneration = 0;
@@ -10,9 +12,70 @@
         return new URLSearchParams(window.location.search).get(name) || '';
     }
 
-    function setCastStatus(message) {
+    function clearCastOverlayTimer() {
+        if (castOverlayTimer !== null) {
+            clearTimeout(castOverlayTimer);
+            castOverlayTimer = null;
+        }
+    }
+
+    function setCastOverlayFaded(faded) {
+        const status = document.getElementById('castStatus');
+        const title = document.getElementById('castTitle');
+        status?.classList?.toggle('is-faded', Boolean(faded));
+        title?.classList?.toggle('is-faded', Boolean(faded));
+    }
+
+    function showCastOverlay() {
+        clearCastOverlayTimer();
+        setCastOverlayFaded(false);
+    }
+
+    function scheduleCastOverlayFade(video) {
+        clearCastOverlayTimer();
+        if (!video || video.paused || video.ended) return;
+        castOverlayTimer = setTimeout(() => {
+            castOverlayTimer = null;
+            if (video && !video.paused && !video.ended) {
+                setCastOverlayFaded(true);
+            }
+        }, OVERLAY_FADE_DELAY_MS);
+    }
+
+    function setCastStatus(message, { keepVisible = true } = {}) {
         const status = document.getElementById('castStatus');
         if (status) status.textContent = message;
+        if (keepVisible) showCastOverlay();
+    }
+
+    function getCastOrigin() {
+        const raw = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
+            ? window.location.origin
+            : '';
+        if (!raw) return '';
+        try {
+            const parsed = new URL(raw);
+            return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.origin : '';
+        } catch {
+            return '';
+        }
+    }
+
+    function isSameOriginAuthUrl(rawUrl) {
+        const origin = getCastOrigin();
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.isSameOriginAuthUrl === 'function') {
+            return window.SourceUtils.isSameOriginAuthUrl(rawUrl, origin);
+        }
+        const value = String(rawUrl || '').trim();
+        if (!value || !origin) return false;
+        try {
+            const parsed = new URL(value, origin);
+            if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return false;
+            return parsed.pathname.startsWith('/proxy/') || parsed.pathname === '/proxy'
+                || parsed.pathname.startsWith('/api/') || parsed.pathname === '/api';
+        } catch {
+            return false;
+        }
     }
 
     function clampCastPosition(position, duration) {
@@ -27,6 +90,8 @@
 
     function cleanupCastSource() {
         castSourceGeneration += 1;
+        clearCastOverlayTimer();
+        setCastOverlayFaded(false);
         if (castRetryTimer !== null) {
             clearTimeout(castRetryTimer);
             castRetryTimer = null;
@@ -145,6 +210,39 @@
         cleanupCastSource();
         const generation = castSourceGeneration;
         const isCurrent = () => castSourceGeneration === generation;
+        const playbackStatusText = () => (video.muted
+            ? '已静音投屏播放，可在电视端或浏览器恢复声音'
+            : '正在投屏播放');
+        const bindOverlayListeners = () => {
+            const onPlayingOverlay = () => {
+                if (!isCurrent()) return;
+                setCastStatus(playbackStatusText());
+                scheduleCastOverlayFade(video);
+            };
+            const onVolumeChange = () => {
+                if (!isCurrent()) return;
+                if (!video.paused && !video.ended) {
+                    setCastStatus(playbackStatusText());
+                    scheduleCastOverlayFade(video);
+                }
+            };
+            const onHoldOverlay = () => {
+                if (!isCurrent()) return;
+                showCastOverlay();
+            };
+            video.addEventListener('playing', onPlayingOverlay);
+            video.addEventListener('volumechange', onVolumeChange);
+            video.addEventListener('pause', onHoldOverlay);
+            video.addEventListener('waiting', onHoldOverlay);
+            video.addEventListener('ended', onHoldOverlay);
+            return () => {
+                video.removeEventListener?.('playing', onPlayingOverlay);
+                video.removeEventListener?.('volumechange', onVolumeChange);
+                video.removeEventListener?.('pause', onHoldOverlay);
+                video.removeEventListener?.('waiting', onHoldOverlay);
+                video.removeEventListener?.('ended', onHoldOverlay);
+            };
+        };
 
         if (isM3u8Url(url) && typeof Hls !== 'undefined' && Hls.isSupported()) {
             const hls = new Hls({
@@ -157,28 +255,44 @@
             castHls = hls;
             const recovery = createCastRecovery();
             let positionRestored = false;
+            castSourceCleanup = bindOverlayListeners();
 
-            const applyInitialSeek = () => {
+            const applyInitialSeek = (markDoneOnFallback = false) => {
                 if (positionRestored || !isCurrent() || castHls !== hls) return;
-                positionRestored = true;
-                if (castMetadataCleanup) {
-                    castMetadataCleanup();
-                    castMetadataCleanup = null;
+                const target = clampCastPosition(requestedPosition, video.duration);
+                if (target <= 0) {
+                    positionRestored = true;
+                    if (castMetadataCleanup) {
+                        castMetadataCleanup();
+                        castMetadataCleanup = null;
+                    }
+                    return;
                 }
                 restoreCastPosition(video, requestedPosition);
+                const applied = Number(video.currentTime || 0);
+                if (markDoneOnFallback || Math.abs(applied - target) <= 2) {
+                    positionRestored = true;
+                    if (castMetadataCleanup) {
+                        castMetadataCleanup();
+                        castMetadataCleanup = null;
+                    }
+                }
             };
 
             const ensureSeekAfterMetadata = () => {
                 if (positionRestored || !isCurrent() || castHls !== hls) return;
                 if (Number(video.readyState || 0) >= 1) {
-                    applyInitialSeek();
-                    return;
+                    applyInitialSeek(false);
+                    if (positionRestored) return;
                 }
                 if (castMetadataCleanup) return;
-                const onLoadedMetadata = () => applyInitialSeek();
-                video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+                const onLoadedMetadata = () => applyInitialSeek(false);
+                const onCanPlay = () => applyInitialSeek(true);
+                video.addEventListener('loadedmetadata', onLoadedMetadata);
+                video.addEventListener('canplay', onCanPlay);
                 castMetadataCleanup = () => {
                     video.removeEventListener?.('loadedmetadata', onLoadedMetadata);
+                    video.removeEventListener?.('canplay', onCanPlay);
                 };
             };
 
@@ -199,7 +313,13 @@
                 if (!isCurrent() || castHls !== hls) return;
                 const statusCode = data?.response?.code;
                 if (statusCode === 401) {
-                    setCastStatus('投屏访问需要登录验证，请先在主页面重新登录后重试');
+                    const failedUrl = data?.context?.url || data?.networkDetails?.responseURL || data?.frag?.url || url;
+                    if (isSameOriginAuthUrl(failedUrl)) {
+                        setCastStatus('投屏访问需要登录验证，请先在主页面重新登录后重试');
+                        return;
+                    }
+                    if (!data?.fatal) return;
+                    setCastStatus('投屏播放失败，请返回原页面更换资源');
                     return;
                 }
                 if (!data?.fatal) return;
@@ -376,6 +496,8 @@
             }
         };
 
+        const cleanupOverlayListeners = bindOverlayListeners();
+
         const onTimeUpdate = () => {
             if (!isCurrent() || !positionRestored) return;
             const current = Number(video.currentTime || 0);
@@ -408,6 +530,7 @@
         video.addEventListener('timeupdate', onTimeUpdate);
         castSourceCleanup = () => {
             cancelHeadProbe();
+            cleanupOverlayListeners();
             video.removeEventListener?.('error', onError);
             video.removeEventListener?.('loadedmetadata', onLoadedMetadata);
             video.removeEventListener?.('canplay', onCanPlay);
