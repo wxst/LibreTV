@@ -1,15 +1,18 @@
 // 首页设置里的安卓 App 卡片与自动更新：
 // - 新版安卓壳（>= 1.2.5）：鉴权就绪后每会话自动检查一次，支持应用内下载、校验与覆盖安装。
-// - 旧版安卓壳（1.2.3 / 1.2.4）：同源检查 /download/android-update.json，提示并引导下载升级到支持自动更新的新壳。
+// - 旧版安卓壳（1.2.3 / 1.2.4）：同源检查 download/android-update.json，按壳版本与隐私模式引导升级到支持自动更新的新壳。
 // - 普通安卓/电视/电脑浏览器：显示 App 下载入口（iOS 不显示）。
 (() => {
     const app = window.LibreTVApp;
     const AUTO_CHECK_KEY = 'libretvAppUpdateAutoCheckedV1';
     const DISMISSED_KEY = 'libretvAppUpdateDismissedV1';
-    const UPDATE_MANIFEST_URL = '/download/android-update.json';
+    const DEFAULT_MANIFEST_URL = '/download/android-update.json';
 
     let uiRefs = null;
     let currentState = null;
+    let bannerFlowActive = false;
+    let lastBannerVisible = false;
+    let lastNativeVersionName = '';
 
     function isAndroidBrowser(ua = navigator.userAgent) {
         return /Android/i.test(ua || '') && !/LibreTVApp\//.test(ua || '');
@@ -79,8 +82,77 @@
         const value = String(rawPath || '').trim();
         if (!value || value.includes('..') || value.includes('\\') || value.includes('?') || value.includes('#')) return '';
         if (/^\/\/|^[a-z][a-z0-9+.-]*:/i.test(value)) return '';
-        if (!/^\/download\/[^/]+\.apk$/i.test(value)) return '';
+        if (!/^\/(?:[^/]+\/)*download\/[^/]+\.apk$/i.test(value)) return '';
+        const segments = value.split('/').slice(1);
+        if (segments.some(seg => seg === '.' || seg === '..')) return '';
         return value;
+    }
+
+    function resolveSiteBasePath() {
+        const rawBase = (typeof document !== 'undefined' && document.baseURI)
+            || (typeof window !== 'undefined' && window.location?.href)
+            || '';
+        if (!rawBase) return '/';
+        try {
+            const parsed = new URL('download/android-update.json', rawBase);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '/';
+            const suffix = 'download/android-update.json';
+            if (!parsed.pathname.endsWith(suffix)) return '/';
+            const basePath = parsed.pathname.slice(0, -suffix.length);
+            return basePath.startsWith('/') ? basePath : `/${basePath}`;
+        } catch {
+            return '/';
+        }
+    }
+
+    function resolveManifestUrl() {
+        const basePath = resolveSiteBasePath();
+        return basePath === '/' ? DEFAULT_MANIFEST_URL : `${basePath}download/android-update.json`;
+    }
+
+    function resolveApkHref(rawPath) {
+        const safePath = safeApkPath(rawPath);
+        if (!safePath) return '';
+        const basePath = resolveSiteBasePath();
+        if (basePath !== '/' && /^\/download\//i.test(safePath)) {
+            return `${basePath.slice(0, -1)}${safePath}`;
+        }
+        return safePath;
+    }
+
+    function isStealthSite() {
+        if (typeof window === 'undefined') return false;
+        if (window.__ENV__?.STEALTH_MODE === true) return true;
+        try {
+            if (typeof window.isStealthMode === 'function' && window.isStealthMode() === true) return true;
+        } catch { /* ignore */ }
+        return false;
+    }
+
+    function isLegacyNoDownloadShell(version) {
+        if (!normalizeSemverParts(version)) return false;
+        return compareSemver(version, '1.2.3') <= 0;
+    }
+
+    function resolveLegacyInfo(state) {
+        let localVersion = '';
+        if (state?.currentVersionName) {
+            localVersion = String(state.currentVersionName);
+        } else {
+            try {
+                localVersion = typeof app?.version === 'function' ? String(app.version() || '') : '';
+            } catch {
+                localVersion = '';
+            }
+        }
+        const flavor = (state?.flavor === 'tv' || state?.flavor === 'phone') ? state.flavor : currentFlavor();
+        const noDownload = typeof state?.legacyNoDownload === 'boolean'
+            ? state.legacyNoDownload
+            : isLegacyNoDownloadShell(localVersion);
+        const stealth = typeof state?.stealthSite === 'boolean'
+            ? state.stealthSite
+            : isStealthSite();
+        return { localVersion, flavor, noDownload, stealth, hideDirectLink: noDownload || stealth };
     }
 
     function readSession(key) {
@@ -122,6 +194,19 @@
             case 'available': {
                 const suffix = sizeText ? `（${sizeText}）` : '';
                 if (state.legacy) {
+                    const info = resolveLegacyInfo(state);
+                    if (info.noDownload) {
+                        if (info.flavor === 'tv') {
+                            return `发现新版本 ${ver}${suffix}。当前旧版电视 App 不支持直接下载，请用电视浏览器或电脑下载安装包${info.stealth ? '（需先登录本站）' : ''}后通过 U 盘覆盖安装；升级后支持应用内自动更新${notes}`;
+                        }
+                        return `发现新版本 ${ver}${suffix}。当前旧版 App 不支持直接下载，请在系统浏览器打开本站${info.stealth ? '并登录后进入设置' : ''}下载安装包覆盖安装；升级后支持应用内自动更新${notes}`;
+                    }
+                    if (info.stealth) {
+                        if (info.flavor === 'tv') {
+                            return `发现新版本 ${ver}${suffix}。当前站点已开启隐私模式，直接跳转下载会提示 404；请在电视浏览器或电脑打开本站登录后进入设置下载覆盖安装（或 U 盘安装）；升级后支持应用内自动更新${notes}`;
+                        }
+                        return `发现新版本 ${ver}${suffix}。当前站点已开启隐私模式，直接跳转下载会提示 404；请在系统浏览器打开本站登录后进入设置下载覆盖安装；升级后支持应用内自动更新${notes}`;
+                    }
                     return `发现新版本 ${ver}${suffix}，请下载覆盖安装；升级后支持应用内自动更新${notes}`;
                 }
                 return `发现新版本 ${ver}${suffix}${notes}`;
@@ -135,7 +220,7 @@
             case 'permission_required':
                 return `请开启「允许安装未知应用」权限，授权后将自动安装 ${ver}。`;
             case 'installing':
-                return `已打开系统安装器，请按提示完成 ${ver} 覆盖安装。`;
+                return `已打开系统安装器，请按提示完成 ${ver} 覆盖安装；若已取消或未弹出，可点击「重新安装」。`;
             case 'cancelled':
                 return `已取消更新 ${ver}。`;
             case 'error':
@@ -149,30 +234,116 @@
         if (el) el.hidden = !visible;
     }
 
+    function isFocusInside(container, controls, target) {
+        if (!target) return false;
+        if (container && (target === container || Boolean(container.contains?.(target)))) return true;
+        return controls.includes(target);
+    }
+
+    function isControlActionable(el, container) {
+        if (!el || el.hidden || el.disabled || typeof el.focus !== 'function') return false;
+        if (container?.hidden) return false;
+        if (el.closest?.('[hidden], [inert], [aria-hidden="true"]')) return false;
+        if (typeof window.isElementVisible === 'function') {
+            try {
+                if (!window.isElementVisible(el)) return false;
+            } catch { /* ignore */ }
+        }
+        return true;
+    }
+
+    function focusControl(el) {
+        if (!el || typeof el.focus !== 'function') return false;
+        try {
+            el.focus({ preventScroll: true });
+        } catch {
+            el.focus();
+        }
+        return true;
+    }
+
+    function focusFirstActionable(controls, container) {
+        for (const el of controls) {
+            if (isControlActionable(el, container)) {
+                return focusControl(el);
+            }
+        }
+        return false;
+    }
+
+    function findPageFocusTarget() {
+        const candidates = [];
+        const searchInput = document.getElementById?.('searchInput');
+        if (searchInput) candidates.push(searchInput);
+        const settingsBtn = document.querySelector?.('.lt-topbar-settings');
+        if (settingsBtn) candidates.push(settingsBtn);
+        const fallback = document.querySelector?.('main button:not([disabled]), main a[href], header button:not([disabled]), header a[href]');
+        if (fallback) candidates.push(fallback);
+        for (const el of candidates) {
+            if (isControlActionable(el, null)) {
+                return el;
+            }
+        }
+        return null;
+    }
+
     function renderState(state) {
         currentState = state || null;
         if (!uiRefs || !state) return;
 
+        if (!state.legacy && state.versionName) {
+            lastNativeVersionName = String(state.versionName);
+        } else if (state.state === 'up_to_date') {
+            lastNativeVersionName = '';
+        }
+        if (state.state === 'up_to_date' || state.state === 'cancelled') {
+            bannerFlowActive = false;
+        }
+
+        const previousActive = document.activeElement || null;
+        const bannerControls = [
+            uiRefs.bannerCancelBtn,
+            uiRefs.bannerInstallBtn,
+            uiRefs.bannerDownloadLink,
+            uiRefs.bannerDismissBtn
+        ];
+        const cardControls = [
+            uiRefs.cancelBtn,
+            uiRefs.installBtn,
+            uiRefs.downloadLink,
+            uiRefs.checkBtn,
+            uiRefs.changeSiteBtn
+        ];
+        const wasFocusedInBanner = isFocusInside(uiRefs.banner, bannerControls, previousActive);
+        const wasFocusedInCard = !wasFocusedInBanner && isFocusInside(uiRefs.card, cardControls, previousActive);
+
         const message = buildUpdateMessage(state);
-        const showBox = Boolean(message) && (state.manual !== false || state.state === 'available' || state.state === 'downloading' || state.state === 'verifying' || state.state === 'permission_required' || state.state === 'installing');
+        const legacyInfo = state.legacy ? resolveLegacyInfo(state) : null;
+        const showBannerError = state.state === 'error' && (bannerFlowActive || lastBannerVisible || state.fromBanner === true);
+        const showBox = Boolean(message) && (
+            state.manual !== false ||
+            state.state === 'available' ||
+            state.state === 'downloading' ||
+            state.state === 'verifying' ||
+            state.state === 'permission_required' ||
+            state.state === 'installing' ||
+            showBannerError
+        );
         const showProgress = state.state === 'downloading' || state.state === 'verifying';
         const progressValue = state.state === 'verifying' ? 100 : Math.max(0, Math.min(100, Number(state.percent) || 0));
-        const showNativeInstall = !state.legacy && (state.state === 'available' || state.state === 'cancelled' || (state.state === 'error' && Boolean(state.versionName)));
-        const downloadPath = state.legacy ? safeApkPath(state.path) : '';
-        const showDownload = Boolean(downloadPath) && (state.state === 'available' || state.state === 'error');
+        const hasRetryVersion = Boolean(state.versionName || (showBannerError && !state.legacy && lastNativeVersionName));
+        const showNativeInstall = !state.legacy && (
+            state.state === 'available' ||
+            state.state === 'installing' ||
+            state.state === 'cancelled' ||
+            (state.state === 'error' && hasRetryVersion)
+        );
+        const installLabel = state.state === 'installing'
+            ? '重新安装'
+            : (state.state === 'error' ? '重试更新' : '立即更新');
+        const downloadHref = state.legacy ? resolveApkHref(state.path) : '';
+        const showDownload = Boolean(downloadHref) && !legacyInfo?.hideDirectLink && (state.state === 'available' || state.state === 'error');
         const showCancel = !state.legacy && (state.state === 'downloading' || state.state === 'permission_required');
-
-        setVisible(uiRefs.updateBox, showBox);
-        if (uiRefs.updateText) uiRefs.updateText.textContent = message;
-        setVisible(uiRefs.updateProgress, showProgress);
-        if (uiRefs.updateProgress && showProgress) uiRefs.updateProgress.value = progressValue;
-        setVisible(uiRefs.installBtn, showNativeInstall);
-        setVisible(uiRefs.downloadLink, showDownload);
-        if (uiRefs.downloadLink && downloadPath) uiRefs.downloadLink.setAttribute('href', downloadPath);
-        setVisible(uiRefs.cancelBtn, showCancel);
-        if (uiRefs.checkBtn) {
-            uiRefs.checkBtn.disabled = state.state === 'checking' || state.state === 'downloading' || state.state === 'verifying';
-        }
 
         const key = versionKey(state);
         const dismissed = key && readSession(DISMISSED_KEY) === key;
@@ -180,17 +351,51 @@
             state.state === 'downloading' ||
             state.state === 'verifying' ||
             state.state === 'permission_required' ||
-            (state.state === 'available' && !dismissed)
+            state.state === 'installing' ||
+            (state.state === 'available' && !dismissed) ||
+            showBannerError
         );
+        const showBannerDismiss = showBanner && (
+            state.state === 'available' ||
+            state.state === 'installing' ||
+            state.state === 'error'
+        );
+
+        setVisible(uiRefs.updateBox, showBox);
+        if (uiRefs.updateText) uiRefs.updateText.textContent = message;
+        setVisible(uiRefs.updateProgress, showProgress);
+        if (uiRefs.updateProgress && showProgress) uiRefs.updateProgress.value = progressValue;
+        setVisible(uiRefs.installBtn, showNativeInstall);
+        if (uiRefs.installBtn && showNativeInstall) uiRefs.installBtn.textContent = installLabel;
+        setVisible(uiRefs.downloadLink, showDownload);
+        if (uiRefs.downloadLink && showDownload) uiRefs.downloadLink.setAttribute('href', downloadHref);
+        setVisible(uiRefs.cancelBtn, showCancel);
+        if (uiRefs.checkBtn) {
+            uiRefs.checkBtn.disabled = state.state === 'checking'
+                || state.state === 'downloading'
+                || state.state === 'verifying'
+                || state.state === 'permission_required';
+        }
+
         setVisible(uiRefs.banner, showBanner);
         if (uiRefs.bannerText && showBanner) uiRefs.bannerText.textContent = message;
         setVisible(uiRefs.bannerProgress, showBanner && showProgress);
         if (uiRefs.bannerProgress && showBanner && showProgress) uiRefs.bannerProgress.value = progressValue;
         setVisible(uiRefs.bannerInstallBtn, showBanner && showNativeInstall);
+        if (uiRefs.bannerInstallBtn && showBanner && showNativeInstall) uiRefs.bannerInstallBtn.textContent = installLabel;
         setVisible(uiRefs.bannerDownloadLink, showBanner && showDownload);
-        if (uiRefs.bannerDownloadLink && downloadPath) uiRefs.bannerDownloadLink.setAttribute('href', downloadPath);
+        if (uiRefs.bannerDownloadLink && showBanner && showDownload) uiRefs.bannerDownloadLink.setAttribute('href', downloadHref);
         setVisible(uiRefs.bannerCancelBtn, showBanner && showCancel);
-        setVisible(uiRefs.bannerDismissBtn, showBanner && state.state === 'available');
+        setVisible(uiRefs.bannerDismissBtn, showBannerDismiss);
+        lastBannerVisible = showBanner;
+
+        if (wasFocusedInBanner && !isControlActionable(previousActive, uiRefs.banner)) {
+            if (!showBanner || !focusFirstActionable(bannerControls, uiRefs.banner)) {
+                focusControl(findPageFocusTarget());
+            }
+        } else if (wasFocusedInCard && !isControlActionable(previousActive, uiRefs.card)) {
+            focusFirstActionable(cardControls, uiRefs.card);
+        }
     }
 
     async function checkLegacyManifest(manual) {
@@ -198,7 +403,7 @@
             renderState({ state: 'checking', manual: true, legacy: true });
         }
         try {
-            const response = await fetch(UPDATE_MANIFEST_URL, { cache: 'no-store' });
+            const response = await fetch(resolveManifestUrl(), { cache: 'no-store' });
             if (!response || !response.ok) {
                 if (manual) {
                     const msg = response && response.status === 404
@@ -225,6 +430,8 @@
                     manual,
                     legacy: true,
                     flavor,
+                    legacyNoDownload: isLegacyNoDownloadShell(localVersion),
+                    stealthSite: isStealthSite(),
                     versionCode: entry.versionCode,
                     versionName: entry.versionName,
                     currentVersionName: localVersion,
@@ -264,12 +471,19 @@
         checkLegacyManifest(Boolean(manual));
     }
 
-    function triggerStart() {
+    function triggerStart(fromBanner = false) {
         if (!hasNativeUpdater()) return;
+        bannerFlowActive = Boolean(fromBanner);
         try {
             app.startAppUpdate();
         } catch (error) {
-            renderState({ state: 'error', manual: true, error: error?.message || '启动更新失败' });
+            renderState({
+                state: 'error',
+                manual: true,
+                fromBanner: Boolean(fromBanner),
+                versionName: lastNativeVersionName || currentState?.versionName || '',
+                error: error?.message || '启动更新失败'
+            });
         }
     }
 
@@ -282,9 +496,24 @@
     }
 
     function dismissBanner() {
-        const key = versionKey(currentState);
-        if (key) writeSession(DISMISSED_KEY, key);
+        const previousActive = document.activeElement || null;
+        const bannerControls = [
+            uiRefs?.bannerCancelBtn,
+            uiRefs?.bannerInstallBtn,
+            uiRefs?.bannerDownloadLink,
+            uiRefs?.bannerDismissBtn
+        ].filter(Boolean);
+        const wasFocusedInBanner = isFocusInside(uiRefs?.banner, bannerControls, previousActive);
+        if (currentState?.state === 'available') {
+            const key = versionKey(currentState);
+            if (key) writeSession(DISMISSED_KEY, key);
+        }
+        bannerFlowActive = false;
+        lastBannerVisible = false;
         if (uiRefs?.banner) setVisible(uiRefs.banner, false);
+        if (wasFocusedInBanner) {
+            focusControl(findPageFocusTarget());
+        }
     }
 
     function scheduleAutoCheck() {
@@ -318,6 +547,7 @@
 
             uiRefs = {
                 card,
+                descEl: card.querySelector('.android-app-desc-text'),
                 updateBox: card.querySelector('.android-app-update-box'),
                 updateText: card.querySelector('.android-app-update-text'),
                 updateProgress: card.querySelector('.android-app-update-progress'),
@@ -325,6 +555,7 @@
                 installBtn: card.querySelector('.android-app-install-update'),
                 downloadLink: card.querySelector('.android-app-download-update'),
                 cancelBtn: card.querySelector('.android-app-cancel-update'),
+                changeSiteBtn: card.querySelector('.android-app-change-site'),
                 banner,
                 bannerText: banner?.querySelector('.android-app-banner-text') || null,
                 bannerProgress: banner?.querySelector('.android-app-banner-progress') || null,
@@ -334,9 +565,13 @@
                 bannerDismissBtn: banner?.querySelector('.android-app-banner-dismiss') || null
             };
 
+            if (uiRefs.descEl && currentFlavor() === 'tv') {
+                uiRefs.descEl.textContent = '支持遥控器方向键操作与自动检查更新。';
+            }
+
             uiRefs.checkBtn?.addEventListener('click', () => triggerCheck(true));
-            uiRefs.installBtn?.addEventListener('click', triggerStart);
-            uiRefs.bannerInstallBtn?.addEventListener('click', triggerStart);
+            uiRefs.installBtn?.addEventListener('click', () => triggerStart(false));
+            uiRefs.bannerInstallBtn?.addEventListener('click', () => triggerStart(true));
             uiRefs.cancelBtn?.addEventListener('click', triggerCancel);
             uiRefs.bannerCancelBtn?.addEventListener('click', triggerCancel);
             uiRefs.bannerDismissBtn?.addEventListener('click', dismissBanner);
@@ -374,6 +609,10 @@
         deviceKind,
         compareSemver,
         parseCapabilities,
-        safeApkPath
+        safeApkPath,
+        resolveManifestUrl,
+        resolveApkHref,
+        isStealthSite,
+        isLegacyNoDownloadShell
     };
 })();

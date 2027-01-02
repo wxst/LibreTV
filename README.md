@@ -393,6 +393,7 @@ npm test               # 单元测试 + 静态检查
 npm run dev            # 本地开发服务器
 npm run build:css      # 修改了 HTML / JS 里的 Tailwind 类之后重新生成 css/tailwind.css
 npm run version:check  # 校验发版版本号、build 号与 CHANGELOG 顶节一致性
+npm run android-update:check  # 校验 download/android-update.json 与 APK 内嵌包名/版本号/哈希一致性
 npm run version:bump -- <semver>  # 同步更新发版版本号与 build 号（支持 --dry-run / --scaffold-changelog）
 npm run evaluate:sources  # 评估内置资源站的搜索命中率、速度和片库
 npm run smoke:browser  # 可选：浏览器冒烟检查（需要 Playwright）
@@ -402,7 +403,7 @@ npm run smoke:quick-play  # 可选：快捷播放冒烟检查（需要 Playwrigh
 
 - 页面样式里的 Tailwind 类预先编译在 `css/tailwind.css`（随仓库提交，部署无需构建）。类名要完整写出，不要拼接成 `bg-${color}`，否则扫描不到；`npm test` 会检查该文件是否过期。
 - 每次用户可见变更可用 `npm run version:bump -- <semver>`（配合 `npm run version:check` 校验）同步更新 `package.json`、`package-lock.json`、`js/config.js` 里的 `SITE_CONFIG.version`、`VERSION.txt`、`service-worker.js` 里的 `APP_VERSION` 以及 `CHANGELOG.md` 顶节；`test/libretv-defaults.test.mjs` 会动态校验跨文件一致性，无需再手动修改测试里的硬编码版本号。
-- 安卓 App 在 `android/`（纯 Java，无第三方依赖），编译方法见 [android/README.md](android/README.md)；改动后重新编译并替换 `download/LibreTV.apk`（手机版）与 `download/LibreTV-TV.apk`（电视版）。
+- 安卓 App 在 `android/`（纯 Java，无第三方依赖），编译方法见 [android/README.md](android/README.md)；改动后重新编译并替换 `download/LibreTV.apk`（手机版）与 `download/LibreTV-TV.apk`（电视版），再运行 `node scripts/sync-android-update.mjs` 同步更新清单并用 `npm run android-update:check` 校验（含 APK 内嵌 `package` / `versionCode` / `versionName` 与 SHA-256）。
 - CI 在 push 和 pull request 上运行测试、JS 语法检查和空白检查；`main` 只作为通过 CI 后的生产部署分支，变更通过 PR 合并。
 
 更多：[CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [MIGRATION.md](MIGRATION.md)
