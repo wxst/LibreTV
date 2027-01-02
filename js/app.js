@@ -1494,6 +1494,7 @@ function setCardBadge(badgesWrap, name, text, className) {
     if (badge.textContent !== text) badge.textContent = text;
 }
 
+const failedSearchCoverUrls = new WeakMap();
 const SEARCH_CARD_COVER_HTML = '<img data-search-img="true" class="h-full w-full object-cover transition-transform hover:scale-110" loading="lazy" referrerpolicy="no-referrer"><div class="absolute inset-0 bg-gradient-to-r from-black/30 to-transparent"></div>';
 
 function createSearchCoverContainer(coverUrl, name) {
@@ -1640,9 +1641,17 @@ function updateSearchResultCard(card, group, rating, groupKey) {
                 const isPlaceholder = img.dataset?.isPlaceholder === 'true'
                     || img.getAttribute?.('data-is-placeholder') === 'true'
                     || /^data:image\/svg\+xml/i.test(String(img.src || ''));
+                let failedSet = failedSearchCoverUrls.get(img);
+                if (isPlaceholder && currentOrig) {
+                    if (!failedSet) {
+                        failedSet = new Set();
+                        failedSearchCoverUrls.set(img, failedSet);
+                    }
+                    failedSet.add(currentOrig);
+                }
                 const replacementUrl = !currentOrig
-                    ? coverUrl
-                    : (isPlaceholder ? (coverCandidates.find(url => url !== currentOrig) || '') : '');
+                    ? (coverCandidates.find(url => !failedSet?.has(url)) || '')
+                    : (isPlaceholder ? (coverCandidates.find(url => url !== currentOrig && !failedSet?.has(url)) || '') : '');
                 if (replacementUrl) {
                     img.src = replacementUrl;
                     if (img.dataset) {

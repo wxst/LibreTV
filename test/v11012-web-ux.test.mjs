@@ -756,6 +756,38 @@ test('v1.10.12 P2-13 & UX-7: A11y semantics, search history focusout, clearSearc
   assert.equal(playBtn.getAttribute('aria-label'), '播放 测试片');
   assert.equal(card.querySelector('[data-search-action="details"]').getAttribute('aria-label'), '查看 测试片 来源');
   assert.equal(card.querySelector('[data-search-action="watch-later"]').getAttribute('aria-label'), '将 测试片 加入稍后看');
+
+  // 3-source streaming merge regression: bad1 -> bad2 -> good3 must never ping-pong back to bad1
+  const threeCard = appSandbox.createSearchResultCard('g3');
+  const threeWrap = createFakeElement('div', '', { attrs: { 'data-search-cover': 'true' } });
+  const threeImg = createFakeElement('img', '', { classes: ['object-contain'], attrs: { 'data-search-img': 'true', 'data-original-src': 'https://bad1.example/1.jpg', 'data-is-placeholder': 'true' } });
+  threeImg.src = 'data:image/svg+xml;charset=UTF-8,%3Csvg%3E%3C/svg%3E';
+  threeImg.dataset.proxyFallbackTried = 'true';
+  threeWrap.appendChild(threeImg);
+  threeCard.querySelector('[data-search-layout]').insertBefore(threeWrap, threeCard.querySelector('[data-search-layout]').firstChild);
+  const src1 = { vod_name: '三源片', source_code: 's1', source_name: 'S1', vod_pic: 'https://bad1.example/1.jpg' };
+  const src2 = { vod_name: '三源片', source_code: 's2', source_name: 'S2', vod_pic: 'https://bad2.example/2.jpg' };
+  const src3 = { vod_name: '三源片', source_code: 's3', source_name: 'S3', vod_pic: 'https://good3.example/3.jpg' };
+  appSandbox.updateSearchResultCard(threeCard, [src1, src2], 8.0, 'g3');
+  assert.equal(threeImg.src, 'https://bad2.example/2.jpg');
+  // Simulate bad2 also failing and falling back to placeholder before batch 3 arrives
+  threeImg.src = 'data:image/svg+xml;charset=UTF-8,%3Csvg%3E%3C/svg%3E';
+  threeImg.dataset.isPlaceholder = 'true';
+  threeImg.setAttribute('data-is-placeholder', 'true');
+  threeImg.dataset.proxyFallbackTried = 'true';
+  threeImg.classList.add('object-contain');
+  appSandbox.updateSearchResultCard(threeCard, [src1, src2, src3], 8.0, 'g3');
+  assert.equal(threeImg.src, 'https://good3.example/3.jpg');
+  assert.equal(threeImg.dataset.originalSrc, 'https://good3.example/3.jpg');
+  assert.equal(threeImg.dataset.isPlaceholder, undefined);
+  // If good3 also fails, subsequent updates must NOT cycle back to bad1 or bad2
+  const placeholderSrc = 'data:image/svg+xml;charset=UTF-8,%3Csvg%3E%3C/svg%3E';
+  threeImg.src = placeholderSrc;
+  threeImg.dataset.isPlaceholder = 'true';
+  threeImg.setAttribute('data-is-placeholder', 'true');
+  appSandbox.updateSearchResultCard(threeCard, [src1, src2, src3], 8.0, 'g3');
+  assert.equal(threeImg.src, placeholderSrc);
+  assert.equal(threeImg.dataset.isPlaceholder, 'true');
 });
 
 test('v1.10.12 P2-14, P2-15, P2-16 & UX-7: tv-mode textarea/SW banner, password forceHidePanel, search-filter 剧场版, config-manager shapes, douban queue/retry', async () => {
