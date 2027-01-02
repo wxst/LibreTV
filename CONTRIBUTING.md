@@ -20,28 +20,32 @@ Use `http://localhost:8080` for full local testing. A static file server is not 
 
 ## Required Checks
 
-Run these before opening a pull request:
+Run these before opening a pull request (matching `.github/workflows/ci.yml`):
 
 ```bash
 npm test
-node --check js/config.js
-node --check js/api.js
-node --check js/app.js
-node --check js/player.js
-node --check js/pwa-register.js
-node --check service-worker.js
+npm run version:check
+npm run android-update:check
+for file in server-api/*.mjs scripts/*.mjs server.mjs service-worker.js; do node --check "$file"; done
+find js -type f -name '*.js' | sort | xargs -n 1 node --check
+find functions -type f -name '*.js' | sort | xargs -n 1 node --check
+bash -n scripts/*.sh
+sh -n docker-entrypoint.sh
 git diff --check -- . ':(exclude)package-lock.json'
 ```
 
 ## Version Rule
 
-Every user-visible change must update:
+Every user-visible change must update (use `npm run version:bump -- <semver>` to keep them in sync):
 
 - `package.json`
 - `package-lock.json`
 - `SITE_CONFIG.version` in `js/config.js`
 - `VERSION.txt`
+- `APP_VERSION` in `service-worker.js`
 - `CHANGELOG.md`
+
+After updating Android APKs, also run `node scripts/sync-android-update.mjs` and verify with `npm run android-update:check`.
 
 Use patch versions for fixes, source refreshes, documentation maintenance, and deployment work. Use minor versions for new user-facing features.
 

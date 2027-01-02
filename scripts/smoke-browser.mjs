@@ -1,7 +1,10 @@
-import { spawnSync } from 'node:child_process';
+import assert from 'node:assert/strict';
 import process from 'node:process';
+import { launchSmokeBrowser, loginSmokeContext } from './smoke-helpers.mjs';
 
+// Reuse project or global playwright via smoke-helpers.mjs instead of floating npx.
 const baseUrl = process.env.LIBRETV_BASE_URL || 'http://127.0.0.1:8080';
+const password = process.env.LIBRETV_TEST_PASSWORD;
 
 async function assertHttpOk(pathname) {
   const url = new URL(pathname, baseUrl);
@@ -11,22 +14,33 @@ async function assertHttpOk(pathname) {
   }
 }
 
-function runPlaywrightCli(args) {
-  const result = spawnSync('npx', ['--yes', '--package', '@playwright/cli', 'playwright-cli', ...args], {
-    stdio: 'inherit',
-    shell: process.platform === 'win32'
-  });
-
-  if (result.status !== 0) {
-    process.exit(result.status || 1);
-  }
-}
-
 await assertHttpOk('/manifest.json');
 await assertHttpOk('/service-worker.js');
-runPlaywrightCli(['open', baseUrl]);
-runPlaywrightCli(['goto', new URL('/diagnostics.html', baseUrl).toString()]);
-runPlaywrightCli(['snapshot']);
-runPlaywrightCli(['close']);
+
+const browser = await launchSmokeBrowser();
+const context = await browser.newContext({ serviceWorkers: 'block' });
+const pageErrors = [];
+
+try {
+  if (password) {
+    await loginSmokeContext(context, baseUrl, password);
+  }
+
+  const page = await context.newPage();
+  page.setDefaultTimeout(30000);
+  page.on('pageerror', error => pageErrors.push(error.message));
+
+  await page.goto(baseUrl, { waitUntil: 'load' });
+  await page.goto(new URL('/diagnostics.html', baseUrl).toString(), { waitUntil: 'load' });
+  await page.locator('#diagnostics-root').waitFor({ state: 'visible' });
+  await page.locator('#password-status').waitFor({ state: 'visible' });
+  await page.locator('#proxy-status').waitFor({ state: 'visible' });
+  await page.locator('#sourceHealthButton').waitFor({ state: 'visible' });
+
+  assert.deepEqual(pageErrors, [], `unexpected pageerror(s): ${pageErrors.join('; ')}`);
+} finally {
+  await context.close();
+  await browser.close();
+}
 
 console.log(`LibreTV browser smoke checks passed for ${baseUrl}`);

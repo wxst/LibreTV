@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-const {chromium}=await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
+import { launchSmokeBrowser, loginSmokeContext } from './smoke-helpers.mjs';
 const configSource=await readFile(new URL('../js/config.js',import.meta.url),'utf8');
 const migrationVersionMatch=configSource.match(/const\s+DEFAULT_API_MIGRATION_VERSION\s*=\s*['"]([^'"]+)['"]/);
 if(!migrationVersionMatch){throw new Error('Missing DEFAULT_API_MIGRATION_VERSION in js/config.js');}
 const defaultApiMigrationVersion=migrationVersionMatch[1];
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH || '/usr/bin/chromium',headless:true,args:['--no-sandbox']});
+const browser=await launchSmokeBrowser();
 const base=process.env.LIBRETV_BASE_URL || 'http://127.0.0.1:8080';
 const password=process.env.LIBRETV_TEST_PASSWORD || 'browser-test-only';
 const context=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:'block'});
-const loginRes=await context.request.post(new URL('/api/auth/login',base).toString(),{data:{password}});
-assert.equal(loginRes.ok(),true,`login failed with HTTP ${loginRes.status()}`);
+await loginSmokeContext(context,base,password);
 await context.addInitScript((migrationVersion)=>{
  localStorage.setItem('hasSeenDisclaimer','true');localStorage.setItem('firstRunGuideSeen','true');
  localStorage.setItem('doubanEnabled','false');

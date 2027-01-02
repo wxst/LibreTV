@@ -226,6 +226,8 @@ scripts/deploy-vps.sh 用户名@服务器 [端口]   # 默认监听 127.0.0.1:80
 
 脚本会保留已有的 `PASSWORD_HASH` / `PASSWORD` / `API_KEY` 到 `/etc/libretv.env`（不回显密钥），移除旧版 `node_modules`，安装 `/usr/local/bin/libretv-update.sh`（自动 `flock` 互斥、语法预检、健康检查与失败回滚），并在 `127.0.0.1` 执行安全自检。
 
+> 注意：`/usr/local/bin/libretv-update.sh` 不会在日常自动更新时自我覆盖；如更新器脚本本身有变更，需要重新运行 `scripts/deploy-vps.sh`（或手动 `install` 覆盖）。
+
 ### 其他平台
 
 历史遗留且未在本维护版上验证过的 Vercel、Netlify 和 Render 配置文件已移除。目前支持并持续验证的部署方式为 Cloudflare Pages、Docker 和本地 Node.js 20+。
@@ -237,10 +239,19 @@ scripts/deploy-vps.sh 用户名@服务器 [端口]   # 默认监听 127.0.0.1:80
 | `PASSWORD` | 全部 | **必填**，访问密码（打开「设置」的独立密码默认关闭，可在设置面板内按设备自行添加、修改或关闭） |
 | `PASSWORD_HASH` | Cloudflare / Node / Docker | 可代替 `PASSWORD`，填密码的 SHA-256（小写十六进制），不留明文。生成：`printf '%s' '你的密码' \| sha256sum` |
 | `API_KEY` | Cloudflare / Node / Docker | 可选，开启[点播 API](#-点播-api给语音助手和其他程序用)。至少 16 位，建议用 `openssl rand -hex 32` 生成，不要和访问密码相同；不设置则 API 关闭 |
+| `SESSION_SECRET` | Cloudflare / Node / Docker | 可选（生产环境推荐），高熵随机串（如 `openssl rand -hex 32`），用于签名会话 Cookie，避免 Node 重启后现有会话失效 |
+| `TRUST_PROXY` | Node / Docker | 可选，反代信任范围（留空/auto 仅信任本机回环；可设为 `private`、IP/CIDR 列表、`1`/`true` 或 `0`/`false`）。宿主机 HTTPS Nginx 反代到 Docker 桥接容器时务必配置 |
+| `COOKIE_SECURE` | Node / Docker | 可选，会话 Cookie 的 `Secure` 标志：`auto`（默认，按 HTTPS/可信 `X-Forwarded-Proto` 判断）、`true` 或 `false` |
+| `STEALTH_MODE` | Cloudflare / Node / Docker | 可选，设为 `1` 开启隐身伪装模式：未登录访问受保护路径返回 `404` 并隐藏站内信息 |
 | `PORT` | Node / Docker | 监听端口，默认 `8080` |
-| `PROXY_URL` | Docker | 服务器访问资源站时使用的代理，如 `socks5://192.168.1.2:7890`（支持 http / socks4 / socks5） |
-| `REQUEST_TIMEOUT` | Node / Docker | 代理请求超时，毫秒，默认 `5000` |
+| `PROXY_URL` | Node / Docker | 服务器访问资源站时使用的代理，如 `socks5://192.168.1.2:7890`（Docker `proxychains4` 支持 http / socks4 / socks5；Node 原生代理也支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`） |
+| `REQUEST_TIMEOUT` | Node / Docker | 代理请求超时，毫秒，默认 `8000` |
+| `PROXY_IDLE_TIMEOUT` | Node / Docker | 代理流空闲超时，毫秒，默认 `60000` |
+| `MAX_RETRIES` | Node / Docker | 代理请求失败重试次数，默认 `2` |
+| `CACHE_MAX_AGE` | Node / Docker | 静态第三方库与图片（`libs/`、`image/`）缓存时长，默认 `1d` |
+| `API_V1_MAX_CONCURRENT` | Node / Docker | 点播 API（`/api/v1`）最大并发请求数限制 |
 | `BLOCKED_HOSTS`、`BLOCKED_IP_PREFIXES` | Node / Docker | 代理禁止访问的主机和内网网段，默认已屏蔽本机和常见内网 |
+| `FILTERED_HEADERS` | Node / Docker | 额外不转发的上游响应头（逗号分隔；敏感安全头已内置剥离） |
 
 ### 部署后自检
 
