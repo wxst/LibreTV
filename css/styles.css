@@ -689,7 +689,7 @@ body.tv-mode .touch-visible-action:focus-visible {
 }
 
 #passwordModal {
-    z-index: 80;
+    z-index: 10010;
 }
 
 .first-run-guide-content {

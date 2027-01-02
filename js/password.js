@@ -114,32 +114,9 @@ function handleAuthExpired() {
     if (authExpiredHandling) return;
     authExpiredHandling = true;
     try {
-        window.cancelPlayFromHistory?.();
         clearSessionVerified();
         settingsPasswordUnlocked = false;
-        if (typeof window.closeSettingsPanel === 'function') {
-            window.closeSettingsPanel();
-        } else {
-            const settingsPanel = document.getElementById('settingsPanel');
-            if (settingsPanel) {
-                settingsPanel.classList?.remove('show');
-                settingsPanel.setAttribute?.('aria-hidden', 'true');
-                settingsPanel.inert = true;
-                settingsPanel.setAttribute?.('inert', '');
-            }
-        }
-        if (typeof window.closeHistoryPanel === 'function') {
-            window.closeHistoryPanel();
-        } else {
-            const historyPanel = document.getElementById('historyPanel');
-            if (historyPanel) {
-                historyPanel.classList?.remove('show');
-                historyPanel.setAttribute?.('aria-hidden', 'true');
-                historyPanel.inert = true;
-                historyPanel.setAttribute?.('inert', '');
-            }
-        }
-        closeSettingsPasswordForm();
+        clearSensitiveViews({ keepPasswordModal: true });
         showPasswordModal();
     } finally {
         setTimeout(() => {
@@ -601,7 +578,15 @@ function isPasswordVerified() {
     }
 }
 
-function clearSensitiveViewsForLogout() {
+function clearSensitiveViews(options) {
+    const { keepPasswordModal = false } = options || {};
+    const hideDrawer = panel => {
+        if (!panel) return;
+        panel.classList?.remove('show');
+        panel.setAttribute?.('aria-hidden', 'true');
+        panel.inert = true;
+        panel.setAttribute?.('inert', '');
+    };
     window.cancelActiveSearch?.();
     window.cancelPlayFromHistory?.();
     window.cancelMovieSourceSpeedChecks?.();
@@ -609,29 +594,52 @@ function clearSensitiveViewsForLogout() {
     if (typeof window.closeSettingsPanel === 'function') {
         window.closeSettingsPanel();
     } else {
-        const settingsPanel = document.getElementById('settingsPanel');
-        settingsPanel?.classList?.remove('show');
-        settingsPanel?.setAttribute?.('aria-hidden', 'true');
-        closeSettingsPasswordForm();
+        hideDrawer(document.getElementById('settingsPanel'));
     }
     if (typeof window.closeHistoryPanel === 'function') {
         window.closeHistoryPanel();
     } else {
-        const historyPanel = document.getElementById('historyPanel');
-        historyPanel?.classList?.remove('show');
-        historyPanel?.setAttribute?.('aria-hidden', 'true');
+        hideDrawer(document.getElementById('historyPanel'));
     }
+    closeSettingsPasswordForm();
 
     const modal = document.getElementById('modal');
-    if (modal) {
-        modal.classList.add('hidden');
-        const modalContent = document.getElementById('modalContent');
-        if (modalContent) modalContent.innerHTML = '';
+    const modalContent = document.getElementById('modalContent');
+    if (modal && modalContent && typeof window.closeModal === 'function') {
+        window.closeModal();
     }
+    if (modal) {
+        modal.classList?.add('hidden');
+    }
+    if (modalContent) {
+        modalContent.innerHTML = '';
+    }
+
+    const castPanels = typeof document.querySelectorAll === 'function'
+        ? document.querySelectorAll('.cast-panel-backdrop')
+        : [];
+    for (const castPanel of castPanels || []) {
+        if (castPanel) castPanel.hidden = true;
+    }
+
+    const errorEl = document.getElementById('error');
+    if (errorEl?.style) errorEl.style.display = 'none';
+    const playerLoadings = typeof document.querySelectorAll === 'function'
+        ? Array.from(document.querySelectorAll('#player-loading'))
+        : [];
+    if (!playerLoadings.length) {
+        const singleLoading = document.getElementById('player-loading');
+        if (singleLoading) playerLoadings.push(singleLoading);
+    }
+    for (const loadingEl of playerLoadings) {
+        if (loadingEl?.style) loadingEl.style.display = 'none';
+    }
+    const updateBanner = document.getElementById('androidAppUpdateBanner');
+    if (updateBanner) updateBanner.hidden = true;
 
     const results = document.getElementById('results');
     if (results) results.innerHTML = '';
-    document.getElementById('resultsArea')?.classList.add('hidden');
+    document.getElementById('resultsArea')?.classList?.add('hidden');
 
     const filterBar = document.getElementById('searchFilterBar');
     if (filterBar) {
@@ -642,20 +650,28 @@ function clearSensitiveViewsForLogout() {
     const historyList = document.getElementById('historyList');
     if (historyList) historyList.innerHTML = '';
     const continueWatching = document.getElementById('continueWatching');
-    if (continueWatching) continueWatching.classList.add('hidden');
+    if (continueWatching) continueWatching.classList?.add('hidden');
     const continueList = document.getElementById('continueWatchingList');
     if (continueList) continueList.innerHTML = '';
     const watchLater = document.getElementById('watchLater');
-    if (watchLater) watchLater.classList.add('hidden');
+    if (watchLater) watchLater.classList?.add('hidden');
     const watchLaterList = document.getElementById('watchLaterList');
     if (watchLaterList) watchLaterList.innerHTML = '';
     const recentSearches = document.getElementById('recentSearches');
     if (recentSearches) recentSearches.innerHTML = '';
 
     const doubanArea = document.getElementById('doubanArea');
-    if (doubanArea) doubanArea.classList.add('hidden');
+    if (doubanArea) doubanArea.classList?.add('hidden');
     const doubanResults = document.getElementById('douban-results');
     if (doubanResults) doubanResults.innerHTML = '';
+
+    if (!keepPasswordModal) {
+        const passwordModal = document.getElementById('passwordModal');
+        if (passwordModal) {
+            if (passwordModal.style) passwordModal.style.display = 'none';
+            passwordModal.classList?.add('hidden');
+        }
+    }
 }
 
 /**
@@ -673,8 +689,7 @@ async function logoutPassword(options = {}) {
     } finally {
         clearSessionVerified();
         settingsPasswordUnlocked = false;
-        closeSettingsPasswordForm();
-        clearSensitiveViewsForLogout();
+        clearSensitiveViews({ keepPasswordModal: showModal });
         lastAuthState = { ...lastAuthState, authenticated: false, allowed: false };
         if (showModal) {
             showPasswordModal();
@@ -707,6 +722,7 @@ window.waitForPasswordReady = waitForPasswordReady;
 window.getAuthState = getAuthState;
 window.isAuthReadyForApp = isAuthReadyForApp;
 window.isAuthReady = isAuthReady;
+window.clearSensitiveViews = clearSensitiveViews;
 window.handleAuthExpired = handleAuthExpired;
 
 // SHA-256 实现（保留供配置导出等非鉴权功能使用；HTTP 环境下按需懒加载 libs/sha256.min.js）

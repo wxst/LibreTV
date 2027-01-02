@@ -125,11 +125,20 @@ function refreshDoubanAdultTagState() {
 
     const doubanArea = document.getElementById('doubanArea');
     const shouldReload = tagChanged || doubanCurrentTag === ADULT_RECOMMEND_TAG;
-    if (
-        shouldReload
-        && localStorage.getItem('doubanEnabled') === 'true'
-        && (!doubanArea || !doubanArea.classList.contains('hidden'))
-    ) {
+    if (!shouldReload) return;
+
+    if (doubanArea && doubanArea.classList.contains('hidden')) {
+        clearDoubanAutoLoadTimer();
+        doubanRenderSeq++;
+        const resultsContainer = document.getElementById('douban-results');
+        if (resultsContainer) resultsContainer.innerHTML = '';
+        doubanHiddenCount = 0;
+        doubanAutoLoads = 0;
+        updateDoubanHiddenNote();
+        return;
+    }
+
+    if (localStorage.getItem('doubanEnabled') === 'true') {
         renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
     }
 }

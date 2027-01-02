@@ -189,7 +189,7 @@ div.player-loading-text {
 }
 
 #passwordModal {
-    z-index: 80;
+    z-index: 10010;
 }
 
 .art-video-player {

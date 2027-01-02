@@ -221,9 +221,10 @@ test('v1.10.9 P2-9: TVMode.back closes player stats/help panels and drawer fallb
     assert.equal(panel.getAttribute('inert'), '');
   }
 
-  // 5. password.js handleAuthExpired() fallback drawer closes set inert = true and aria-hidden = 'true'
+  // 5. password.js handleAuthExpired() delegates to clearSensitiveViews(), whose fallback drawer closes set inert = true and aria-hidden = 'true'
   const settingsPanel = makePanelMock();
   const historyPanel = makePanelMock();
+  const clearFnSrc = extractFunction(passwordSrc, 'clearSensitiveViews');
   const fnSrc = extractFunction(passwordSrc, 'handleAuthExpired');
   const pwSandbox = {
     authExpiredHandling: false,
@@ -237,7 +238,7 @@ test('v1.10.9 P2-9: TVMode.back closes player stats/help panels and drawer fallb
     showPasswordModal() {},
     setTimeout() {}
   };
-  vm.runInNewContext(fnSrc, pwSandbox);
+  vm.runInNewContext(`${clearFnSrc}\n${fnSrc}`, pwSandbox);
   pwSandbox.handleAuthExpired();
 
   for (const panel of [settingsPanel, historyPanel]) {

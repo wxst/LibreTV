@@ -516,7 +516,8 @@ test('v1.10.9 P1-10: QuickPlay stops immediately on 401 and AbortError without a
   assert.equal(authCase.getAuthCalls(), 1);
   assert.match(authCase.statusNode.textContent, /登录已过期/);
 
-  // Manual cancel during in-flight detailFor throws AbortError -> preserves manual status and exits immediately
+  // Manual cancel during in-flight detailFor throws AbortError -> preserves manual status and stays ready for choice;
+  // external stop() exits immediately without awaiting hanging discovery.
   let rejectDetail;
   const manualCase = makeHarness({
     detailImpl: async () => new Promise((_res, rej) => { rejectDetail = rej; }),
@@ -529,12 +530,18 @@ test('v1.10.9 P1-10: QuickPlay stops immediately on 401 and AbortError without a
   const abortErr = new Error('aborted');
   abortErr.name = 'AbortError';
   rejectDetail(abortErr);
-  const manualResult = await Promise.race([
+  const manualState = await Promise.race([
+    pending,
+    new Promise(resolve => setTimeout(() => resolve('WAITING_FOR_CHOICE'), 40))
+  ]);
+  assert.equal(manualState, 'WAITING_FOR_CHOICE', 'manual() keeps prepare() waiting for in-place candidate choice');
+  assert.equal(manualCase.statusNode.textContent, '请选择资源', 'must not overwrite manual selection status');
+  manualCase.quick.stop();
+  const stopResult = await Promise.race([
     pending,
     new Promise(resolve => setTimeout(() => resolve('TIMED_OUT'), 250))
   ]);
-  assert.equal(manualResult, false);
-  assert.equal(manualCase.statusNode.textContent, '请选择资源', 'must not overwrite manual selection status');
+  assert.equal(stopResult, false, 'stop() must exit immediately without awaiting hanging discovery');
 });
 
 // ---------------------------------------------------------------------------

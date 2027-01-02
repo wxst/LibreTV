@@ -82,6 +82,7 @@
         const value = String(rawPath || '').trim();
         if (!value || value.includes('..') || value.includes('\\') || value.includes('?') || value.includes('#')) return '';
         if (/^\/\/|^[a-z][a-z0-9+.-]*:/i.test(value)) return '';
+        if (/^download\/[^/]+\.apk$/i.test(value)) return value;
         if (!/^\/(?:[^/]+\/)*download\/[^/]+\.apk$/i.test(value)) return '';
         const segments = value.split('/').slice(1);
         if (segments.some(seg => seg === '.' || seg === '..')) return '';
@@ -114,6 +115,9 @@
         const safePath = safeApkPath(rawPath);
         if (!safePath) return '';
         const basePath = resolveSiteBasePath();
+        if (/^download\//i.test(safePath)) {
+            return `${basePath}${safePath}`;
+        }
         if (basePath !== '/' && /^\/download\//i.test(safePath)) {
             return `${basePath.slice(0, -1)}${safePath}`;
         }
@@ -403,7 +407,10 @@
             renderState({ state: 'checking', manual: true, legacy: true });
         }
         try {
-            const response = await fetch(resolveManifestUrl(), { cache: 'no-store' });
+            const response = await fetch(resolveManifestUrl(), {
+                cache: 'no-store',
+                credentials: 'same-origin'
+            });
             if (!response || !response.ok) {
                 if (manual) {
                     const msg = response && response.status === 404
@@ -585,6 +592,16 @@
         if (kind === 'ios') return;
         const card = document.getElementById('androidAppDownloadCard');
         if (!card) return;
+        for (const [selector, fallbackPath] of [
+            ['.android-app-phone', '/download/LibreTV.apk'],
+            ['.android-app-tv', '/download/LibreTV-TV.apk']
+        ]) {
+            const link = card.querySelector?.(selector);
+            if (!link) continue;
+            const rawHref = link.getAttribute?.('href') || fallbackPath;
+            const resolvedHref = resolveApkHref(rawHref) || resolveApkHref(fallbackPath);
+            if (resolvedHref) link.setAttribute?.('href', resolvedHref);
+        }
         const recommended = kind === 'tv' ? '.android-app-tv' : kind === 'phone' ? '.android-app-phone' : '';
         if (recommended) {
             card.querySelector(recommended)?.classList.add('lt-btn-primary');
