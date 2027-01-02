@@ -20,12 +20,15 @@ import {
   validApiYear
 } from './douban.mjs';
 import { loadPoster } from './poster.mjs';
+import { M3U8_CONTENT_TYPE } from './hls-rewrite.mjs';
 import { buildQueryPath, combineSignal } from './http-utils.mjs';
-import { loadPlaylist } from './stream.mjs';
+import { PLAYLIST_TOTAL_TIMEOUT_MS, loadPlaylist } from './stream.mjs';
 import { guide, openapi } from './docs.mjs';
 
 const MIN_KEY_LENGTH = 16;
 const MAX_EXCLUDE_LENGTH = 400;
+const FIRST_PLAYABLE_BUDGET_MS = 6000;
+const isHlsUrl = url => /\.m3u8(\?|$)/i.test(String(url || ''));
 const KINDS = ['电影', '剧集', '动漫', '综艺', '纪录片', '短剧'];
 const SUBJECT_HINT_KINDS = [...BROWSE_KINDS, '剧集'];
 const SORTS = BROWSE_SORTS;
@@ -384,9 +387,13 @@ async function play(params, { fetchText, signal }) {
     let ownTooHigh = null;
     let ownFailed = false;
     // 自己这条线路可用且满足 max_height 时直接返回，切下一集更快；
+    // 显式 id 为直链视频文件（如 .mp4）且未被 exclude 时直接快路径返回，不再触发跨站 12s 搜索；
     // 超出 max_height 时记为备选并继续查其他线路，避免提前返回高码率版本；
     // 失败时不塞回 lines，避免对同一条失效 m3u8 二次抓取。
     if (!excluded.has(params.id)) {
+      if (!isHlsUrl(episodes[at].url)) {
+        return playback({ item: own, episodes, at, verified: false, stream: null }, params, excluded);
+      }
       const ready = await firstPlayable([{ item: own, episodes, at }], params, fetchText, signal);
       if (ready?.verified) {
         if (fitsHeight(ready, params.max_height)) return playback(ready, params, excluded);
@@ -486,26 +493,63 @@ function episodeMissing(item, episodes) {
     { id: catalog.idOf(item), episode_count: episodes.length, latest: episodes.at(-1)?.name || null });
 }
 
-// 四条一批同时试，最先确认可用的胜出，同时取消同批其余请求。资源站可能只拦截服务器所在地区而终端能播，
-// 所以全都连不上时仍返回第一条，并标明 verified: false。
-async function firstPlayable(lines, params, fetchText, outerSignal) {
+function isTimeoutFailure(error, budgetSignal, outerSignal) {
+  if (budgetSignal?.aborted && !outerSignal?.aborted) return true;
+  if (!error) return false;
+  return error.name === 'TimeoutError' || error.code === 'ETIMEDOUT';
+}
+
+// 四条一批同时试，整体设 6s 上限；最先确认可用的胜出，同时取消同批其余请求。
+// 首批全超时（常见于地区封锁）或总预算耗尽时提前降级返回第一条，标明 verified: false。
+async function firstPlayable(lines, params, fetchText, outerSignal, { budgetMs = FIRST_PLAYABLE_BUDGET_MS } = {}) {
   const tooHigh = [];
-  for (let start = 0; start < Math.min(lines.length, 8); start += 4) {
-    if (outerSignal?.aborted) throw outerSignal.reason || new DOMException('Aborted', 'AbortError');
-    const controller = new AbortController();
-    const { signal, cleanup } = combineSignal(outerSignal, controller.signal);
-    const tries = lines.slice(start, start + 4).map(async line => {
-      const { url } = line.episodes[line.at];
-      if (!/\.m3u8(\?|$)/i.test(url)) throw new Error('不是播放列表');
-      const ready = { ...line, verified: true, stream: await loadPlaylist(url, params.max_height, fetchText, signal) };
-      if (fitsHeight(ready, params.max_height)) return ready;
-      tooHigh.push(ready);
-      throw new Error('清晰度超过上限');
-    });
-    try { return await Promise.any(tries); } catch { /* 这一批都不行，试下一批 */ } finally {
-      controller.abort();
-      cleanup();
+  const startedAt = Date.now();
+  const effectiveBudgetMs = Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : FIRST_PLAYABLE_BUDGET_MS;
+  const budget = combineSignal(effectiveBudgetMs, outerSignal);
+  try {
+    for (let start = 0; start < Math.min(lines.length, 8); start += 4) {
+      if (outerSignal?.aborted) throw outerSignal.reason || new DOMException('Aborted', 'AbortError');
+      const remainingMs = effectiveBudgetMs - (Date.now() - startedAt);
+      if (remainingMs <= 0 || budget.signal?.aborted) break;
+      const controller = new AbortController();
+      const { signal, cleanup } = combineSignal(budget.signal, controller.signal);
+      let hlsAttempts = 0;
+      let timedOutAttempts = 0;
+      const hopBudgetMs = Math.min(PLAYLIST_TOTAL_TIMEOUT_MS, remainingMs);
+      const tries = lines.slice(start, start + 4).map(async line => {
+        const { url } = line.episodes[line.at];
+        if (!isHlsUrl(url)) throw new Error('不是播放列表');
+        hlsAttempts++;
+        try {
+          const ready = {
+            ...line,
+            verified: true,
+            stream: await loadPlaylist(url, params.max_height, fetchText, signal, { totalTimeoutMs: hopBudgetMs })
+          };
+          if (fitsHeight(ready, params.max_height)) return ready;
+          tooHigh.push(ready);
+          throw new Error('清晰度超过上限');
+        } catch (error) {
+          if (isTimeoutFailure(error, budget.signal, outerSignal)) {
+            timedOutAttempts++;
+          }
+          throw error;
+        }
+      });
+      try {
+        return await Promise.any(tries);
+      } catch {
+        // 首批全部 HLS 探测均超时且未发现超清晰度备选：判定上游地区阻断/拥塞，提前降级返回
+        if (hlsAttempts > 0 && timedOutAttempts === hlsAttempts && tooHigh.length === 0) {
+          break;
+        }
+      } finally {
+        controller.abort();
+        cleanup();
+      }
     }
+  } finally {
+    budget.cleanup();
   }
   if (outerSignal?.aborted) throw outerSignal.reason || new DOMException('Aborted', 'AbortError');
   return tooHigh.sort((a, b) => a.stream.height - b.stream.height)[0] || { ...lines[0], verified: false, stream: null };
@@ -583,13 +627,13 @@ async function playlist(params, { fetchText, signal }) {
   const episodes = catalog.episodesOf(item);
   const entry = episodes[params.index - 1];
   if (!entry) throw episodeMissing(item, episodes);
-  if (!/\.m3u8(\?|$)/i.test(entry.url)) throw new ApiError(404, 'not_hls', '这条线路是整个视频文件，没有播放列表', '直接播放 play 返回的 direct_url');
+  if (!isHlsUrl(entry.url)) throw new ApiError(404, 'not_hls', '这条线路是整个视频文件，没有播放列表', '直接播放 play 返回的 direct_url');
   let result;
   try { result = await loadPlaylist(entry.url, params.max_height, fetchText, signal); } catch (error) {
     throw new ApiError(502, 'playlist_unavailable', '服务器取不到这条线路的播放列表', '多半是资源站不让服务器所在地区访问：直接播放 play 返回的 direct_url（可能带广告），放不了再请求 switch_line_path 换线路',
       { detail: String(error?.message || '').slice(0, 120) });
   }
-  return new Response(result.content, { headers: { 'content-type': 'application/vnd.apple.mpegurl', 'x-ads-removed-seconds': String(result.adSeconds) } });
+  return new Response(result.content, { headers: { 'content-type': M3U8_CONTENT_TYPE, 'x-ads-removed-seconds': String(result.adSeconds) } });
 }
 
 const doubanUpstream = error => new ApiError(502, 'upstream_unavailable', '豆瓣推荐服务暂时没有响应', '稍后重试一次；豆瓣故障不影响 search、detail 和 play', { detail: String(error?.message || '').slice(0, 120) });

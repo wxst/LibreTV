@@ -90,7 +90,6 @@ export function openapi(routes) {
   const paths = {};
   for (const [path, route] of Object.entries(routes)) {
     const type = TYPES[route.id] || 'application/json';
-    const hasParams = Object.keys(route.params).length > 0;
     const hasNotFound = NOT_FOUND_ROUTES.has(route.id);
     const hasUpstream = UPSTREAM_ROUTES.has(route.id);
     const responseSchema = type === 'application/json'
@@ -116,11 +115,11 @@ export function openapi(routes) {
         })),
         responses: {
           200: { description: '成功', content: { [type]: { schema: responseSchema } } },
+          400: errorResponse('参数有误'),
           401: errorResponse('请求头里没有正确的 key，或 key 写在了网址里'),
           405: errorResponse('仅支持 GET 请求'),
           500: errorResponse('服务器内部错误'),
           503: errorResponse('API 未开启（未配置有效 API_KEY）或服务当前并发繁忙'),
-          ...(hasParams ? { 400: errorResponse('参数有误') } : {}),
           ...(hasNotFound ? { 404: errorResponse(notFoundDesc) } : {}),
           ...(hasUpstream ? { 502: errorResponse(badGatewayDesc) } : {}),
           ...(route.id === 'getPlayback' ? { 409: errorResponse('同名或相近的片有多部，见 error.choices') } : {}),
@@ -140,7 +139,23 @@ export function openapi(routes) {
       schemas: {
         Error: {
           type: 'object', required: ['error'],
-          properties: { error: { type: 'object', required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' }, hint: { type: 'string' }, choices: { type: 'array', items: { type: 'object' } }, candidates: { type: 'array', items: { type: 'object' } } } } }
+          properties: {
+            error: {
+              type: 'object',
+              required: ['code', 'message'],
+              properties: {
+                code: { type: 'string' },
+                message: { type: 'string' },
+                hint: { type: 'string' },
+                detail: { type: 'string' },
+                id: { type: 'string' },
+                episode_count: { type: 'integer' },
+                latest: { type: ['string', 'null'] },
+                choices: { type: 'array', items: { type: 'object' } },
+                candidates: { type: 'array', items: { type: 'object' } }
+              }
+            }
+          }
         }
       }
     }
