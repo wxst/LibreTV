@@ -45,7 +45,7 @@ export const KIND_REGIONS = Object.freeze({
   电视剧: Object.freeze([...DoubanFilter.REGIONS.tv]),
   综艺: Object.freeze([...DoubanFilter.REGIONS.tv]),
   动漫: Object.freeze([...DoubanFilter.REGIONS.tv]),
-  纪录片: Object.freeze([...DoubanFilter.REGIONS.tv])
+  纪录片: Object.freeze([...DoubanFilter.REGIONS.movie])
 });
 
 export const FAMILY_EXCLUDED_GENRES = Object.freeze([
@@ -773,6 +773,10 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
       }
     }
 
+    if (singleFractionalScoreBand && playable && batch.length > 1) {
+      batch.sort((a, b) => (b.rating || 0) - (a.rating || 0) || (b.rating_count || 0) - (a.rating_count || 0));
+    }
+
     if (playable && batch.length) {
       const remainingNeed = targetCount - matched.length;
       const checked = await filterPlayableWithBudget(batch, remainingNeed, fetchText, signal, deadlineMs);
@@ -792,7 +796,8 @@ export async function browseDouban(params, { fetchText, signal } = {}) {
     }
   }
 
-  if (singleFractionalScoreBand && matched.length > 1) {
+  // 仅固定扫描窗口（非 playable）做全窗口重排；playable=1 按批内降序追加，避免翻页扩窗重排导致跨页重复
+  if (fixedFractionalWindow && matched.length > 1) {
     matched.sort((a, b) => (b.rating || 0) - (a.rating || 0) || (b.rating_count || 0) - (a.rating_count || 0));
   }
 
@@ -873,11 +878,13 @@ export async function resolveDoubanSubjectByTitleYear(title, year, kind, fetchTe
     const posterUrl = extractRawPosterUrl(target);
     if (posterUrl) rememberDoubanPoster(id, posterUrl);
     seenIds.add(id);
+    const kindTarget = target?.type ? target : { ...target, type };
     matches.push({
       douban_id: id,
       title: candTitle,
       year: parsed.year,
       type,
+      kind: inferDoubanKind(kindTarget, parsed.genres),
       yearDiff: wantedYear && candYear ? Math.abs(candYear - wantedYear) : 0,
       posterUrl
     });
@@ -1004,7 +1011,7 @@ export async function getSimilar({ douban_id: rawDoubanId, title, year, kind, li
       douban_id: resolved.douban_id,
       title: resolved.title,
       year: resolved.year,
-      kind: resolved.type === 'tv' ? '电视剧' : '电影',
+      kind: resolved.kind || inferDoubanKind({ type: resolved.type }),
       poster_path: resolved.posterUrl ? `/api/v1/poster?douban_id=${encodeURIComponent(resolved.douban_id)}` : null
     };
   }
@@ -1086,6 +1093,8 @@ export async function getSubjectInfo({ douban_id: rawDoubanId, title, year, kind
   const regions = Array.isArray(data.countries) ? extractNameList(data.countries) : (base.region ? [base.region] : []);
   const durations = Array.isArray(data.durations) ? [...new Set(data.durations.map(cleanText).filter(Boolean))] : [];
   const epCount = Number(data.episodes_count);
+  const detailActors = extractNameList(data.actors);
+  const actors = (detailActors.length ? detailActors : base.actors).slice(0, 12);
 
   return {
     douban_id: base.douban_id,
@@ -1097,7 +1106,7 @@ export async function getSubjectInfo({ douban_id: rawDoubanId, title, year, kind
     regions,
     genres: base.genres,
     directors: base.directors,
-    actors: extractNameList(data.actors).slice(0, 12),
+    actors,
     durations,
     episode_count: Number.isFinite(epCount) && epCount > 0 ? Math.round(epCount) : null,
     rating: base.rating,
@@ -1139,13 +1148,7 @@ async function fetchSubjectSuggestFailOpen(name, fetchText, outerSignal) {
   const url = `https://movie.douban.com/j/subject_suggest?${new URLSearchParams({ q: name })}`;
   const { signal, cleanup } = combineSignal(SUGGEST_TIMEOUT_MS, outerSignal);
   try {
-    const res = await fetchText(url, {
-      timeout: SUGGEST_TIMEOUT_MS,
-      accept: 'application/json',
-      referer: DOUBAN_REFERER,
-      ...(signal ? { signal } : {})
-    });
-    const parsed = JSON.parse(res.body);
+    const parsed = await fetchDoubanJson(url, fetchText, signal, { timeout: SUGGEST_TIMEOUT_MS });
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];

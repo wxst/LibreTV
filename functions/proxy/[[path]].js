@@ -63,7 +63,31 @@ const PROBE_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_KV_BYTES = 2 * 1024 * 1024;
 const MIN_CACHE_TTL = 60;
 const DEFAULT_CACHE_TTL = 86400;
+const RETRYABLE_UPSTREAM_STATUSES = new Set([502, 503, 504]);
+const RETRY_BACKOFF_MIN_MS = 150;
+const RETRY_BACKOFF_MAX_MS = 300;
+const MAX_TRANSIENT_RETRIES = 1;
 const ENCODER = new TextEncoder();
+
+function waitRetryBackoff(signal, minMs = RETRY_BACKOFF_MIN_MS, maxMs = RETRY_BACKOFF_MAX_MS) {
+    if (signal?.aborted) {
+        return Promise.reject(Object.assign(new Error('请求已取消'), { name: 'AbortError' }));
+    }
+    const span = Math.max(0, maxMs - minMs);
+    const delayMs = minMs + Math.floor(Math.random() * (span + 1));
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(Object.assign(new Error('请求已取消'), { name: 'AbortError' }));
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, delayMs);
+        timer.unref?.();
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
 
 function applyProxySecurityHeaders(headers, request, { includeNoStore = false, includeCsp = true } = {}) {
     return applyBaselineSecurityHeaders(headers, {
@@ -458,19 +482,41 @@ export async function onRequest(context) {
     }
 
     async function fetchContentWithType(targetUrl, rangeHeader = '', method = 'GET') {
-        const headers = new Headers({
-            'User-Agent': getRandomUserAgent(),
-            'Accept': '*/*',
-            'Accept-Language': request.headers.get('Accept-Language') || 'zh-CN,zh;q=0.9,en;q=0.8',
-            'Referer': getTargetReferer(targetUrl)
-        });
-        if (rangeHeader) {
-            headers.set('Range', rangeHeader);
-        }
+        const canRetryTransient = method === 'GET' || method === 'HEAD';
+        const buildUpstreamHeaders = () => {
+            const hdrs = new Headers({
+                'User-Agent': getRandomUserAgent(),
+                'Accept': '*/*',
+                'Accept-Language': request.headers.get('Accept-Language') || 'zh-CN,zh;q=0.9,en;q=0.8',
+                'Referer': getTargetReferer(targetUrl)
+            });
+            if (rangeHeader) {
+                hdrs.set('Range', rangeHeader);
+            }
+            return hdrs;
+        };
 
         try {
             logDebug(`开始直接请求: ${targetUrl}`);
-            const { response, finalUrl, cleanup } = await safeFetch(targetUrl, headers, method);
+            let fetched = null;
+            for (let attempt = 0; ; attempt++) {
+                const result = await safeFetch(targetUrl, buildUpstreamHeaders(), method);
+                if (
+                    canRetryTransient &&
+                    RETRYABLE_UPSTREAM_STATUSES.has(result.response.status) &&
+                    attempt < MAX_TRANSIENT_RETRIES &&
+                    !request.signal?.aborted
+                ) {
+                    result.cleanup();
+                    await result.response.body?.cancel?.().catch(() => {});
+                    logDebug(`上游返回瞬态 ${result.response.status}，退避后重试 (${attempt + 1}/${MAX_TRANSIENT_RETRIES}): ${result.finalUrl}`);
+                    await waitRetryBackoff(request.signal);
+                    continue;
+                }
+                fetched = result;
+                break;
+            }
+            const { response, finalUrl, cleanup } = fetched;
 
             if (isNullBodyStatus(response.status)) {
                 cleanup();
@@ -478,6 +524,30 @@ export async function onRequest(context) {
                 const contentType = response.headers.get('Content-Type') || '';
                 logDebug(`空体状态码响应: ${response.status} - ${finalUrl}`);
                 return { content: null, contentType, responseHeaders: response.headers, isBinary: false, streamDirectly: true, status: response.status, finalUrl };
+            }
+
+            // 绝不透传第三方上游 401/407，避免触发前端全站登出
+            if (isUpstreamAuthStatus(response.status)) {
+                cleanup();
+                await response.body?.cancel?.().catch(() => {});
+                logDebug(`上游鉴权响应 ${response.status} 映射为 502 - ${finalUrl}`);
+                const err = new Error(`上游返回 HTTP ${response.status}`);
+                err.status = 502;
+                throw err;
+            }
+
+            const contentType = response.headers.get('Content-Type') || '';
+
+            // 对齐 server.mjs：非 401/407 的 4xx 透传状态码（由 createResponse 补齐 no-store、内容类型净化与安全头）
+            if (response.status >= 400 && response.status < 500) {
+                logDebug(`透传上游 4xx 状态码: ${response.status} ${response.statusText} - ${finalUrl}`);
+                if (method === 'HEAD') {
+                    cleanup();
+                    await response.body?.cancel?.().catch(() => {});
+                    return { content: null, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
+                }
+                const content = wrapStreamWithCleanup(response.body, cleanup);
+                return { content, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
 
             if (!response.ok) {
@@ -489,7 +559,6 @@ export async function onRequest(context) {
                 throw err;
             }
 
-            const contentType = response.headers.get('Content-Type') || '';
             const declaredM3u8ContentType = isM3u8ContentType(contentType);
             if (method === 'HEAD') {
                 cleanup();
