@@ -1,21 +1,21 @@
 {
   "schema": 1,
   "updatedAt": "2027-01-02",
-  "notes": "修复子路径更新与下载链接、过期元数据重试死循环、后台/授权超时卡死、WebView 外链/重定向与渲染进程崩溃恢复、Android 15 双倍安全区、预测返回与 DLNA 并发，优化配站滚动/取消与 TV 焦点及导出体验",
+  "notes": "修复手机常亮锁泄漏、更新检查抢占与 DLNA 切播竞态；优化 TV 导出、SSL 提示、刘海屏全屏与切换站点弹窗",
   "phone": {
     "applicationId": "io.github.wxst.libretv",
-    "versionCode": 12,
-    "versionName": "1.2.7",
+    "versionCode": 13,
+    "versionName": "1.2.8",
     "path": "/download/LibreTV.apk",
-    "size": 128920,
-    "sha256": "e49ff4f69854f68a74256e95b19ee904f4963d3750747305af272d32db177824"
+    "size": 131940,
+    "sha256": "74d9de93568d238fc79c25e3ee99bc39ebab0110750214a827f0f96a66999ad3"
   },
   "tv": {
     "applicationId": "io.github.wxst.libretv.tv",
-    "versionCode": 12,
-    "versionName": "1.2.7-tv",
+    "versionCode": 13,
+    "versionName": "1.2.8-tv",
     "path": "/download/LibreTV-TV.apk",
-    "size": 137512,
-    "sha256": "4d6221dab83803e939e657f0482970097f11e5c39bdd1e1dcea15f647113b2cc"
+    "size": 140644,
+    "sha256": "38c51f44b96e8ac319e291ef47d040d2fcffee551f1af29a301e4441d51c2ced"
   }
 }

@@ -2,6 +2,16 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.10.14 - 2027-01-02
+
+### 修复与优化
+
+- **Android 原生生命周期、更新竞态、弹窗管理与构建签名加固（`android/app/build.gradle`、`MainActivity.java`、`AppUpdater.java`、`res/values*/styles.xml`）**：Phone 端新增 `resetKeepScreenOn()` 在 `onPageStarted`/`openSite`/`showSetup`/`onRenderProcessGone` 清理 `FLAG_KEEP_SCREEN_ON`（TV 保持常亮）；`UpdateTaskCoordinator.tryBeginCheck(manual)` 阻止并发更新检查静默抢占并在全部退出路径清理活动任务；全屏返回键优先询问 `window.LibreTVBack()` 再回退 `exitFullscreen()`，切站/配置/崩溃/销毁统一执行 `exitFullscreen()` 与 `clearFileCallback()`，并通过 `startTracking()` + `onKeyUp` 避免 `KEYCODE_BACK` 与 API 33+ `OnBackInvokedCallback` 双触发；新增 `ManagedDialog` / `showManagedDialog` / `dismissManagedSlot` 统一 6 处弹窗槽位，守卫 `isFinishing()`/`isDestroyed()` 并在 `dismiss()` 抛异常时仍同步一次结算 `JsResult`；`onReceivedSslError` 无条件调用 `handler.cancel()` 并限定当前/已配置站点提示；优化 TV 直写 Downloads 导出、配置页交互、API 28–29 `DisplayCutout` 适配（`values-v28/styles.xml` `shortEdges`）及旧 `LEGACY_PENDING_INSTALL_KEYS` 一次性清理；`AppUpdater.java` 复用 `MainActivity.hasControlChars()` 并移除冗余 `isSameSite` 检查；`android/app/build.gradle` 改用 `rootProject.file`/`layout.buildDirectory`、先解码并注册 `TempKeystoreCleanupService`、临时密钥限定 `0600` 权限并在失败时即刻删除。
+- **DLNA 并发切播竞态修复（`DlnaClient.java`）**：移除冗余 `dlnaDeviceLocks`/`controlOrder`，改为同步按设备 `beginControl()` 与按设备 `pendingSeeks` 映射表，确保 `stop(tvA)` 仅中止目标设备 `play(tvA)` 而不影响其他设备的初始 seek。
+- **更新清单单遍校验与切换站点弹窗体验（`scripts/sync-android-update.mjs`、`js/android-app.js`）**：`sync-android-update.mjs` 增加读前 `statSync` 的 `MAX_APK_BYTES` 门禁，合并为单次读取/单次 EOCD 解析（保留 ZIP64/AXML/APK Sig Block 42 校验），并将 `MAX_NOTES_LENGTH` 收紧至 `500` 对齐 `AppUpdater.java`；`js/android-app.js` 用带无障碍支持的 `#messageBoxModal` 替换 `changeSite` 原生 `window.confirm`（接入 `ui.js`/`modal-accessibility.js`/`tv-mode.js` 焦点与 `LibreTVBack` 关闭链路，并保留 `window.confirm` 降级回退）。
+- **回归测试（`DlnaClientTest.java`、`MainActivityBridgeTest.java`、`test/v11011-android-sync.test.mjs`、`test/v11014-android-sync-ux.test.mjs`）**：补齐 DLNA 跨设备并发、弹窗销毁/异常结算、APK 单遍校验与切换站点弹窗测试。
+- **发布 Android Phone/TV 壳 `1.2.8`（`versionCode 13`）签名 APK**：使用官方发布签名证书（SHA-256 `17af9ca2...1ea7d9`）重新构建并更新 `download/LibreTV.apk`（`131940` B，`1.2.8`，SHA-256 `74d9de93...999ad3`）与 `download/LibreTV-TV.apk`（`140644` B，`1.2.8-tv`，SHA-256 `38c51f44...1c2ced`），同步生成 `download/android-update.json`。
+
 ## 1.10.13 - 2027-01-02
 
 ### 修复与优化

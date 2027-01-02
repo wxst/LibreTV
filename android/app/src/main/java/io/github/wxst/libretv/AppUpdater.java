@@ -97,15 +97,6 @@ final class AppUpdater {
         void onVerifying();
     }
 
-    private static boolean hasControlChars(String value) {
-        if (value == null) return true;
-        for (int i = 0; i < value.length(); i++) {
-            char ch = value.charAt(i);
-            if (ch <= 0x1f || ch == 0x7f || Character.isISOControl(ch)) return true;
-        }
-        return false;
-    }
-
     static String resolveManifestUrl(String siteUrl) {
         if (siteUrl == null || siteUrl.trim().isEmpty()) return null;
         try {
@@ -136,7 +127,7 @@ final class AppUpdater {
         String trimmedSite = siteUrl.trim();
         String trimmedPath = apkPath.trim();
         if (trimmedSite.isEmpty() || trimmedPath.isEmpty()) return null;
-        if (hasControlChars(trimmedSite) || hasControlChars(trimmedPath)) return null;
+        if (MainActivity.hasControlChars(trimmedSite) || MainActivity.hasControlChars(trimmedPath)) return null;
         if (trimmedPath.contains("\\") || trimmedPath.contains("..")
                 || trimmedPath.contains("?") || trimmedPath.contains("#")) {
             return null;
@@ -190,7 +181,7 @@ final class AppUpdater {
 
     static boolean isAllowedRedirect(String siteUrl, String fromUrl, String toUrl) {
         if (siteUrl == null || fromUrl == null || toUrl == null) return false;
-        if (hasControlChars(toUrl)) return false;
+        if (MainActivity.hasControlChars(toUrl)) return false;
         if (!MainActivity.isSameSite(siteUrl, toUrl)) return false;
         try {
             URI fromUri = new URI(fromUrl);
@@ -300,7 +291,7 @@ final class AppUpdater {
             throw new IOException("更新版本号无效");
         }
         String versionName = optString(entry, "versionName").trim();
-        if (versionName.isEmpty() || versionName.length() > 64 || hasControlChars(versionName)) {
+        if (versionName.isEmpty() || versionName.length() > 64 || MainActivity.hasControlChars(versionName)) {
             throw new IOException("更新版本名无效");
         }
         String path = optString(entry, "path").trim();
@@ -724,7 +715,7 @@ final class AppUpdater {
             if (userAgent != null && !userAgent.isEmpty()) {
                 conn.setRequestProperty("User-Agent", userAgent);
             }
-            if (cookie != null && !cookie.isEmpty() && MainActivity.isSameSite(siteUrl, currentUrl)) {
+            if (cookie != null && !cookie.isEmpty()) {
                 conn.setRequestProperty("Cookie", cookie);
             }
             if (activeConn != null) activeConn.set(conn);
