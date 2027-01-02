@@ -490,8 +490,8 @@ function saveCustomApi(index = null) {
         showToast('详情页链接格式不正确，需以http://或https://开头', 'warning');
         return;
     }
-    if (url.endsWith('/')) url = url.slice(0, -1);
-    if (detail.endsWith('/')) detail = detail.slice(0, -1);
+    url = url.replace(/\/+$/, '');
+    detail = detail.replace(/\/+$/, '');
     const previous = isEditing ? customAPIs[index] : null;
     const entry = { name, url, detail, isAdult };
     if (isEditing) {
@@ -1062,9 +1062,9 @@ function handlePopState(event) {
 
 // 设置事件监听器
 function setupEventListeners() {
-    // 回车搜索
-    document.getElementById('searchInput').addEventListener('keypress', function (e) {
-        if (e.key === 'Enter') {
+    // 回车搜索（忽略输入法组合态）
+    document.getElementById('searchInput').addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && !e.isComposing) {
             search();
         }
     });
@@ -1121,6 +1121,8 @@ function setupEventListeners() {
             if (typeof window.refreshDoubanAdultTagState === 'function') {
                 window.refreshDoubanAdultTagState();
             }
+            window.SourceAutopilot?.renderNotice?.();
+            window.SourceBenchmark?.renderNotice?.(null);
 
             // 切换黄色过滤开关后立即重新筛选并渲染当前搜索结果
             const sourceResults = rawSearchResults.length ? rawSearchResults : currentSearchResults;
@@ -1148,8 +1150,8 @@ function setupEventListeners() {
     }
 }
 
-// 重置搜索区域
-function resetSearchArea({ pushHistory = true } = {}) {
+// 清空内存搜索状态与输入框（登出/未授权清理用，不改动历史栈或豆瓣显示）
+function resetSearchState() {
     cancelActiveSearch();
     hasActiveSearchSnapshot = false;
     activeSearchCompletedSources.clear();
@@ -1157,15 +1159,27 @@ function resetSearchArea({ pushHistory = true } = {}) {
     rawSearchResults = [];
     currentSearchGroups = [];
     currentSearchGroupsByKey = new Map();
+    lastSearchRender = { query: '', completed: 0, total: 0 };
+    searchFilterBarSignature = '';
+    const input = document.getElementById('searchInput');
+    if (input) {
+        input.value = '';
+    }
+    const clearButton = document.getElementById('clearSearchInput');
+    clearButton?.classList?.add('hidden');
+}
+window.resetSearchState = resetSearchState;
+
+// 重置搜索区域
+function resetSearchArea({ pushHistory = true } = {}) {
+    resetSearchState();
     // 清理搜索结果
     document.getElementById('results').innerHTML = '';
-    document.getElementById('searchInput').value = '';
     const filterBar = document.getElementById('searchFilterBar');
     if (filterBar) {
         filterBar.hidden = true;
         filterBar.innerHTML = '';
     }
-    searchFilterBarSignature = '';
 
     // 恢复搜索区域的样式
     document.getElementById('resultsArea').classList.add('hidden');
@@ -1822,7 +1836,9 @@ function clearSearchInput() {
 // 劫持搜索框的value属性以检测外部修改
 function hookInput() {
     const input = document.getElementById('searchInput');
+    if (!input) return;
     const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    const initial = descriptor.get.call(input);
 
     // 重写 value 属性的 getter 和 setter
     Object.defineProperty(input, 'value', {
@@ -1839,8 +1855,8 @@ function hookInput() {
         }
     });
 
-    // 初始化输入框值为空字符串（避免初始值为 undefined）
-    input.value = '';
+    // 保留 DOMContentLoaded 前/bfcache 已有输入值，且不派发合成 input 事件
+    descriptor.set.call(input, initial != null ? String(initial) : '');
 }
 document.addEventListener('DOMContentLoaded', hookInput);
 
@@ -2747,8 +2763,13 @@ async function importConfig() {
 
 // 配置文件导出功能
 async function exportConfig() {
-    const config = await buildConfigExport();
-    saveStringAsFile(JSON.stringify(config), 'LibreTV-Settings_' + config.time + '.json');
+    try {
+        const config = await buildConfigExport();
+        saveStringAsFile(JSON.stringify(config), 'LibreTV-Settings_' + config.time + '.json');
+    } catch (error) {
+        console.error('导出配置失败:', error);
+        showToast(`导出配置失败：${error?.message || '请稍后重试'}`, 'error');
+    }
 }
 
 // 将字符串保存为文件
@@ -2765,7 +2786,7 @@ function saveStringAsFile(content, fileName) {
         }
     }
     // 创建Blob对象并指定类型
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const blob = new Blob([content], { type: `${mimeType};charset=utf-8` });
     // 生成临时URL
     const url = window.URL.createObjectURL(blob);
     // 创建<a>标签并触发下载
@@ -2818,7 +2839,11 @@ function showGroupedSearchSources(keyOrIndex) {
     // 清晰的版本排前面；同一版本再按资源站体检和实际播放表现排序
     const order = window.SourceAutopilot ? window.SourceAutopilot.rank(group.map(item => item.source_code)) : [];
     const rank = item => Math.floor(window.LibreExperience?.versionRank?.(item) ?? 3);
-    const ranked = [...group].sort((a, b) => rank(b) - rank(a) || order.indexOf(a.source_code) - order.indexOf(b.source_code));
+    const orderIndex = id => {
+        const idx = order.indexOf(id);
+        return idx === -1 ? Number.MAX_SAFE_INTEGER : idx;
+    };
+    const ranked = [...group].sort((a, b) => rank(b) - rank(a) || orderIndex(a.source_code) - orderIndex(b.source_code));
     ranked.forEach(item => {
         const button = document.createElement('button');
         button.type = 'button';

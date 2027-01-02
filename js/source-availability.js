@@ -203,24 +203,65 @@
         pending.clear();
     }
 
+    function isAuthBlocked() {
+        if (typeof window.isAuthReadyForApp === 'function') {
+            return !window.isAuthReadyForApp();
+        }
+        return Boolean(
+            window.isPasswordRequired?.()
+            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
+        );
+    }
+
+    function buildAvailabilityVodUrl(baseUrl, title) {
+        const query = API_CONFIG.search.path + encodeURIComponent(title);
+        if (typeof window.SourceUtils?.buildVodApiUrl === 'function') {
+            return window.SourceUtils.buildVodApiUrl(baseUrl, query);
+        }
+        const entries = String(query).replace(/^[?&]+/, '').split('&').filter(Boolean).map(part => {
+            const eq = part.indexOf('=');
+            const dec = v => { try { return decodeURIComponent(v.replace(/\+/g, ' ')); } catch { return v; } };
+            return [dec(eq >= 0 ? part.slice(0, eq) : part), dec(eq >= 0 ? part.slice(eq + 1) : '')];
+        });
+        if (typeof URL === 'function') {
+            try {
+                const parsed = new URL(String(baseUrl || '').trim());
+                for (const [key, value] of entries) parsed.searchParams.set(key, value);
+                return parsed.toString();
+            } catch { /* fall through */ }
+        }
+        return baseUrl + query;
+    }
+
     // { ok: true|false|null, cover }: the cover of the playable copy stands in when Douban has no poster yet.
     async function searchSources(request, jobSignal, hasWanted) {
         let reached = 0;
         const targets = rankedSources().slice(0, MAX_SOURCES_PER_CHECK);
         for (const id of targets) {
-            if (jobSignal?.aborted || (hasWanted && !hasWanted())) return { ok: null, cover: '' };
+            if (jobSignal?.aborted || isAuthBlocked() || (hasWanted && !hasWanted())) {
+                if (isAuthBlocked()) clearQueue();
+                return { ok: null, cover: '' };
+            }
             const context = window.getApiSearchContext(id);
             if (!context) continue;
             try {
                 const data = await fetchWithSignalAndTimeout(
-                    context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(request.title),
+                    buildAvailabilityVodUrl(context.apiBaseUrl, request.title),
                     jobSignal
                 );
+                if (data === null && isAuthBlocked()) {
+                    clearQueue();
+                    return { ok: null, cover: '' };
+                }
                 if (jobSignal?.aborted) return { ok: null, cover: '' };
                 if (data) reached++;
                 const match = (Array.isArray(data?.list) ? data.list : []).find(item => isPlayableMatch(item, request));
                 if (match) return { ok: true, cover: (window.normalizeImageUrl ? window.normalizeImageUrl(match.vod_pic, context.apiBaseUrl) : match.vod_pic) || '' };
             } catch {
+                if (isAuthBlocked()) {
+                    clearQueue();
+                    return { ok: null, cover: '' };
+                }
                 if (jobSignal?.aborted) return { ok: null, cover: '' };
                 /* this source is down or timed out; try the next one */
             }
@@ -240,7 +281,7 @@
     // Resolves true (playable somewhere), false (no selected source has it) or null (could not tell).
     // request: { title, year, kind, isWanted?: () => boolean, signal?: AbortSignal, controller?: AbortController }
     function check(request, options) {
-        if (!request?.title) return Promise.resolve(null);
+        if (!request?.title || isAuthBlocked()) return Promise.resolve(null);
         const externalSignal = resolveSignal(request, options);
         if (externalSignal?.aborted) return Promise.resolve(null);
         const key = cacheKey(request);

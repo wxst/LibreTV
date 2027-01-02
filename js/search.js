@@ -113,6 +113,30 @@ function normalizeApiList(data, apiId, context) {
     return data.list.map(item => withSourceInfo(item, apiId, context));
 }
 
+function buildSearchVodUrl(baseUrl, params) {
+    if (typeof window !== 'undefined' && typeof window.SourceUtils?.buildVodApiUrl === 'function') {
+        return window.SourceUtils.buildVodApiUrl(baseUrl, params);
+    }
+    const rawBase = String(baseUrl || '').trim();
+    if (!rawBase) return '';
+    const entries = typeof params === 'string'
+        ? String(params).replace(/^[?&]+/, '').split('&').filter(Boolean).map(part => {
+            const eq = part.indexOf('=');
+            const dec = v => { try { return decodeURIComponent(v.replace(/\+/g, ' ')); } catch { return v; } };
+            return [dec(eq >= 0 ? part.slice(0, eq) : part), dec(eq >= 0 ? part.slice(eq + 1) : '')];
+        })
+        : Object.entries(params || {}).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)]);
+    if (typeof URL === 'function') {
+        try {
+            const parsed = new URL(rawBase);
+            for (const [key, value] of entries) parsed.searchParams.set(key, value);
+            return parsed.toString();
+        } catch { /* fall through */ }
+    }
+    const sep = rawBase.includes('?') ? (/[?&]$/.test(rawBase) ? '' : '&') : '?';
+    return `${rawBase}${sep}${entries.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&')}`;
+}
+
 async function searchByAPIAndKeyWord(apiId, query, onBatchOrOptions, signalArg) {
     const isOptionsObject = onBatchOrOptions !== null && typeof onBatchOrOptions === 'object';
     const options = isOptionsObject ? onBatchOrOptions : {};
@@ -129,7 +153,7 @@ async function searchByAPIAndKeyWord(apiId, query, onBatchOrOptions, signalArg) 
         const context = getApiSearchContext(apiId);
         if (!context || signal?.aborted) return [];
 
-        const apiUrl = context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(query);
+        const apiUrl = buildSearchVodUrl(context.apiBaseUrl, API_CONFIG.search.path + encodeURIComponent(query));
         const data = await fetchVodApiJson(apiUrl, API_CONFIG.search.headers, signal);
         
         if (!data || !data.list || !Array.isArray(data.list) || data.list.length === 0) {
@@ -157,9 +181,12 @@ async function searchByAPIAndKeyWord(apiId, query, onBatchOrOptions, signalArg) 
             const worker = async () => {
                 while (nextPage <= lastPage && !signal?.aborted) {
                     const page = nextPage++;
-                    const pageUrl = context.apiBaseUrl + API_CONFIG.search.pagePath
-                        .replace('{query}', encodeURIComponent(query))
-                        .replace('{page}', page);
+                    const pageUrl = buildSearchVodUrl(
+                        context.apiBaseUrl,
+                        API_CONFIG.search.pagePath
+                            .replace('{query}', encodeURIComponent(query))
+                            .replace('{page}', page)
+                    );
                     try {
                         const pageData = await fetchVodApiJson(pageUrl, API_CONFIG.search.headers, signal);
                         if (!pageData || !Array.isArray(pageData.list)) continue;
@@ -185,17 +212,18 @@ async function searchByAPIAndKeyWord(apiId, query, onBatchOrOptions, signalArg) 
     }
 }
 
-async function fetchLatestByAPI(apiId, page = 1) {
+async function fetchLatestByAPI(apiId, page = 1, signal) {
     try {
         const context = getApiSearchContext(apiId);
-        if (!context) return [];
+        if (!context || signal?.aborted) return [];
 
         const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
-        const pageUrl = `${context.apiBaseUrl}?ac=videolist&pg=${safePage}`;
-        const data = await fetchVodApiJson(pageUrl);
+        const pageUrl = buildSearchVodUrl(context.apiBaseUrl, { ac: 'videolist', pg: safePage });
+        const data = await fetchVodApiJson(pageUrl, API_CONFIG.search.headers, signal);
+        if (signal?.aborted) return [];
         return normalizeApiList(data, apiId, context);
     } catch (error) {
-        console.warn(`API ${apiId} 最新列表获取失败:`, error);
+        if (!signal?.aborted) console.warn(`API ${apiId} 最新列表获取失败:`, error);
         return [];
     }
 }

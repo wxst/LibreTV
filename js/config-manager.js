@@ -113,7 +113,7 @@ const CONFIG_SHAPES = {
     autoplayEnabled: isBoolean,
     viewingHistory: value => Array.isArray(value) && value.every(item => isPlainObject(item) &&
         isText(item.url) && Boolean(sanitizeHistoryUrl(item.url)) &&
-        (item.episodeIndex === undefined || Number.isInteger(item.episodeIndex))),
+        (item.episodeIndex === undefined || (Number.isInteger(item.episodeIndex) && item.episodeIndex >= 0))),
     videoSearchHistory: value => Array.isArray(value) && value.every(item =>
         isText(item) || (isPlainObject(item) && isText(item.text) && (item.timestamp === undefined || isFiniteNumber(item.timestamp)))),
     watchLaterV1: value => Array.isArray(value) && value.every(item => isPlainObject(item) && isText(item.title)),
@@ -249,7 +249,7 @@ async function validateAndMigrateConfig(config) {
                 let dropped = 0;
                 parsed.forEach(item => {
                     const safeUrl = item && typeof item === 'object' ? sanitizeHistoryUrl(item.url) : '';
-                    const validIndex = item && (item.episodeIndex === undefined || Number.isInteger(item.episodeIndex));
+                    const validIndex = item && (item.episodeIndex === undefined || (Number.isInteger(item.episodeIndex) && item.episodeIndex >= 0));
                     if (safeUrl && validIndex) {
                         sanitized.push({ ...item, url: safeUrl });
                     } else {

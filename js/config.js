@@ -78,7 +78,8 @@ function setImagePlaceholder(img, text = '无封面') {
     img.src = createImagePlaceholder(text);
     if (img.dataset) img.dataset.isPlaceholder = 'true';
     img.setAttribute?.('data-is-placeholder', 'true');
-    img.classList.add('object-contain');
+    img.classList?.add('object-contain');
+    img.classList?.remove('object-cover');
 }
 
 async function setImageProxyFallback(img, originalUrl, fallbackText = '无封面') {
@@ -425,11 +426,65 @@ function createStorageFlusher(onFlush, { delayMs = 300, idleTimeoutMs = 1000, on
     };
 }
 
+function parseVodQueryEntries(rawQuery) {
+    const query = String(rawQuery || '').replace(/^[?&]+/, '');
+    if (!query) return [];
+    if (typeof URLSearchParams === 'function') {
+        return [...new URLSearchParams(query).entries()];
+    }
+    const decodePart = value => {
+        const spaced = value.replace(/\+/g, ' ');
+        try {
+            return decodeURIComponent(spaced);
+        } catch {
+            return spaced;
+        }
+    };
+    const entries = [];
+    for (const part of query.split('&')) {
+        if (!part) continue;
+        const eq = part.indexOf('=');
+        const key = eq >= 0 ? part.slice(0, eq) : part;
+        const value = eq >= 0 ? part.slice(eq + 1) : '';
+        entries.push([decodePart(key), decodePart(value)]);
+    }
+    return entries;
+}
+
+function buildVodApiUrl(baseUrl, params = {}) {
+    const rawBase = String(baseUrl || '').trim();
+    if (!rawBase) return '';
+    const entries = typeof params === 'string'
+        ? parseVodQueryEntries(params)
+        : (params && typeof params === 'object'
+            ? Object.entries(params).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)])
+            : []);
+    if (typeof URL === 'function') {
+        try {
+            const parsed = new URL(rawBase);
+            for (const [key, value] of entries) {
+                parsed.searchParams.set(key, value);
+            }
+            return parsed.toString();
+        } catch {
+            // Fall back to bounded string query append below for relative/non-standard URLs.
+        }
+    }
+    if (!entries.length) return rawBase;
+    const hashIdx = rawBase.indexOf('#');
+    const withoutHash = hashIdx >= 0 ? rawBase.slice(0, hashIdx) : rawBase;
+    const hash = hashIdx >= 0 ? rawBase.slice(hashIdx) : '';
+    const sep = withoutHash.includes('?') ? (/[?&]$/.test(withoutHash) ? '' : '&') : '?';
+    const qs = entries.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
+    return `${withoutHash}${sep}${qs}${hash}`;
+}
+
 const SourceUtils = {
     PLAYABLE_URL_PATTERN: PLAYABLE_MEDIA_URL_PATTERN,
     PLAYABLE_IN_TEXT_PATTERN,
     readJson: readJsonStorage,
     writeJson: writeJsonStorage,
+    buildVodApiUrl,
     getSourceName,
     getSelectedSourceIds,
     setSelectedSourceIds,
