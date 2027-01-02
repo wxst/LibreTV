@@ -44,7 +44,7 @@ final class AppUpdater {
     static final int CONNECT_TIMEOUT_MS = 15_000;
     static final int READ_TIMEOUT_MS = 30_000;
     private static final long PROGRESS_THROTTLE_MS = 150L;
-    private static final Pattern SHA256_HEX = Pattern.compile("^[0-9a-fA-F]{64}$");
+    static final Pattern SHA256_HEX = Pattern.compile("^[0-9a-fA-F]{64}$");
 
     private AppUpdater() {
     }
@@ -164,7 +164,12 @@ final class AppUpdater {
             }
             if (baseDirPath.contains("..")) return null;
 
-            URI resolved = base.resolve(trimmedPath).normalize();
+            String effectivePath = trimmedPath;
+            if (!"/".equals(baseDirPath)
+                    && trimmedPath.regionMatches(true, 0, "/download/", 0, "/download/".length())) {
+                effectivePath = baseDirPath + trimmedPath.substring(1);
+            }
+            URI resolved = base.resolve(effectivePath).normalize();
             if (resolved.getRawQuery() != null || resolved.getRawFragment() != null) return null;
             String resolvedPath = resolved.getRawPath();
             if (resolvedPath == null || resolvedPath.contains("..")) return null;
@@ -316,12 +321,12 @@ final class AppUpdater {
         return new UpdateInfo(flavor, appId, versionCode, versionName, path, apkUrl, size, sha256, notes, updatedAt);
     }
 
-    private static String optString(Map<String, Object> map, String key) {
+    static String optString(Map<String, Object> map, String key) {
         Object val = map.get(key);
         return val instanceof String ? (String) val : "";
     }
 
-    private static long optLong(Map<String, Object> map, String key, long fallback) {
+    static long optLong(Map<String, Object> map, String key, long fallback) {
         Object val = map.get(key);
         if (val instanceof Long) return (Long) val;
         if (val instanceof Integer) return ((Integer) val).longValue();
@@ -335,7 +340,7 @@ final class AppUpdater {
     }
 
     // 轻量 RFC 8259 JSON 解析器（不依赖 Android org.json stub，纯 JVM 单元测试可直接运行）
-    private static Map<String, Object> parseJsonObject(String input) throws IOException {
+    static Map<String, Object> parseJsonObject(String input) throws IOException {
         MiniJsonReader reader = new MiniJsonReader(input);
         Object value = reader.readValue(0);
         reader.skipWhitespace();
@@ -983,6 +988,11 @@ final class AppUpdater {
             //noinspection ResultOfMethodCallIgnored
             partFile.delete();
         }
+        File legacyPartFile = new File(updatesDir, ApkUpdateProvider.LEGACY_UPDATE_PART_FILE_NAME);
+        if (legacyPartFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            legacyPartFile.delete();
+        }
         File apkFile = new File(updatesDir, ApkUpdateProvider.UPDATE_FILE_NAME);
         if (apkFile.exists()) {
             //noinspection ResultOfMethodCallIgnored
@@ -996,6 +1006,11 @@ final class AppUpdater {
         if (partFile.exists()) {
             //noinspection ResultOfMethodCallIgnored
             partFile.delete();
+        }
+        File legacyPartFile = new File(ApkUpdateProvider.getUpdatesDir(appContext), ApkUpdateProvider.LEGACY_UPDATE_PART_FILE_NAME);
+        if (legacyPartFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            legacyPartFile.delete();
         }
         File apkFile = ApkUpdateProvider.getUpdateFile(appContext);
         if (!apkFile.isFile()) return;

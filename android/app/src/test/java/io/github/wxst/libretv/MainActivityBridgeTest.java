@@ -339,4 +339,147 @@ public class MainActivityBridgeTest {
         assertFalse(coord.finishCheck(checkTask, infoA, true, true));
         assertSame(infoB, coord.latestAvailableUpdate());
     }
+
+    @Test
+    public void updateTaskCoordinator_clearsCachedAvailableOnErrorButKeepsOnSuccessAndCancel() {
+        String validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        AppUpdater.UpdateInfo info = new AppUpdater.UpdateInfo(
+                "phone", "io.github.wxst.libretv", 12L, "1.2.7",
+                "/download/LibreTV.apk", "https://tv.example.com/download/LibreTV.apk",
+                120_000L, validSha, "notes", "2027-01-02"
+        );
+        MainActivity.UpdateTaskCoordinator coord = new MainActivity.UpdateTaskCoordinator();
+
+        // 正常检查缓存可用更新
+        MainActivity.UpdateTask check = coord.tryBeginCheck();
+        assertNotNull(check);
+        assertTrue(coord.finishCheck(check, info, true, true));
+        assertSame(info, coord.latestAvailableUpdate());
+
+        // 1. 正常安装流程（finishBusyOnMain）必须保留缓存，支持「重新安装」零重下复用
+        MainActivity.UpdateTask installTask = coord.tryBeginBusy(null, "https://tv.example.com/");
+        assertNotNull(installTask);
+        assertSame(info, installTask.cachedAvailable);
+        assertTrue(coord.markVerifiedKeepingBusy(installTask, info, true));
+        assertTrue(coord.finishBusyOnMain(installTask));
+        assertSame(info, coord.latestAvailableUpdate());
+
+        // 2. 取消（finishBusyOnCancelException）保留缓存
+        MainActivity.UpdateTask cancelTask = coord.tryBeginBusy(null, "https://tv.example.com/");
+        assertNotNull(cancelTask);
+        assertTrue(coord.finishBusyOnCancelException(cancelTask));
+        assertSame(info, coord.latestAvailableUpdate());
+
+        // 3. 非取消异常（finishBusyOnError）必须清空 latestAvailableUpdate，避免服务端发版后重试死循环
+        MainActivity.UpdateTask failTask = coord.tryBeginBusy(null, "https://tv.example.com/");
+        assertNotNull(failTask);
+        assertSame(info, failTask.cachedAvailable);
+        assertTrue(coord.finishBusyOnError(failTask));
+        assertFalse(coord.isBusy());
+        assertNull(coord.latestAvailableUpdate());
+
+        // 下一次点击「重试更新」拿到 cachedAvailable == null，自动重新拉取最新清单
+        MainActivity.UpdateTask retryTask = coord.tryBeginBusy(null, "https://tv.example.com/");
+        assertNotNull(retryTask);
+        assertNull(retryTask.cachedAvailable);
+        assertTrue(coord.releaseBusyIfCurrent(retryTask));
+    }
+
+    @Test
+    public void classifyPendingInstall_distinguishesExpiredFromUpgradedOrSiteChanged() {
+        String validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        long now = 1_700_000_000_000L;
+        MainActivity.PendingInstallState state = new MainActivity.PendingInstallState(
+                "https://tv.example.com/app/",
+                12L,
+                "1.2.7",
+                120_000L,
+                validSha,
+                "/download/LibreTV.apk",
+                "更新说明",
+                "2027-01-02",
+                now - MainActivity.PENDING_INSTALL_TTL_MS - 1L,
+                MainActivity.PENDING_INSTALL_MODE_BACKGROUND
+        );
+        // 仅因 15m TTL 过期失效 -> "expired"，前端需恢复 available 而非卡死在 verifying
+        assertEquals("expired", MainActivity.classifyPendingInstall(state, "https://tv.example.com/app/", 11L, now));
+        // 系统时钟回拨超 60s 也视为 "expired"
+        assertEquals("expired", MainActivity.classifyPendingInstall(state, "https://tv.example.com/app/", 11L, state.savedAtMs - 61_000L));
+        // 已升级到目标或更高版本 -> "invalid"（静默清除，不恢复 available）
+        assertEquals("invalid", MainActivity.classifyPendingInstall(state, "https://tv.example.com/app/", 12L, now));
+        assertEquals("invalid", MainActivity.classifyPendingInstall(state, "https://tv.example.com/app/", 13L, now));
+        // 换站 -> "invalid"
+        assertEquals("invalid", MainActivity.classifyPendingInstall(state, "https://other.example.com/app/", 11L, now));
+        // 未过期 -> "valid"
+        assertEquals("valid", MainActivity.classifyPendingInstall(state, "https://tv.example.com/app/", 11L, state.savedAtMs + 10_000L));
+    }
+
+    @Test
+    public void pendingInstallState_jsonRoundTripHandlesSpecialCharsAndRejectsCorruptInput() {
+        String validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        MainActivity.PendingInstallState original = new MainActivity.PendingInstallState(
+                "https://tv.example.com/sub/",
+                12L,
+                "1.2.7",
+                123_456L,
+                validSha,
+                "/download/LibreTV.apk",
+                "修复 \"引号\"、\\反斜杠、换行\n以及分隔符\u2028\u2029",
+                "2027-01-02",
+                1_700_000_000_123L,
+                MainActivity.PENDING_INSTALL_MODE_PERMISSION
+        );
+        String json = original.toJson();
+        assertFalse(json.contains("\u2028"));
+        assertFalse(json.contains("\u2029"));
+
+        MainActivity.PendingInstallState decoded = MainActivity.PendingInstallState.fromJson(json);
+        assertNotNull(decoded);
+        assertEquals(original.siteUrl, decoded.siteUrl);
+        assertEquals(original.versionCode, decoded.versionCode);
+        assertEquals(original.versionName, decoded.versionName);
+        assertEquals(original.size, decoded.size);
+        assertEquals(original.sha256, decoded.sha256);
+        assertEquals(original.path, decoded.path);
+        assertEquals(original.notes, decoded.notes);
+        assertEquals(original.updatedAt, decoded.updatedAt);
+        assertEquals(original.savedAtMs, decoded.savedAtMs);
+        assertEquals(original.mode, decoded.mode);
+
+        assertNull(MainActivity.PendingInstallState.fromJson(null));
+        assertNull(MainActivity.PendingInstallState.fromJson(""));
+        assertNull(MainActivity.PendingInstallState.fromJson("{not-json"));
+        assertNull(MainActivity.PendingInstallState.fromJson("{\"siteUrl\":\"https://tv.example.com/\"}"));
+    }
+
+    @Test
+    public void escapeJsJsonLiteral_escapesLineAndParagraphSeparators() {
+        assertEquals("null", MainActivity.escapeJsJsonLiteral(null));
+        assertEquals("null", MainActivity.escapeJsJsonLiteral(""));
+        assertEquals("{\"name\":\"a\\u2028b\\u2029c\"}",
+                MainActivity.escapeJsJsonLiteral("{\"name\":\"a\u2028b\u2029c\"}"));
+    }
+
+    @Test
+    public void backKeyRenderRecoveryAndStealthErrorHelpers_workAsExpected() {
+        assertTrue(MainActivity.isBackKeyCode(KeyEvent.KEYCODE_BACK));
+        assertTrue(MainActivity.isBackKeyCode(KeyEvent.KEYCODE_ESCAPE));
+        assertFalse(MainActivity.isBackKeyCode(KeyEvent.KEYCODE_ENTER));
+
+        assertTrue(MainActivity.shouldAutoRecoverRenderProcess(0L, 1_000L));
+        assertFalse(MainActivity.shouldAutoRecoverRenderProcess(10_000L, 15_000L));
+        assertTrue(MainActivity.shouldAutoRecoverRenderProcess(10_000L, 10_000L + MainActivity.RENDER_CRASH_LOOP_WINDOW_MS));
+
+        String dl404 = MainActivity.formatUpdateErrorMessage(
+                new AppUpdater.HttpStatusException(404, "更新请求失败（HTTP 404）"), true);
+        assertTrue("download 404 should hint re-login for stealth site: " + dl404,
+                dl404.contains("404") && dl404.contains("重新登录"));
+        String manifest404 = MainActivity.formatUpdateErrorMessage(
+                new AppUpdater.HttpStatusException(404, "更新请求失败（HTTP 404）"), false);
+        assertTrue(manifest404.contains("更新清单") && manifest404.contains("重新登录"));
+        String auth401 = MainActivity.formatUpdateErrorMessage(
+                new AppUpdater.HttpStatusException(401, "HTTP 401"), true);
+        assertTrue(auth401.contains("401") && auth401.contains("重新登录"));
+        assertEquals("disk full", MainActivity.formatUpdateErrorMessage(new IOException("disk full"), true));
+    }
 }

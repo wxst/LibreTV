@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -50,6 +51,12 @@ public final class DlnaClient {
     private static final int MAX_HTTP_RESPONSE_BYTES = 1024 * 1024;
     private static final int INITIAL_SEEK_DELAY_MS = 1500;
     private static final int INITIAL_SEEK_MAX_ATTEMPTS = 4;
+    private static final long MAX_CLOCK_SECONDS = 99L * 3600L + 59L * 60L + 59L;
+    private static final Pattern XML_ENTITY = Pattern.compile("&(?:#[xX]([0-9a-fA-F]{1,6})|#([0-9]{1,7})|(lt|gt|quot|apos|amp));");
+
+    interface SoapSender {
+        void send(Device device, String action, String arguments, int timeoutMs) throws IOException;
+    }
 
     /** 局域网里找到的一台可投屏设备。 */
     public static final class Device {
@@ -78,6 +85,23 @@ public final class DlnaClient {
     private int seekGeneration = 0;
     private final Object transportLock = new Object();
     private final Map<String, Integer> deviceGenerations = new HashMap<>();
+    private final ConcurrentHashMap<String, Object> deviceLocks = new ConcurrentHashMap<>();
+    private final SoapSender soapSender;
+    private final long initialSeekDelayMs;
+
+    public DlnaClient() {
+        this.soapSender = this::soapHttp;
+        this.initialSeekDelayMs = INITIAL_SEEK_DELAY_MS;
+    }
+
+    DlnaClient(SoapSender soapSender, long initialSeekDelayMs) {
+        this.soapSender = soapSender == null ? this::soapHttp : soapSender;
+        this.initialSeekDelayMs = Math.max(1L, initialSeekDelayMs);
+    }
+
+    private Object lockFor(String deviceId) {
+        return deviceLocks.computeIfAbsent(deviceId == null ? "" : deviceId, k -> new Object());
+    }
 
     public synchronized Device find(String id) {
         return devices.get(id);
@@ -122,24 +146,47 @@ public final class DlnaClient {
         }
     }
 
-    private void scheduleInitialSeek(Device device, double startSeconds, int generation, int attempt) {
-        if (attempt >= INITIAL_SEEK_MAX_ATTEMPTS || seekScheduler.isShutdown()) return;
+    private void scheduleInitialSeek(Device device, double startSeconds, int generation, int deviceGeneration, int attempt) {
         synchronized (seekLock) {
-            if (generation != seekGeneration || seekScheduler.isShutdown()) return;
+            if (generation != seekGeneration
+                    || deviceGeneration != currentDeviceGeneration(device.id)
+                    || seekScheduler.isShutdown()) {
+                return;
+            }
+            if (attempt >= INITIAL_SEEK_MAX_ATTEMPTS) {
+                pendingSeekDeviceId = null;
+                pendingSeek = null;
+                return;
+            }
             pendingSeekDeviceId = device.id;
             try {
                 pendingSeek = seekScheduler.schedule(() -> {
                     synchronized (seekLock) {
-                        if (generation != seekGeneration) return;
+                        if (generation != seekGeneration
+                                || deviceGeneration != currentDeviceGeneration(device.id)) {
+                            return;
+                        }
                         pendingSeek = null;
-                        pendingSeekDeviceId = null;
                     }
                     try {
-                        seek(device, startSeconds);
+                        synchronized (lockFor(device.id)) {
+                            synchronized (seekLock) {
+                                if (generation != seekGeneration
+                                        || deviceGeneration != currentDeviceGeneration(device.id)) {
+                                    return;
+                                }
+                            }
+                            sendSeek(device, startSeconds);
+                        }
+                        synchronized (seekLock) {
+                            if (generation == seekGeneration) {
+                                pendingSeekDeviceId = null;
+                            }
+                        }
                     } catch (IOException ignored) {
-                        scheduleInitialSeek(device, startSeconds, generation, attempt + 1);
+                        scheduleInitialSeek(device, startSeconds, generation, deviceGeneration, attempt + 1);
                     }
-                }, INITIAL_SEEK_DELAY_MS, TimeUnit.MILLISECONDS);
+                }, initialSeekDelayMs, TimeUnit.MILLISECONDS);
             } catch (RejectedExecutionException ignored) {
                 pendingSeekDeviceId = null;
             }
@@ -342,25 +389,32 @@ public final class DlnaClient {
     }
 
     static Device parseDescription(String location, String xml) throws IOException {
+        if (location == null || xml == null) return null;
         String controlPath = null;
         Matcher services = Pattern.compile("<(?:\\w+:)?service(?:\\s[^>]*)?>(.*?)</(?:\\w+:)?service>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(xml);
         while (services.find()) {
             String block = services.group(1);
             String type = tag(block, "serviceType");
             if (type != null && type.contains(":service:AVTransport:")) {
-                controlPath = tag(block, "controlURL");
-                break;
+                String rawControl = tag(block, "controlURL");
+                String candidate = rawControl == null ? "" : unescape(rawControl).trim();
+                if (!candidate.isEmpty()) {
+                    controlPath = candidate;
+                    break;
+                }
             }
         }
-        if (controlPath == null) return null;
-        String base = tag(xml, "URLBase");
-        URL baseUrl = new URL(base != null && !base.isEmpty() ? base : location);
+        if (controlPath == null || controlPath.isEmpty()) return null;
+        String rawBase = tag(xml, "URLBase");
+        String base = rawBase != null ? unescape(rawBase).trim() : "";
+        URL baseUrl = new URL(!base.isEmpty() ? base : location);
         String controlUrl = new URL(baseUrl, controlPath).toString();
+        if (!isAllowedLanUrl(controlUrl)) return null;
         String udn = tag(xml, "UDN");
         String name = tag(xml, "friendlyName");
         String model = tag(xml, "modelName");
         String manufacturer = tag(xml, "manufacturer");
-        String id = udn != null && !udn.isEmpty() ? udn : controlUrl;
+        String id = udn != null && !udn.isEmpty() ? unescape(udn) : controlUrl;
         String label = name != null && !name.isEmpty() ? unescape(name) : new URL(location).getHost();
         String detail = joinNonEmpty(manufacturer, model);
         return new Device(id, label, detail, controlUrl);
@@ -389,37 +443,58 @@ public final class DlnaClient {
         int seekGen = cancelPendingSeek();
         int generation = nextDeviceGeneration(device.id);
         String metadata = didl(url, title);
-        soap(device, "SetAVTransportURI",
-                "<InstanceID>0</InstanceID><CurrentURI>" + escape(url) + "</CurrentURI>"
-                        + "<CurrentURIMetaData>" + escape(metadata) + "</CurrentURIMetaData>");
-        if (generation != currentDeviceGeneration(device.id)) return;
-        soap(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
-        if (startSeconds > 5 && generation == currentDeviceGeneration(device.id)) {
-            // 电视开始缓冲后才接受跳转，后台异步重试，不阻塞 pause/stop/discover
-            scheduleInitialSeek(device, startSeconds, seekGen, 0);
+        synchronized (lockFor(device.id)) {
+            if (generation != currentDeviceGeneration(device.id)) return;
+            soap(device, "SetAVTransportURI",
+                    "<InstanceID>0</InstanceID><CurrentURI>" + escape(url) + "</CurrentURI>"
+                            + "<CurrentURIMetaData>" + escape(metadata) + "</CurrentURIMetaData>");
+            if (generation != currentDeviceGeneration(device.id)) return;
+            soap(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
+            if (Double.isFinite(startSeconds) && startSeconds > 5 && generation == currentDeviceGeneration(device.id)) {
+                // 电视开始缓冲后才接受跳转，后台异步重试，不阻塞 pause/stop/discover
+                scheduleInitialSeek(device, startSeconds, seekGen, generation, 0);
+            }
         }
     }
 
     public void pause(Device device) throws IOException {
-        soap(device, "Pause", "<InstanceID>0</InstanceID>");
+        cancelPendingSeek(device.id);
+        synchronized (lockFor(device.id)) {
+            soap(device, "Pause", "<InstanceID>0</InstanceID>");
+        }
     }
 
     public void resume(Device device) throws IOException {
-        soap(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
+        synchronized (lockFor(device.id)) {
+            soap(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
+        }
     }
 
     public void stop(Device device) throws IOException {
-        nextDeviceGeneration(device.id);
+        int generation = nextDeviceGeneration(device.id);
         cancelPendingSeek(device.id);
-        soap(device, "Stop", "<InstanceID>0</InstanceID>", STOP_HTTP_TIMEOUT_MS);
+        synchronized (lockFor(device.id)) {
+            if (generation != currentDeviceGeneration(device.id)) return;
+            soap(device, "Stop", "<InstanceID>0</InstanceID>", STOP_HTTP_TIMEOUT_MS);
+        }
     }
 
     public void seek(Device device, double seconds) throws IOException {
+        cancelPendingSeek(device.id);
+        synchronized (lockFor(device.id)) {
+            sendSeek(device, seconds);
+        }
+    }
+
+    private void sendSeek(Device device, double seconds) throws IOException {
         soap(device, "Seek", "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>" + clock(seconds) + "</Target>");
     }
 
     static String clock(double seconds) {
-        long total = Math.max(0, Math.round(seconds));
+        if (!Double.isFinite(seconds) || seconds <= 0) {
+            return "00:00:00";
+        }
+        long total = Math.round(Math.min(seconds, (double) MAX_CLOCK_SECONDS));
         return String.format(Locale.ROOT, "%02d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60);
     }
 
@@ -502,33 +577,41 @@ public final class DlnaClient {
     }
 
     private void soap(Device device, String action, String arguments, int timeoutMs) throws IOException {
+        soapSender.send(device, action, arguments, timeoutMs);
+    }
+
+    private void soapHttp(Device device, String action, String arguments, int timeoutMs) throws IOException {
         if (!isAllowedLanUrl(device.controlUrl)) {
             throw new IOException("拒绝访问非局域网 DLNA 控制地址");
         }
         byte[] body = envelope(action, arguments).getBytes(StandardCharsets.UTF_8);
         HttpURLConnection connection = (HttpURLConnection) new URL(device.controlUrl).openConnection();
-        connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(timeoutMs);
-        connection.setReadTimeout(timeoutMs);
-        connection.setDoOutput(true);
-        connection.setRequestMethod("POST");
-        connection.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"");
-        connection.setRequestProperty("SOAPACTION", "\"" + AV_TRANSPORT + "#" + action + "\"");
-        connection.setFixedLengthStreamingMode(body.length);
-        try (OutputStream out = connection.getOutputStream()) {
-            out.write(body);
-        }
-        int status = connection.getResponseCode();
-        if (status >= 300) {
-            String detail = "";
-            try (InputStream error = connection.getErrorStream()) {
-                if (error != null) detail = tag(readAll(error), "errorDescription");
-            } catch (IOException ignored) {
+        try {
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(timeoutMs);
+            connection.setReadTimeout(timeoutMs);
+            connection.setDoOutput(true);
+            connection.setRequestMethod("POST");
+            connection.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"");
+            connection.setRequestProperty("SOAPACTION", "\"" + AV_TRANSPORT + "#" + action + "\"");
+            connection.setFixedLengthStreamingMode(body.length);
+            try (OutputStream out = connection.getOutputStream()) {
+                out.write(body);
             }
-            throw new IOException(action + " 失败（HTTP " + status + (detail != null && !detail.isEmpty() ? "，" + detail : "") + "）");
-        }
-        try (InputStream in = connection.getInputStream()) {
-            readAll(in);
+            int status = connection.getResponseCode();
+            if (status >= 300) {
+                String detail = "";
+                try (InputStream error = connection.getErrorStream()) {
+                    if (error != null) detail = tag(readAll(error), "errorDescription");
+                } catch (IOException ignored) {
+                }
+                throw new IOException(action + " 失败（HTTP " + status + (detail != null && !detail.isEmpty() ? "，" + detail : "") + "）");
+            }
+            try (InputStream in = connection.getInputStream()) {
+                readAll(in);
+            }
+        } finally {
+            connection.disconnect();
         }
     }
 
@@ -537,11 +620,19 @@ public final class DlnaClient {
             throw new IOException("拒绝访问非局域网 DLNA 描述地址");
         }
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-        connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(HTTP_TIMEOUT_MS);
-        connection.setReadTimeout(HTTP_TIMEOUT_MS);
-        try (InputStream in = connection.getInputStream()) {
-            return readAll(in);
+        try {
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(HTTP_TIMEOUT_MS);
+            connection.setReadTimeout(HTTP_TIMEOUT_MS);
+            int status = connection.getResponseCode();
+            if (status < 200 || status >= 300) {
+                throw new IOException("HTTP " + status);
+            }
+            try (InputStream in = connection.getInputStream()) {
+                return readAll(in);
+            }
+        } finally {
+            connection.disconnect();
         }
     }
 
@@ -565,6 +656,45 @@ public final class DlnaClient {
     }
 
     static String unescape(String value) {
-        return value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&");
+        if (value == null || value.indexOf('&') < 0) return value;
+        Matcher matcher = XML_ENTITY.matcher(value);
+        StringBuffer out = new StringBuffer(value.length());
+        while (matcher.find()) {
+            String replacement = null;
+            String hex = matcher.group(1);
+            String dec = matcher.group(2);
+            String named = matcher.group(3);
+            if (hex != null) {
+                replacement = decodeCodePoint(hex, 16);
+            } else if (dec != null) {
+                replacement = decodeCodePoint(dec, 10);
+            } else if (named != null) {
+                switch (named) {
+                    case "lt": replacement = "<"; break;
+                    case "gt": replacement = ">"; break;
+                    case "quot": replacement = "\""; break;
+                    case "apos": replacement = "'"; break;
+                    case "amp": replacement = "&"; break;
+                    default: break;
+                }
+            }
+            matcher.appendReplacement(out, Matcher.quoteReplacement(replacement != null ? replacement : matcher.group(0)));
+        }
+        matcher.appendTail(out);
+        return out.toString();
+    }
+
+    private static String decodeCodePoint(String digits, int radix) {
+        try {
+            int cp = Integer.parseInt(digits, radix);
+            if (cp == 0x09 || cp == 0x0A || cp == 0x0D
+                    || (cp >= 0x20 && cp <= 0xD7FF)
+                    || (cp >= 0xE000 && cp <= 0xFFFD)
+                    || (cp >= 0x10000 && cp <= 0x10FFFF)) {
+                return new String(Character.toChars(cp));
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
+        return null;
     }
 }

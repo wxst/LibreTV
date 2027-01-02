@@ -11,7 +11,6 @@ import android.provider.OpenableColumns;
 
 import java.io.File;
 import java.io.FileNotFoundException;
-import java.io.IOException;
 import java.util.Locale;
 
 /**
@@ -22,7 +21,8 @@ public class ApkUpdateProvider extends ContentProvider {
     static final String AUTHORITY_SUFFIX = ".updateprovider";
     static final String UPDATES_DIR_NAME = "updates";
     static final String UPDATE_FILE_NAME = "libretv-update.apk";
-    static final String UPDATE_PART_FILE_NAME = "libretv-update.apk.part";
+    static final String UPDATE_PART_FILE_NAME = "libretv-update-part.apk";
+    static final String LEGACY_UPDATE_PART_FILE_NAME = "libretv-update.apk.part";
     static final String UPDATE_URI_PATH = "/update/" + UPDATE_FILE_NAME;
     static final String DISPLAY_NAME = "LibreTV-update.apk";
     static final String MIME_TYPE_APK = "application/vnd.android.package-archive";
@@ -68,15 +68,7 @@ public class ApkUpdateProvider extends ContentProvider {
         if (!isValidUpdatePath(uri.getPath())) return null;
         File dir = getUpdatesDir(context);
         File file = getUpdateFile(context);
-        try {
-            String dirPath = dir.getCanonicalPath();
-            if (!dirPath.endsWith(File.separator)) dirPath += File.separator;
-            String filePath = file.getCanonicalPath();
-            if (!filePath.startsWith(dirPath)) return null;
-            return file;
-        } catch (IOException e) {
-            return null;
-        }
+        return MainActivity.isPathInsideDirectory(dir, file) ? file : null;
     }
 
     @Override
